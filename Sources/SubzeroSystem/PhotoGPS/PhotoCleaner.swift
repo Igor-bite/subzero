@@ -1,0 +1,123 @@
+import Foundation
+import SubzeroCore
+
+/// Read-only verdict for one file.
+public struct PhotoCheck: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        /// GPS found; the coordinate is nil when only the own detector or a non-coordinate GPS tag saw it.
+        case gps(PhotoCoordinate?)
+        case noGPS
+        case notImage
+    }
+    public let kind: Kind
+    /// A route exists to clean this format (`PhotoRouting.route` is not `.unsupported`).
+    public let supported: Bool
+}
+
+public enum PhotoCleanError: Error, Equatable, Sendable {
+    case unsupportedFormat
+    case notAnImage
+    case gpsRemains
+    case metadataLost([String])
+    case imageChanged(String)
+    case scrubFailed(String)
+}
+
+public enum PhotoCleaner {
+    /// ImageIO plus the own detector (when it knows the container). A detector error counts as no finding:
+    /// this is read-only, `clean` surfaces it. Data ImageIO cannot open or reads no image size from is `.notImage`.
+    public static func check(_ data: Data, fileExtension: String?) -> PhotoCheck {
+        guard let info = readable(data, fileExtension: fileExtension) else {
+            return PhotoCheck(kind: .notImage, supported: false)
+        }
+        let route = PhotoRouting.route(typeIdentifier: info.typeIdentifier, fileExtension: fileExtension, data: data)
+        let found = info.hasGPS || !((try? detect(data)) ?? []).isEmpty
+        return PhotoCheck(kind: found ? .gps(info.coordinate) : .noGPS, supported: route != .unsupported)
+    }
+
+    /// Returns a copy without GPS, verified by ImageIO and the own detector, or `data` itself when there is no GPS.
+    /// Throws `PhotoCleanError`. Unlike `check`, an own-detector error here is an error, not "no GPS".
+    public static func clean(_ data: Data, fileExtension: String?) throws -> Data {
+        guard let info = readable(data, fileExtension: fileExtension) else { throw PhotoCleanError.notAnImage }
+        guard try info.hasGPS || !scrubbing({ try detect(data) }).isEmpty else { return data }
+
+        switch PhotoRouting.route(typeIdentifier: info.typeIdentifier, fileExtension: fileExtension, data: data) {
+        case .unsupported:
+            throw PhotoCleanError.unsupportedFormat
+        case .scrubber:
+            return try viaScrubber(data, original: info, fileExtension: fileExtension)
+        case .imageIO(let fallback):
+            do {
+                let copy: Data
+                do {
+                    copy = try ImageIOGPSRemover.strip(data, typeIdentifier: info.typeIdentifier)
+                } catch let error as ImageIOGPSError {
+                    throw cleanError(error)
+                }
+                try verify(original: info, copy: copy, fileExtension: fileExtension, strict: true)
+                return copy
+            } catch {
+                guard fallback else { throw error }
+                return try viaScrubber(data, original: info, fileExtension: fileExtension)
+            }
+        }
+    }
+
+    private static func viaScrubber(_ data: Data, original: PhotoInfo, fileExtension: String?) throws -> Data {
+        let copy = try scrubbing { try GPSScrubber.scrub(data).data }
+        try verify(original: original, copy: copy, fileExtension: fileExtension, strict: false)
+        return copy
+    }
+
+    /// Spec «Перепроверка копии». `strict` (ImageIO route): same size, auxiliary data and metadata as the original.
+    private static func verify(original: PhotoInfo, copy: Data, fileExtension: String?, strict: Bool) throws {
+        guard let info = readable(copy, fileExtension: fileExtension) else {
+            throw PhotoCleanError.imageChanged("copy does not open")
+        }
+        if info.hasGPS { throw PhotoCleanError.gpsRemains }
+        if try !scrubbing({ try detect(copy) }).isEmpty { throw PhotoCleanError.gpsRemains }
+        guard info.imageCount == original.imageCount else {
+            throw PhotoCleanError.imageChanged("image count \(original.imageCount) → \(info.imageCount)")
+        }
+        guard strict else { return }
+        guard info.pixelWidth == original.pixelWidth, info.pixelHeight == original.pixelHeight else {
+            throw PhotoCleanError.imageChanged(
+                "size \(original.pixelWidth)×\(original.pixelHeight) → \(info.pixelWidth)×\(info.pixelHeight)")
+        }
+        guard info.auxiliaryTypes == original.auxiliaryTypes else {
+            throw PhotoCleanError.imageChanged(
+                "auxiliary data \(original.auxiliaryTypes.sorted()) → \(info.auxiliaryTypes.sorted())")
+        }
+        let lost = original.metadataPaths.subtracting(info.metadataPaths)
+            .union(original.propertyGroups.subtracting(info.propertyGroups))
+        if !lost.isEmpty { throw PhotoCleanError.metadataLost(lost.sorted()) }
+    }
+
+    /// ImageIO opens the data and reads the image size. A JPEG cut before its frame header opens as 0×0
+    /// with its Exif unreadable: neither ImageIO nor the detector would see GPS left in it.
+    private static func readable(_ data: Data, fileExtension: String?) -> PhotoInfo? {
+        guard let info = PhotoInspector.inspect(data, fileExtension: fileExtension),
+              info.pixelWidth > 0, info.pixelHeight > 0
+        else { return nil }
+        return info
+    }
+
+    /// Own detector findings; empty for containers it does not know.
+    private static func detect(_ data: Data) throws -> [GPSFinding] {
+        GPSScrubber.container(of: data) == nil ? [] : try GPSScrubber.detect(data)
+    }
+
+    /// Own scrubber/detector errors (`GPSScrubError`) as `.scrubFailed`.
+    private static func scrubbing<T>(_ body: () throws -> T) throws -> T {
+        do { return try body() } catch {
+            throw PhotoCleanError.scrubFailed(String(describing: error))
+        }
+    }
+
+    private static func cleanError(_ error: ImageIOGPSError) -> PhotoCleanError {
+        switch error {
+        case .nestedGPS, .gpsBeyondFirstImage, .noMetadata: .gpsRemains
+        case .cannotOpen, .copyFailed: .scrubFailed("ImageIO: \(error)")
+        }
+    }
+}

@@ -1,0 +1,136 @@
+import Foundation
+import ImageIO
+import SubzeroCore
+import Testing
+import UniformTypeIdentifiers
+@testable import SubzeroSystem
+
+private let sampleDate = "2026:01:02 03:04:05"
+
+/// `{Exif}` DateTimeOriginal at index 0. ImageIO lists it among metadata paths as `photoshop:DateCreated`,
+/// so EXIF survival is checked through the property dictionary.
+private func dateTimeOriginal(_ data: Data) -> String? {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+          let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+    else { return nil }
+    return exif[kCGImagePropertyExifDateTimeOriginal] as? String
+}
+
+private func foundGPS(_ check: PhotoCheck) -> Bool {
+    if case .gps = check.kind { return true }
+    return false
+}
+
+private let samples: [(String, UTType)] = [
+    ("jpg", .jpeg), ("heic", .heic), ("tiff", .tiff), ("png", .png),
+    ("avif", PhotoSamples.avif), ("gif", .gif), ("psd", PhotoSamples.psd),
+]
+
+/// GPS goes, EXIF stays, and the copy is exactly what the format's route produces:
+/// ImageIO samples do not silently fall back to the scrubber.
+@Test(arguments: samples)
+func cleanRemovesGPS(ext: String, type: UTType) throws {
+    let src = PhotoSamples.make(type)
+    let before = PhotoCleaner.check(src, fileExtension: ext)
+    #expect(before.supported)
+    #expect(foundGPS(before), "\(before)")
+    #expect(dateTimeOriginal(src) == sampleDate)
+    // Known gap, GIF: ImageIO writes the "XMP DataXMP" application extension as real GIF sub-blocks, so
+    // length bytes split the packet (`</exif:GPSLatitu` 0xEA `de>`); the raw XMP sweep finds nothing and
+    // the re-check refuses the copy. Fails closed (.gpsRemains), never a silent miss.
+    try withKnownIssue("GIF XMP in sub-blocks is not scrubbed") {
+        let out = try PhotoCleaner.clean(src, fileExtension: ext)
+        #expect(PhotoCleaner.check(out, fileExtension: ext).kind == .noGPS)
+        #expect(dateTimeOriginal(out) == sampleDate)
+        switch PhotoRouting.route(typeIdentifier: type.identifier, fileExtension: ext, data: src) {
+        case .imageIO: #expect(out == (try ImageIOGPSRemover.strip(src, typeIdentifier: type.identifier)))
+        case .scrubber: #expect(out == (try GPSScrubber.scrub(src)).data)
+        case .unsupported: Issue.record("no route for \(ext)")
+        }
+    } when: {
+        type == .gif
+    } matching: { issue in
+        issue.error as? PhotoCleanError == .gpsRemains
+    }
+}
+
+@Test func checkReportsCoordinate() {
+    let kind = PhotoCleaner.check(PhotoSamples.make(.jpeg), fileExtension: "jpg").kind
+    guard case .gps(let c?) = kind else { Issue.record("\(kind)"); return }
+    #expect(abs(c.latitude - 55.7558) < 1e-4 && abs(c.longitude - 37.6173) < 1e-4)
+}
+
+@Test(arguments: ["webp", "jxl"])
+func cleanFixtureRemovesGPS(ext: String) throws {
+    let url = try #require(Bundle.module.url(forResource: "gps", withExtension: ext, subdirectory: "Fixtures"))
+    let src = try Data(contentsOf: url)
+    // The fixture carries GPS both as ImageIO sees it and as the own detector sees it.
+    let info = try #require(PhotoInspector.inspect(src, fileExtension: ext))
+    #expect(info.hasGPS)
+    #expect(!(try GPSScrubber.detect(src)).isEmpty)
+    let before = PhotoCleaner.check(src, fileExtension: ext)
+    #expect(before.supported)
+    #expect(foundGPS(before), "\(before)")
+    let out = try PhotoCleaner.clean(src, fileExtension: ext)
+    #expect(PhotoCleaner.check(out, fileExtension: ext).kind == .noGPS)
+    #expect(dateTimeOriginal(out) == sampleDate)
+}
+
+@Test func cleanKeepsHEICDisparity() throws {
+    let src = PhotoSamples.make(.heic, disparity: true)
+    let out = try PhotoCleaner.clean(src, fileExtension: "heic")
+    let info = try #require(PhotoInspector.inspect(out, fileExtension: "heic"))
+    #expect(!info.hasGPS)
+    #expect(info.auxiliaryTypes.contains(kCGImageAuxiliaryDataTypeDisparity as String))
+}
+
+@Test func cleanWithoutGPSReturnsSameBytes() throws {
+    let data = PhotoSamples.make(.jpeg, gps: false)
+    #expect(PhotoCleaner.check(data, fileExtension: "jpg") == PhotoCheck(kind: .noGPS, supported: true))
+    #expect(try PhotoCleaner.clean(data, fileExtension: "jpg") == data)
+}
+
+/// Cut inside the Exif block (its GPS IFD starts at byte 168): ImageIO opens it as 0×0 and sees no GPS,
+/// the detector cannot walk the cut TIFF. A byte copy would carry the GPS IFD head, so it is refused.
+@Test func cleanFailsOnTruncatedJPEG() {
+    let data = Data(PhotoSamples.make(.jpeg).prefix(200))
+    #expect(PhotoCleaner.check(data, fileExtension: "jpg").kind == .notImage)
+    #expect(throws: PhotoCleanError.self) { try PhotoCleaner.clean(data, fileExtension: "jpg") }
+}
+
+@Test func bmpIsUnsupported() throws {
+    let data = PhotoSamples.make(.bmp, gps: false)
+    #expect(PhotoCleaner.check(data, fileExtension: "bmp") == PhotoCheck(kind: .noGPS, supported: false))
+    #expect(try PhotoCleaner.clean(data, fileExtension: "bmp") == data)
+}
+
+@Test func notImageCheck() {
+    let data = Data("hello".utf8)
+    #expect(PhotoCleaner.check(data, fileExtension: nil).kind == .notImage)
+    #expect(throws: PhotoCleanError.notAnImage) { try PhotoCleaner.clean(data, fileExtension: nil) }
+}
+
+/// ImageIO refuses GPS nested in an XMP struct; the scrubber takes over and keeps the sibling City.
+@Test(arguments: [("jpg", UTType.jpeg), ("heic", .heic)])
+func cleanFallsBackOnNestedXMPGPS(ext: String, type: UTType) throws {
+    let src = PhotoSamples.makeNestedXMPGPS(type)
+    #expect(foundGPS(PhotoCleaner.check(src, fileExtension: ext)))
+    let out = try PhotoCleaner.clean(src, fileExtension: ext)
+    #expect(PhotoCleaner.check(out, fileExtension: ext).kind == .noGPS)
+    #expect(out == (try GPSScrubber.scrub(src)).data)
+    let copy = try #require(CGImageSourceCreateWithData(out as CFData, nil))
+    let meta = try #require(CGImageSourceCopyMetadataAtIndex(copy, 0, nil))
+    let city = CGImageMetadataCopyStringValueWithPath(meta, nil, "Iptc4xmpExt:LocationCreated.Iptc4xmpExt:City" as CFString)
+    #expect(city as String? == "Moscow")
+}
+
+/// ImageIO only rewrites index 0; GPS on the second TIFF page goes to the scrubber.
+@Test func cleanFallsBackOnGPSBeyondFirstImage() throws {
+    let src = PhotoSamples.makeGPSOnSecondImage(.tiff)
+    #expect(foundGPS(PhotoCleaner.check(src, fileExtension: "tiff")))
+    let out = try PhotoCleaner.clean(src, fileExtension: "tiff")
+    #expect(PhotoCleaner.check(out, fileExtension: "tiff").kind == .noGPS)
+    #expect(out == (try GPSScrubber.scrub(src)).data)
+    #expect(PhotoInspector.inspect(out, fileExtension: "tiff")?.imageCount == 2)
+}

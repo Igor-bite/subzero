@@ -49,7 +49,8 @@ let package = Package(
         .testTarget(
             name: "SubzeroSystemTests",
             dependencies: ["SubzeroCore", "SubzeroSystem"],
-            path: "Tests/SubzeroSystemTests"
+            path: "Tests/SubzeroSystemTests",
+            resources: [.copy("Fixtures")]
         ),
         .testTarget(
             name: "SubzeroEngineTests",
