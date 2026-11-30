@@ -74,3 +74,18 @@ func stripRemovesGPSKeepsExif(_ type: UTType) throws {
     #expect(info.metadataPaths.contains { $0.contains("exif:UserComment") })
     #expect(!info.metadataPaths.contains { $0.localizedCaseInsensitiveContains("gps") })
 }
+
+@Test(arguments: [UTType.jpeg, .heic])
+func nestedXMPGPSIsDetectedAndRefused(_ type: UTType) throws {
+    let src = PhotoSamples.makeNestedXMPGPS(type)
+    let info = try #require(PhotoInspector.inspect(src, fileExtension: nil))
+    #expect(info.hasGPS)
+    #expect(throws: ImageIOGPSError.nestedGPS) { try ImageIOGPSRemover.strip(src, typeIdentifier: type.identifier) }
+}
+
+@Test func stripRefusesGPSBeyondFirstImage() throws {
+    let src = PhotoSamples.makeGPSOnSecondImage(.tiff)
+    let info = try #require(PhotoInspector.inspect(src, fileExtension: nil))
+    #expect(info.imageCount == 2 && info.hasGPS)
+    #expect(throws: ImageIOGPSError.gpsBeyondFirstImage) { try ImageIOGPSRemover.strip(src, typeIdentifier: UTType.tiff.identifier) }
+}

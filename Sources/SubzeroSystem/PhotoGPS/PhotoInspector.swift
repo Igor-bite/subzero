@@ -42,13 +42,10 @@ public enum PhotoInspector {
         var coordinate: PhotoCoordinate?
         for i in 0..<count {
             let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any]
-            if let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any], !gps.isEmpty {
-                hasGPS = true
-                if coordinate == nil { coordinate = Self.coordinate(from: gps) }
+            if let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any], !gps.isEmpty, coordinate == nil {
+                coordinate = Self.coordinate(from: gps)
             }
-            if !hasGPS, let meta = CGImageSourceCopyMetadataAtIndex(src, i, nil), !gpsPaths(in: meta).isEmpty {
-                hasGPS = true
-            }
+            if !hasGPS { hasGPS = imageHasGPS(src, index: i) }
         }
 
         let props0 = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] ?? [:]
@@ -75,6 +72,14 @@ public enum PhotoInspector {
             metadataPaths: paths,
             propertyGroups: Set(props0.keys.map { $0 as String }).subtracting([kCGImagePropertyGPSDictionary as String])
         )
+    }
+
+    /// `{GPS}` dictionary non-empty, or a GPS-named metadata tag, at this index.
+    static func imageHasGPS(_ src: CGImageSource, index: Int) -> Bool {
+        let props = CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [CFString: Any]
+        if let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any], !gps.isEmpty { return true }
+        if let meta = CGImageSourceCopyMetadataAtIndex(src, index, nil), !gpsPaths(in: meta).isEmpty { return true }
+        return false
     }
 
     private static func coordinate(from gps: [CFString: Any]) -> PhotoCoordinate? {

@@ -54,6 +54,39 @@ enum PhotoSamples {
         return data as Data
     }
 
+    /// XMP struct `Iptc4xmpExt:LocationCreated` holding `GPSLatitude` and `City` (nested GPS tag).
+    static func makeNestedXMPGPS(_ type: UTType) -> Data {
+        let ns = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/" as CFString
+        let m = CGImageMetadataCreateMutable()
+        CGImageMetadataRegisterNamespaceForPrefix(m, ns, "Iptc4xmpExt" as CFString, nil)
+        func tag(_ ns: CFString, _ prefix: String, _ name: String, _ type: CGImageMetadataType, _ v: CFTypeRef) -> CGImageMetadataTag {
+            CGImageMetadataTagCreate(ns, prefix as CFString, name as CFString, type, v)!
+        }
+        let lat = tag(kCGImageMetadataNamespaceExif, "exif", "GPSLatitude", .string, "55,45.348N" as CFString)
+        let city = tag(ns, "Iptc4xmpExt", "City", .string, "Moscow" as CFString)
+        let location = tag(ns, "Iptc4xmpExt", "LocationCreated", .structure,
+                           ["exif:GPSLatitude": lat, "Iptc4xmpExt:City": city] as CFDictionary)
+        CGImageMetadataSetTagWithPath(m, nil, "Iptc4xmpExt:LocationCreated" as CFString, location)
+        let data = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImageAndMetadata(dest, image(), m, nil)
+        precondition(CGImageDestinationFinalize(dest), "cannot generate nested XMP sample")
+        return data as Data
+    }
+
+    /// Two images; GPS only on the second one.
+    static func makeGPSOnSecondImage(_ type: UTType) -> Data {
+        let data = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 2, nil)!
+        CGImageDestinationAddImage(dest, image(), nil)
+        CGImageDestinationAddImage(dest, image(), [kCGImagePropertyGPSDictionary: [
+            kCGImagePropertyGPSLatitude: 55.7558, kCGImagePropertyGPSLatitudeRef: "N",
+            kCGImagePropertyGPSLongitude: 37.6173, kCGImagePropertyGPSLongitudeRef: "E",
+        ] as [CFString: Any]] as CFDictionary)
+        precondition(CGImageDestinationFinalize(dest), "cannot generate two-image sample")
+        return data as Data
+    }
+
     static let psd = UTType("com.adobe.photoshop-image")!
     static let avif = UTType("public.avif")!
 }
