@@ -103,4 +103,27 @@ struct GPSScrubberTests {
     @Test func unknownDataIsUnsupported() {
         #expect(throws: GPSScrubError.unsupported) { try GPSScrubber.scrub(Data("hello".utf8)) }
     }
+
+    @Test(.timeLimit(.minutes(1))) func manyExifSignaturesStayLinear() throws {
+        let block = Array(Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropFirst(2).dropLast(8))
+        var buf: [UInt8] = [0xFF, 0xD8]
+        for _ in 0..<20_000 { buf += block }
+        let offsets = EmbeddedExif.wipeAll(&buf)
+        #expect(offsets.count == 20_000)
+        #expect(EmbeddedExif.wipeAll(&buf).isEmpty)
+    }
+
+    @Test func failedExifBlockIsRolledBack() throws {
+        var bad = Fix.tiff()
+        try bad.setU32(0x7000, at: 34, .little)   // следующий IFD вне границ: wipe бросает после затирания GPS
+        let good = Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropLast(8)
+        let badBlock = Fix.jpeg(exif: bad, xmp: nil).dropFirst(2).dropLast(8)
+        var buf = Array(good) + Array(badBlock)
+        let badRange = good.count..<buf.count
+        let badBefore = Array(buf[badRange])
+        let offsets = EmbeddedExif.wipeAll(&buf)
+        #expect(offsets.count == 1)
+        #expect(Array(buf[badRange]) == badBefore)
+        #expect(Array(buf[..<good.count]) != Array(good))
+    }
 }
