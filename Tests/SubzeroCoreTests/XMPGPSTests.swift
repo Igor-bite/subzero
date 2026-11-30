@@ -106,7 +106,8 @@ struct XMPGPSTests {
     @Test func unterminatedPacketDoesNotHideOtherKind() {
         let xml = "<x:xmpmeta><a/> <x:xapmeta><d a:GPSLatitude=\"1\"/></x:xapmeta>"
         var b = Array(xml.utf8)
-        #expect(XMPGPS.wipe(&b, in: 0..<b.count).filter { $0.kind == .xmp }.count == 1)
+        // The unterminated tail holds no GPS name once the later packet is wiped: no `.unparsed`.
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count).map(\.kind) == [.xmp])
         #expect(!String(decoding: b, as: UTF8.self).contains("GPSLatitude"))
     }
 

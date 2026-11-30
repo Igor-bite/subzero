@@ -15,6 +15,8 @@ public enum PhotoFiles {
 
     /// The whole file, after checking its size: over `maxReadSize` throws `PhotoReadError.tooLarge` without reading.
     public static func read(_ url: URL) throws -> Data {
+        var url = url
+        url.removeAllCachedResourceValues()   // the size seen at check time may be stale by save time
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey])
         if let size = values.fileSize ?? values.totalFileAllocatedSize, size > maxReadSize {
             throw PhotoReadError.tooLarge
@@ -88,7 +90,12 @@ public enum PhotoFiles {
         // Short name: the original (possibly long Cyrillic) name must not push the temp past NAME_MAX.
         let tmp = dir.appendingPathComponent(".subzero-\(UUID().uuidString).tmp")
         defer { try? fm.removeItem(at: tmp) }
-        try createExclusively(data, at: tmp.path)
+        try data.write(to: tmp)
+        do {
+            let handle = try FileHandle(forWritingTo: tmp)
+            defer { try? handle.close() }
+            try handle.synchronize()   // fsync, closed before the rename
+        }
         if rename(tmp.path, destination.path) != 0 {
             let code = errno
             // FAT/exFAT and some SMB mounts have no exclusive rename. There, create the destination with
@@ -107,7 +114,6 @@ public enum PhotoFiles {
         }
     }
 
-    /// Creates `path` (never an existing file), writes `data` and `fsync`s it. Removes the file on failure.
     private static func createExclusively(_ data: Data, at path: String) throws {
         let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }

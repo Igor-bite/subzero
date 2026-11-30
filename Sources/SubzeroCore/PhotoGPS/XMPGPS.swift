@@ -31,7 +31,9 @@ enum XMPGPS {
         var spans: [Range<Int>] = []
         var unparsed: [Int] = []
         var closes = Closes()
-        var unterminated = Set<[UInt8]>()
+        /// Первый незакрытый пакет каждого вида; его хвост проверяется после затирания: в нём могут лежать
+        /// полные пакеты другого вида, чьи GPS-свойства затираются.
+        var unterminated: [[UInt8]: Int] = [:]
         var i = lo
         while i + 10 <= hi {
             guard bytes[i] == lt, bytes[i + 1] == UInt8(ascii: "x"), bytes[i + 2] == colon,
@@ -39,7 +41,7 @@ enum XMPGPS {
             // Без закрывающего тега этот пакет не полон, как и любой следующий того же вида: они лежат
             // внутри уже проверенного хвоста.
             guard let close = closes.first(kind, in: bytes, from: i, hi) else {
-                if unterminated.insert(kind).inserted, hasGPSLikeName(bytes, i..<hi) { unparsed.append(i) }
+                if unterminated[kind] == nil { unterminated[kind] = i }
                 i += 1
                 continue
             }
@@ -53,6 +55,7 @@ enum XMPGPS {
             }
         }
         for s in spans { for k in s { bytes[k] = 0x20 } }
+        unparsed += unterminated.values.sorted().filter { hasGPSLikeName(bytes, $0..<hi) }
         return spans.map { GPSFinding(kind: .xmp, offset: $0.lowerBound) }
             + unparsed.map { GPSFinding(kind: .unparsed, offset: $0) }
     }
