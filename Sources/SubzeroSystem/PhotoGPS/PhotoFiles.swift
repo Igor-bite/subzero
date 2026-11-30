@@ -38,19 +38,27 @@ public enum PhotoFiles {
     /// Writes `data` to a temp file beside `destination`, then moves it into place with `RENAME_EXCL`,
     /// so an existing file is never replaced. The temp file is removed on any failure.
     public static func write(_ data: Data, to destination: URL, datesFrom source: URL) throws {
+        try write(data, to: destination, datesFrom: source) { renamex_np($0, $1, UInt32(RENAME_EXCL)) }
+    }
+
+    /// Same as the public `write`; the exclusive rename is injectable for tests.
+    static func write(_ data: Data, to destination: URL, datesFrom source: URL,
+                      rename: (String, String) -> Int32) throws {
         let fm = FileManager.default
         let dir = destination.deletingLastPathComponent()
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent(".\(destination.lastPathComponent).subzero-\(UUID().uuidString)")
-        do {
-            try data.write(to: tmp)
-            if renamex_np(tmp.path, destination.path, UInt32(RENAME_EXCL)) != 0 {
-                let code = errno
+        // Short name: the original (possibly long Cyrillic) name must not push the temp past NAME_MAX.
+        let tmp = dir.appendingPathComponent(".subzero-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        try data.write(to: tmp)
+        if rename(tmp.path, destination.path) != 0 {
+            let code = errno
+            // FAT/exFAT and some SMB mounts have no exclusive rename. There, create the destination with
+            // O_EXCL (still never overwrites) instead of an atomic rename.
+            guard code == ENOTSUP || code == EINVAL else {
                 throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
             }
-        } catch {
-            try? fm.removeItem(at: tmp)
-            throw error
+            try createExclusively(data, at: destination.path)
         }
         // Dates are best-effort: the copy is already in place and valid, so a failure here is ignored.
         if let attrs = try? fm.attributesOfItem(atPath: source.path) {
@@ -58,6 +66,30 @@ public enum PhotoFiles {
             if let created = attrs[.creationDate] { dates[.creationDate] = created }
             if let modified = attrs[.modificationDate] { dates[.modificationDate] = modified }
             if !dates.isEmpty { try? fm.setAttributes(dates, ofItemAtPath: destination.path) }
+        }
+    }
+
+    private static func createExclusively(_ data: Data, at path: String) throws {
+        let fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var failure: Int32 = 0
+        data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress! + offset, raw.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    failure = errno
+                    return
+                }
+                offset += n
+            }
+        }
+        if failure == 0, fsync(fd) != 0 { failure = errno }
+        if close(fd) != 0, failure == 0 { failure = errno }
+        if failure != 0 {
+            unlink(path)
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
         }
     }
 }

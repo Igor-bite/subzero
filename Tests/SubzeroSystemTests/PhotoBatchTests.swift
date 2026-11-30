@@ -144,6 +144,26 @@ private func touch(_ url: URL, _ bytes: String = "x") throws {
         #expect(left.isEmpty)
     }
 
+    @Test func writeFallsBackWhenExclusiveRenameUnsupported() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appendingPathComponent("src.jpg")
+        try touch(src)
+        let unsupported: (String, String) -> Int32 = { _, _ in errno = ENOTSUP; return -1 }
+
+        let dest = root.appendingPathComponent("out/o.jpg")
+        try PhotoFiles.write(Data("bytes".utf8), to: dest, datesFrom: src, rename: unsupported)
+        #expect(try Data(contentsOf: dest) == Data("bytes".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dest.deletingLastPathComponent().path) == ["o.jpg"])
+
+        var code: POSIXErrorCode?
+        do { try PhotoFiles.write(Data("other".utf8), to: dest, datesFrom: src, rename: unsupported) }
+        catch let e as POSIXError { code = e.code }
+        #expect(code == .EEXIST)
+        #expect(try Data(contentsOf: dest) == Data("bytes".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dest.deletingLastPathComponent().path) == ["o.jpg"])
+    }
+
     @Test func videoDetection() {
         #expect(PhotoBatch.isVideo(URL(fileURLWithPath: "/x/a.MOV")))
         #expect(PhotoBatch.isVideo(URL(fileURLWithPath: "/x/b.mp4")))
