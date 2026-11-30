@@ -55,4 +55,31 @@ struct TIFFGPSTests {
         var b = Fix.tiff(magic: 43)
         #expect(throws: GPSScrubError.unsupported) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
     }
+
+    // Поля записей IFD0 в Fix.tiff(): Model-запись с 10, GPSInfo-запись с 22 (tag, type +2, count +4).
+    @Test func rejectsGPSInfoWithWrongType() throws {
+        var b = Fix.tiff()
+        try b.setU16(3, at: 24, .little)   // SHORT вместо LONG
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
+    }
+
+    @Test func rejectsGPSInfoWithWrongCount() throws {
+        var b = Fix.tiff()
+        try b.setU32(2, at: 26, .little)
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
+    }
+
+    @Test func rejectsSubIFDsWithWrongType() throws {
+        var b = Fix.tiff()
+        try b.setU16(0x014A, at: 10, .little)   // Model-запись становится SubIFDs, тип ASCII
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
+    }
+
+    @Test func rejectsTooManySubIFDs() throws {
+        var b = Fix.tiff()
+        try b.setU16(0x014A, at: 10, .little)
+        try b.setU16(4, at: 12, .little)
+        try b.setU32(1_000_000, at: 14, .little)
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
+    }
 }

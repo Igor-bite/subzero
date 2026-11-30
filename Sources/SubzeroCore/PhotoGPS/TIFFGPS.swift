@@ -5,6 +5,8 @@ enum TIFFGPS {
     private static let gpsInfoTag: UInt16 = 0x8825
     private static let subIFDsTag: UInt16 = 0x014A
     private static let maxChain = 16
+    /// Общий бюджет IFD на файл (цепочка + SubIFD): защита от зависания на подложенных файлах.
+    private static let maxIFDs = 64
 
     /// - Parameters:
     ///   - tiff: смещение TIFF-заголовка; все смещения внутри TIFF отсчитываются от него.
@@ -79,6 +81,7 @@ enum TIFFGPS {
                 length += 1
                 guard length <= maxChain else { throw GPSScrubError.malformed("слишком длинная цепочка IFD") }
                 guard visited.insert(next).inserted else { throw GPSScrubError.malformed("цикл в цепочке IFD") }
+                guard visited.count <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
                 let (count, entries) = try header(b, ifd: next)
                 try scanEntries(&b, count: count, entries: entries, followSubIFDs: true)
                 next = Int(try b.u32(at: entries + 12 * count, order))
@@ -92,10 +95,17 @@ enum TIFFGPS {
                 let type = try b.u16(at: e + 2, order)
                 let n = Int(try b.u32(at: e + 4, order))
                 switch tag {
-                case gpsInfoTag where (type == 4 || type == 13) && n == 1:
+                case gpsInfoTag:
+                    guard (type == 4 || type == 13), n == 1 else {
+                        throw GPSScrubError.malformed("некорректная запись GPSInfo")
+                    }
                     let gps = Int(try b.u32(at: e + 8, order))
                     if gps != 0 { try wipeGPSIFD(&b, at: gps) }
-                case subIFDsTag where followSubIFDs && (type == 4 || type == 13) && n > 0:
+                case subIFDsTag where followSubIFDs:
+                    guard type == 4 || type == 13 else {
+                        throw GPSScrubError.malformed("некорректная запись SubIFDs")
+                    }
+                    guard n <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много SubIFD") }
                     let table = n == 1 ? e + 8 : start + Int(try b.u32(at: e + 8, order))
                     try require(table, 4 * n)
                     for k in 0..<n {
@@ -104,6 +114,7 @@ enum TIFFGPS {
                         guard visited.insert(sub).inserted else {
                             throw GPSScrubError.malformed("цикл в SubIFD")
                         }
+                        guard visited.count <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
                         let (c, en) = try header(b, ifd: sub)
                         try scanEntries(&b, count: c, entries: en, followSubIFDs: false)
                     }
