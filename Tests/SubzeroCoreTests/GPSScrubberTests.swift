@@ -186,7 +186,7 @@ struct GPSScrubberTests {
 
     @Test func failedExifBlockIsLeftUntouched() throws {
         var bad = Fix.tiff()
-        try bad.setU32(0x7000, at: 34, .little)   // следующий IFD вне границ: wipe бросает после затирания GPS
+        try bad.setU32(0xFFFF_FF00, at: Fix.latValueField, .little)   // значение GPSLatitude вне границ: wipe бросает
         let good = Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropLast(8)
         let badBlock = Fix.jpeg(exif: bad, xmp: nil).dropFirst(2).dropLast(8)
         var buf = Array(good) + Array(badBlock)

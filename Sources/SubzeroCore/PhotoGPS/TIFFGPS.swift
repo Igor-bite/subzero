@@ -4,9 +4,11 @@ import Foundation
 enum TIFFGPS {
     private static let gpsInfoTag: UInt16 = 0x8825
     private static let subIFDsTag: UInt16 = 0x014A
-    private static let maxChain = 16
-    /// Общий бюджет IFD на файл (цепочка + SubIFD): защита от зависания на подложенных файлах.
-    private static let maxIFDs = 64
+    /// Бюджет прочитанных записей на вызов `wipe`, по всем IFD, включая GPS IFD: подложенный файл может
+    /// направить много указателей в перекрывающиеся GPS IFD, и каждая запись стоит диапазона на затирание.
+    static let maxEntries = 200_000
+    /// Предохранитель: всего IFD на вызов (цепочка, SubIFD, GPS IFD).
+    static let maxIFDs = 4096
 
     /// - Parameters:
     ///   - tiff: смещение TIFF-заголовка; все смещения внутри TIFF отсчитываются от него.
@@ -41,7 +43,7 @@ enum TIFFGPS {
         } else {
             try walker.walkChain(&bytes, from: ifd0)
         }
-        for r in walker.toZero { try bytes.zero(r) }
+        for r in walker.mergedRanges() { try bytes.zero(r) }
         return walker.wiped
     }
 
@@ -54,6 +56,9 @@ enum TIFFGPS {
         /// Диапазоны, которые будут затёрты после успешной валидации всей структуры.
         var toZero: [Range<Int>] = []
         var gpsSeen = Set<Int>()
+        /// Прочитано IFD и записей в них (см. `maxIFDs`, `maxEntries`).
+        var ifds = 0
+        var entriesRead = 0
 
         init(start: Int, end: Int, order: ByteOrder) {
             self.start = start
@@ -70,32 +75,50 @@ enum TIFFGPS {
             return at
         }
 
-        func entry(_ b: [UInt8], ifd: Int, _ i: Int) -> Int { start + ifd + 2 + 12 * i }
-
-        /// Читает размер IFD: число записей и абсолютное смещение блока записей.
-        func header(_ b: [UInt8], ifd: Int) throws -> (count: Int, entries: Int) {
+        /// Число записей и абсолютное начало их блока; nil, если IFD вместе с указателем
+        /// на следующий не помещается в TIFF.
+        func directory(_ b: [UInt8], at ifd: Int) -> (count: Int, entries: Int)? {
             let abs = start + ifd
-            try require(abs, 2)
-            let count = Int(try b.u16(at: abs, order))
-            try require(abs, 2 + 12 * count + 4)
+            guard ifd >= 0, abs <= end - 2, let count = try? Int(b.u16(at: abs, order)),
+                  2 + 12 * count + 4 <= end - abs
+            else { return nil }
             return (count, abs + 2)
         }
 
+        func header(_ b: [UInt8], ifd: Int) throws -> (count: Int, entries: Int) {
+            guard let dir = directory(b, at: ifd) else { throw GPSScrubError.malformed("IFD вне границ TIFF") }
+            return dir
+        }
+
+        /// Учитывает прочитанный IFD и его записи в бюджетах.
+        mutating func charge(entries count: Int) throws {
+            ifds += 1
+            entriesRead += count
+            guard ifds <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
+            guard entriesRead <= TIFFGPS.maxEntries else { throw GPSScrubError.malformed("слишком много записей IFD") }
+        }
+
+        /// IFD0 обязан читаться. Плохой указатель на следующий IFD (за границей, цикл) и цепочка длиннее
+        /// `maxIFDs` заканчивают обход без ошибки: дальше не пройдёт и другой читатель.
         mutating func walkChain(_ b: inout [UInt8], from first: Int) throws {
             var next = first
-            var length = 0
-            while next != 0 {
-                length += 1
-                guard length <= maxChain else { throw GPSScrubError.malformed("слишком длинная цепочка IFD") }
-                guard visited.insert(next).inserted else { throw GPSScrubError.malformed("цикл в цепочке IFD") }
-                guard visited.count <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
-                let (count, entries) = try header(b, ifd: next)
-                try scanEntries(&b, count: count, entries: entries, followSubIFDs: true)
-                next = Int(try b.u32(at: entries + 12 * count, order))
+            while next != 0, ifds < TIFFGPS.maxIFDs, visited.insert(next).inserted {
+                let dir: (count: Int, entries: Int)
+                if next == first {
+                    dir = try header(b, ifd: next)
+                } else if let found = directory(b, at: next) {
+                    dir = found
+                } else {
+                    return
+                }
+                try charge(entries: dir.count)
+                try scanEntries(&b, count: dir.count, entries: dir.entries, followSubIFDs: true)
+                next = Int(try b.u32(at: dir.entries + 12 * dir.count, order))
             }
         }
 
         mutating func scanEntries(_ b: inout [UInt8], count: Int, entries: Int, followSubIFDs: Bool) throws {
+            var sawGPS = false
             for i in 0..<count {
                 let e = entries + 12 * i
                 let tag = try b.u16(at: e, order)
@@ -103,6 +126,8 @@ enum TIFFGPS {
                 let n = Int(try b.u32(at: e + 4, order))
                 switch tag {
                 case gpsInfoTag:
+                    guard !sawGPS else { throw GPSScrubError.malformed("два указателя GPSInfo в одном IFD") }
+                    sawGPS = true
                     guard (type == 4 || type == 13), n == 1 else {
                         throw GPSScrubError.malformed("некорректная запись GPSInfo")
                     }
@@ -121,8 +146,8 @@ enum TIFFGPS {
                         guard visited.insert(sub).inserted else {
                             throw GPSScrubError.malformed("цикл в SubIFD")
                         }
-                        guard visited.count <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
                         let (c, en) = try header(b, ifd: sub)
+                        try charge(entries: c)
                         try scanEntries(&b, count: c, entries: en, followSubIFDs: false)
                     }
                 default: break
@@ -135,7 +160,7 @@ enum TIFFGPS {
         mutating func wipeGPSIFD(_ b: inout [UInt8], at ifd: Int) throws -> Bool {
             let (count, entries) = try header(b, ifd: ifd)
             guard count > 0, gpsSeen.insert(ifd).inserted else { return false }
-            var values: [Range<Int>] = []
+            try charge(entries: count)
             for i in 0..<count {
                 let e = entries + 12 * i
                 let type = Int(try b.u16(at: e + 2, order))
@@ -144,13 +169,26 @@ enum TIFFGPS {
                 if size > 4 {
                     let at = start + Int(try b.u32(at: e + 8, order))
                     try require(at, size)
-                    values.append(at..<at + size)
+                    toZero.append(at..<at + size)
                 }
             }
-            toZero += values
             toZero.append(start + ifd..<entries + 12 * count + 4)
             wiped.append(start + ifd)
             return true
+        }
+
+        /// `toZero`, отсортированные и слитые: перекрывающиеся значения затираются один раз,
+        /// так что запись не дороже размера данных.
+        func mergedRanges() -> [Range<Int>] {
+            var out: [Range<Int>] = []
+            for r in toZero.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if let last = out.last, r.lowerBound <= last.upperBound {
+                    out[out.count - 1] = last.lowerBound..<max(last.upperBound, r.upperBound)
+                } else {
+                    out.append(r)
+                }
+            }
+            return out
         }
 
         func typeSize(_ type: Int) throws -> Int {
