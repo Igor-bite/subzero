@@ -70,4 +70,23 @@ enum Fix {
         w.entry(3, 2, 2, inline: Array("E".utf8) + [0])
         w.entry(4, 5, 3, value: ratLon)
     }
+
+    /// XMP-пакет с GPS-свойствами в виде атрибутов и элементов (5 штук) и не-GPS свойствами.
+    static let xmp = """
+    <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+    <x:xmpmeta xmlns:x="adobe:ns:meta/">
+     <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+        xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/"
+        xmlns:drone-dji="http://www.dji.com/drone-dji/1.0/"
+        exif:GPSLatitude="55,45.348N" drone-dji:GpsLatitude="+55.7558" xmp:CreateDate="2024-01-01">
+       <exif:GPSLongitude>37,37.038E</exif:GPSLongitude>
+       <exif:GPSVersionID/>
+       <exif:GPSAltitude rdf:datatype="x">150/1</exif:GPSAltitude>
+       <dc:title>Title</dc:title>
+      </rdf:Description>
+     </rdf:RDF>
+    </x:xmpmeta>
+    <?xpacket end="w"?>
+    """
 }
