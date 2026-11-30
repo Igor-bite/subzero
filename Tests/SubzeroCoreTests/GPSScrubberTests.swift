@@ -1,0 +1,106 @@
+import Foundation
+import Testing
+@testable import SubzeroCore
+
+struct GPSScrubberTests {
+    @Test func sniffsContainers() {
+        #expect(GPSScrubber.container(of: Data(Fix.jpeg(exif: nil, xmp: nil))) == .jpeg)
+        #expect(GPSScrubber.container(of: Data(Fix.png(exif: nil, xmp: nil))) == .png)
+        #expect(GPSScrubber.container(of: Data(Fix.webp(exif: nil, xmp: nil))) == .webp)
+        #expect(GPSScrubber.container(of: Data(Fix.gif(xmp: nil))) == .gif)
+        #expect(GPSScrubber.container(of: Data(Fix.tiff())) == .tiff)
+        #expect(GPSScrubber.container(of: Data(Fix.tiff(bigEndian: true))) == .tiff)
+        #expect(GPSScrubber.container(of: Data(Fix.tiff(magic: 0x4F52))) == .tiff)
+        #expect(GPSScrubber.container(of: Data("FUJIFILMCCD-RAW 0201".utf8)) == .raf)
+        #expect(GPSScrubber.container(of: Data([0xFF, 0x0A, 0x00, 0x00])) == .jxlCodestream)
+        #expect(GPSScrubber.container(of: Data("hello".utf8)) == nil)
+    }
+
+    @Test func scrubsJPEGExifAndXMP() throws {
+        let src = Data(Fix.jpeg(exif: Fix.tiff(), xmp: Fix.xmp))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.filter { $0.kind == .exif }.count == 1)
+        #expect(r.findings.filter { $0.kind == .xmp }.count == 5)
+        #expect(r.data.count == src.count)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func scrubsPNGAndFixesCRC() throws {
+        let src = Data(Fix.png(exif: Fix.tiff(), xmp: Fix.xmp))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.count == 6)
+        #expect(r.data != src)
+        let b = [UInt8](r.data)
+        var pos = 8
+        var chunks = 0
+        while pos < b.count {
+            let len = Int(try b.u32BE(at: pos))
+            let crc = try b.u32BE(at: pos + 8 + len)
+            #expect(crc == PNGChunks.crc32(b[(pos + 4)..<(pos + 8 + len)]))
+            pos += 12 + len
+            chunks += 1
+        }
+        #expect(chunks == 5)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func truncatedPNGIsMalformed() {
+        let full = Fix.png(exif: Fix.tiff(), xmp: Fix.xmp)
+        #expect(throws: GPSScrubError.self) { try GPSScrubber.scrub(Data(full.dropLast(20))) }
+    }
+
+    @Test func scrubsWebPWithAndWithoutExifPrefix() throws {
+        for prefix in [true, false] {
+            let src = Data(Fix.webp(exif: Fix.tiff(), exifPrefix: prefix, xmp: nil))
+            let r = try GPSScrubber.scrub(src)
+            #expect(r.findings.filter { $0.kind == .exif }.count == 1)
+            #expect(r.data.count == src.count)
+            #expect(try GPSScrubber.detect(r.data).isEmpty)
+        }
+        let withXMP = try GPSScrubber.scrub(Data(Fix.webp(exif: nil, xmp: Fix.xmp)))
+        #expect(withXMP.findings.filter { $0.kind == .xmp }.count == 5)
+    }
+
+    @Test func scrubsGIFXMP() throws {
+        let src = Data(Fix.gif(xmp: Fix.xmp))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.count == 5)
+        #expect(r.data.count == src.count)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func scrubsTIFFBasedRaw() throws {
+        let r = try GPSScrubber.scrub(Data(Fix.tiff(bigEndian: true)))
+        #expect(r.findings.count == 1)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func scrubsRAFPreview() throws {
+        let raf = Array("FUJIFILMCCD-RAW 0201".utf8) + Fix.jpeg(exif: Fix.tiff(), xmp: Fix.xmp)
+        let r = try GPSScrubber.scrub(Data(raf))
+        #expect(r.findings.count == 6)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func scrubsEmbeddedPreviewExif() throws {
+        let src = Data(Fix.tiff() + Fix.jpeg(exif: Fix.tiff(), xmp: nil))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.count == 2)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    @Test func tiffErrorsPropagate() {
+        #expect(throws: GPSScrubError.unsupported) { try GPSScrubber.scrub(Data(Fix.tiff(magic: 43))) }
+    }
+
+    @Test func cleanFileIsUnchanged() throws {
+        let src = Data(Fix.jpeg(exif: Fix.tiff(gps: false), xmp: nil))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.isEmpty)
+        #expect(r.data == src)
+    }
+
+    @Test func unknownDataIsUnsupported() {
+        #expect(throws: GPSScrubError.unsupported) { try GPSScrubber.scrub(Data("hello".utf8)) }
+    }
+}

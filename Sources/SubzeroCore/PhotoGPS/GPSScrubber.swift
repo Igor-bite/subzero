@@ -1,0 +1,86 @@
+import Foundation
+
+public struct GPSFinding: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable { case exif, xmp }
+    public let kind: Kind
+    /// Абсолютное смещение в файле.
+    public let offset: Int
+}
+
+public struct GPSScrubResult: Equatable, Sendable {
+    public let data: Data
+    /// Пусто — `data` равен входным данным.
+    public let findings: [GPSFinding]
+}
+
+public enum PhotoContainer: Equatable, Sendable {
+    case jpeg, png, webp, gif, tiff, raf, isobmff, jxlContainer, jxlCodestream
+}
+
+public enum GPSScrubber {
+    public static func container(of data: Data) -> PhotoContainer? {
+        let b = [UInt8](data.prefix(16))
+        func has(_ prefix: [UInt8], at: Int = 0) -> Bool {
+            b.count >= at + prefix.count && Array(b[at..<(at + prefix.count)]) == prefix
+        }
+        func ascii(_ s: String) -> [UInt8] { Array(s.utf8) }
+
+        if has([0xFF, 0xD8, 0xFF]) { return .jpeg }
+        if has([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return .png }
+        if has(ascii("RIFF")) && has(ascii("WEBP"), at: 8) { return .webp }
+        if has(ascii("GIF87a")) || has(ascii("GIF89a")) { return .gif }
+        if has(ascii("FUJIFILMCCD-RAW")) { return .raf }
+        if has([0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A]) { return .jxlContainer }
+        if has([0xFF, 0x0A]) { return .jxlCodestream }
+        if has(ascii("ftyp"), at: 4) { return .isobmff }
+        if b.count >= 4 {
+            let big: Bool
+            switch (b[0], b[1]) {
+            case (0x49, 0x49): big = false
+            case (0x4D, 0x4D): big = true
+            default: return nil
+            }
+            let magic = big ? UInt16(b[2]) << 8 | UInt16(b[3]) : UInt16(b[3]) << 8 | UInt16(b[2])
+            if [42, 43, 0x4F52, 0x5352, 0x0055].contains(magic) { return .tiff }
+        }
+        return nil
+    }
+
+    public static func detect(_ data: Data) throws -> [GPSFinding] {
+        try scrub(data).findings
+    }
+
+    public static func scrub(_ data: Data) throws -> GPSScrubResult {
+        guard let container = container(of: data) else { throw GPSScrubError.unsupported }
+        var bytes = [UInt8](data)   // работаем на копии: при ошибке частично затёртое не возвращается
+        var findings: [GPSFinding] = []
+
+        switch container {
+        case .jpeg, .raf:
+            findings = sweep(&bytes)
+        case .gif:
+            findings = xmpSweep(&bytes)
+        case .tiff:
+            let wiped = try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count)
+            findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + sweep(&bytes)
+        case .png:
+            findings = try PNGChunks.scrub(&bytes)
+        case .webp:
+            findings = try WebPChunks.scrub(&bytes)
+        case .jxlCodestream:
+            break
+        case .isobmff, .jxlContainer:
+            throw GPSScrubError.unsupported
+        }
+        return GPSScrubResult(data: findings.isEmpty ? data : Data(bytes), findings: findings)
+    }
+
+    /// EmbeddedExif + XMP по всему файлу.
+    private static func sweep(_ bytes: inout [UInt8]) -> [GPSFinding] {
+        EmbeddedExif.wipeAll(&bytes).map { GPSFinding(kind: .exif, offset: $0) } + xmpSweep(&bytes)
+    }
+
+    private static func xmpSweep(_ bytes: inout [UInt8]) -> [GPSFinding] {
+        XMPGPS.wipe(&bytes, in: 0..<bytes.count).map { GPSFinding(kind: .xmp, offset: $0) }
+    }
+}

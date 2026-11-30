@@ -89,4 +89,61 @@ enum Fix {
     </x:xmpmeta>
     <?xpacket end="w"?>
     """
+
+    // MARK: Контейнеры
+
+    private static func be32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (24 - 8 * $0)) } }
+    private static func le32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }
+
+    /// Независимая от `PNGChunks` реализация CRC-32 (побитовая).
+    static func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var c: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            c ^= UInt32(b)
+            for _ in 0..<8 { c = c & 1 == 1 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
+        }
+        return ~c
+    }
+
+    private static func app1(_ payload: [UInt8]) -> [UInt8] {
+        let n = payload.count + 2
+        return [0xFF, 0xE1, UInt8(n >> 8), UInt8(n & 0xFF)] + payload
+    }
+
+    static func jpeg(exif: [UInt8]?, xmp: String?) -> [UInt8] {
+        var b: [UInt8] = [0xFF, 0xD8]
+        if let exif { b += app1(Array("Exif".utf8) + [0, 0] + exif) }
+        if let xmp { b += app1(Array("http://ns.adobe.com/xap/1.0/".utf8) + [0] + Array(xmp.utf8)) }
+        return b + [0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22, 0xFF, 0xD9]
+    }
+
+    static func pngChunk(_ type: String, _ data: [UInt8]) -> [UInt8] {
+        let body = Array(type.utf8) + data
+        return be32(data.count) + body + be32(Int(crc32(body)))
+    }
+
+    static func png(exif: [UInt8]?, xmp: String?) -> [UInt8] {
+        var b: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        b += pngChunk("IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0])
+        if let exif { b += pngChunk("eXIf", exif) }
+        if let xmp { b += pngChunk("iTXt", Array("XML:com.adobe.xmp".utf8) + [0, 0, 0, 0, 0] + Array(xmp.utf8)) }
+        return b + pngChunk("IDAT", [1, 2, 3]) + pngChunk("IEND", [])
+    }
+
+    private static func riffChunk(_ type: String, _ data: [UInt8]) -> [UInt8] {
+        Array(type.utf8) + le32(data.count) + data + (data.count % 2 == 1 ? [0] : [])
+    }
+
+    static func webp(exif: [UInt8]?, exifPrefix: Bool = true, xmp: String?) -> [UInt8] {
+        var body = Array("WEBP".utf8) + riffChunk("VP8X", [UInt8](repeating: 0, count: 10))
+        if let exif { body += riffChunk("EXIF", (exifPrefix ? Array("Exif".utf8) + [0, 0] : []) + exif) }
+        if let xmp { body += riffChunk("XMP ", Array(xmp.utf8)) }
+        return Array("RIFF".utf8) + le32(body.count) + body
+    }
+
+    static func gif(xmp: String?) -> [UInt8] {
+        var b = Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0]
+        if let xmp { b += [0x21, 0xFF, 0x0B] + Array("XMP DataXMP".utf8) + Array(xmp.utf8) + [0] }
+        return b + [0x3B]
+    }
 }
