@@ -10,6 +10,10 @@ public enum GPSTagName {
 }
 
 /// Затирает пробелами GPS-свойства в несжатых XMP-пакетах. Длина буфера не меняется.
+///
+/// Пакет — от `<x:xmpmeta` (или `<x:xapmeta`) до первого закрывающего тега того же вида; весь разбор
+/// внутри пакета ограничен этим тегом, а после сломанного пакета поиск продолжается за ним. Так проход
+/// линеен по размеру буфера, сколько бы незакрытых элементов и пакетов в нём ни было.
 enum XMPGPS {
     private static let lt = UInt8(ascii: "<"), gt = UInt8(ascii: ">"), slash = UInt8(ascii: "/")
     private static let colon = UInt8(ascii: ":"), eq = UInt8(ascii: "=")
@@ -20,14 +24,19 @@ enum XMPGPS {
         let lo = max(0, range.lowerBound), hi = min(bytes.count, range.upperBound)
         guard lo < hi else { return [] }
         var spans: [Range<Int>] = []
+        var closes = Closes()
         var i = lo
         while i + 10 <= hi {
             guard bytes[i] == lt, bytes[i + 1] == UInt8(ascii: "x"), bytes[i + 2] == colon,
                   let kind = packetKind(bytes, at: i + 3, hi) else { i += 1; continue }
+            // Без закрывающего тега этот пакет не полон, как и любой следующий того же вида.
+            guard let close = closes.first(kind, in: bytes, from: i, hi) else { i += 1; continue }
             var found: [Range<Int>] = []
-            switch scanPacket(bytes, from: i, hi, closing: kind, &found) {
-            case .success(let end): spans += found; i = end
-            case .failure(let at): i = max(at, i + 1)
+            if let end = scanPacket(bytes, from: i, closeAt: close.lowerBound, closeEnd: close.upperBound, hi, &found) {
+                spans += found
+                i = end
+            } else {
+                i = close.upperBound
             }
         }
         for s in spans { for k in s { bytes[k] = 0x20 } }
@@ -42,7 +51,31 @@ enum XMPGPS {
         return nil
     }
 
-    private enum Outcome { case success(end: Int), failure(at: Int) }
+    /// Первые закрывающие `</x:xmpmeta`/`</x:xapmeta` после места поиска, с запоминанием: поиск идёт только
+    /// вперёд, так что за весь проход каждый вид просматривается один раз.
+    private struct Closes {
+        /// Вид → (откуда искали, найденный диапазон тега или nil, если до конца буфера его нет).
+        private var cache: [[UInt8]: (from: Int, found: Range<Int>?)] = [:]
+
+        mutating func first(_ kind: [UInt8], in b: [UInt8], from: Int, _ hi: Int) -> Range<Int>? {
+            if let hit = cache[kind], hit.from <= from {
+                guard let found = hit.found else { return nil }
+                if found.lowerBound >= from { return found }
+            }
+            let tag = Array("</x:".utf8) + kind
+            var k = from
+            var found: Range<Int>?
+            while k + tag.count <= hi {
+                if b[k] == tag[0], (1..<tag.count).allSatisfy({ b[k + $0] == tag[$0] }) {
+                    found = k..<(k + tag.count)
+                    break
+                }
+                k += 1
+            }
+            cache[kind] = (from, found)
+            return found
+        }
+    }
 
     private struct Tag {
         var nameRange: Range<Int>
@@ -117,36 +150,27 @@ enum XMPGPS {
         return find(">", from: i + 1)
     }
 
-    /// Проходит пакет от `start` до закрывающего `</x:kind>`, собирая диапазоны GPS-свойств.
-    private static func scanPacket(_ b: [UInt8], from start: Int, _ hi: Int, closing kind: [UInt8],
-                                   _ out: inout [Range<Int>]) -> Outcome {
-        let closeTag = Array("</x:".utf8) + kind
+    /// Проходит пакет от `start` до его закрывающего тега `[closeAt, closeEnd)`, собирая диапазоны GPS-свойств.
+    /// Ничто внутри не читается дальше `closeAt`: элемент или конструкция, не закрытые до него, — сломанный пакет.
+    /// Возвращает индекс после `>` закрывающего тега либо nil.
+    private static func scanPacket(_ b: [UInt8], from start: Int, closeAt: Int, closeEnd: Int, _ hi: Int,
+                                   _ out: inout [Range<Int>]) -> Int? {
         var i = start
-        while i < hi {
+        while i < closeAt {
             guard b[i] == lt else { i += 1; continue }
-            guard i + 1 < hi else { return .failure(at: hi) }
-            let c = b[i + 1]
-            if c == slash {
-                if b[i...].starts(with: closeTag) {
-                    var j = i + closeTag.count
-                    while j < hi, isSpace(b[j]) { j += 1 }
-                    guard j < hi, b[j] == gt else { return .failure(at: j) }
-                    return .success(end: j + 1)
-                }
-                guard let e = skipSpecial(b, at: i, hi) else { return .failure(at: hi) }
-                i = e
-            } else if c == UInt8(ascii: "!") || c == UInt8(ascii: "?") {
-                guard let e = skipSpecial(b, at: i, hi) else { return .failure(at: hi) }
+            let c = b[i + 1]   // i + 1 <= closeAt < hi
+            if c == slash || c == UInt8(ascii: "!") || c == UInt8(ascii: "?") {
+                guard let e = skipSpecial(b, at: i, closeAt) else { return nil }
                 i = e
             } else {
-                guard let tag = parseTag(b, at: i, hi) else { return .failure(at: i + 1) }
+                guard let tag = parseTag(b, at: i, closeAt) else { return nil }
                 if isGPSName(b, tag.nameRange) {
                     if tag.selfClosing {
                         out.append(i..<tag.end); i = tag.end
-                    } else if let e = elementEnd(b, tag, hi) {
+                    } else if let e = elementEnd(b, tag, closeAt) {
                         out.append(i..<e); i = e
                     } else {
-                        return .failure(at: tag.end)
+                        return nil
                     }
                 } else {
                     for a in tag.attrs where isGPSName(b, a.name) { out.append(a.whole) }
@@ -154,10 +178,13 @@ enum XMPGPS {
                 }
             }
         }
-        return .failure(at: hi)
+        var j = closeEnd
+        while j < hi, isSpace(b[j]) { j += 1 }
+        guard j < hi, b[j] == gt else { return nil }
+        return j + 1
     }
 
-    /// Индекс после `>` закрывающего тега, парного `open` (с учётом вложенных одноимённых).
+    /// Индекс после `>` закрывающего тега, парного `open` (с учётом вложенных одноимённых), не дальше `hi`.
     private static func elementEnd(_ b: [UInt8], _ open: Tag, _ hi: Int) -> Int? {
         let name = Array(b[open.nameRange])
         var depth = 1

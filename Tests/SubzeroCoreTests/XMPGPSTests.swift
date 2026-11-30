@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SubzeroCore
 
@@ -42,6 +43,47 @@ struct XMPGPSTests {
         #expect(wiped.count == 1)
         #expect(text.contains("xmlns:gpsfoo=\"u\"") && text.contains("a:GPano='1'") && text.contains("a:myGPS"))
         #expect(!text.contains("WGS-84"))
+    }
+
+    /// Находка ревьюера: `<x:xmpmeta><a:GPS>` подряд. GPS-элемент без закрытия искался до конца буфера,
+    /// и каждый следующий пакет начинал этот поиск заново: 288 КБ — 4 с, 10 МБ — около полутора часов.
+    /// С закрывающим тегом в конце — то же самое, если поиск не ограничен пакетом.
+    @Test(.timeLimit(.minutes(1))) func unterminatedGPSElementsScanLinearly() {
+        let unit = Array("<x:xmpmeta><a:GPS>".utf8)
+        let body = Array([[UInt8]](repeating: unit, count: (1 << 20) / unit.count).joined())
+        for tail in ["", "</x:xmpmeta>"] {
+            var b = body + Array(tail.utf8)
+            let before = b
+            #expect(XMPGPS.wipe(&b, in: 0..<b.count).isEmpty)
+            #expect(b == before)
+        }
+    }
+
+    /// Тот же хвост за JPEG и в контейнере без разбора (общий проход по файлу).
+    @Test(.timeLimit(.minutes(1))) func unterminatedGPSTailInFileIsLinear() throws {
+        let unit = Array("<x:xmpmeta><a:GPS>".utf8)
+        let tail = Array([[UInt8]](repeating: unit, count: (1 << 20) / unit.count).joined())
+        let jpeg = Data(Fix.jpeg(exif: nil, xmp: nil) + tail)
+        #expect(try GPSScrubber.scrub(jpeg).data == jpeg)
+        let psd = Data(Array("8BPS".utf8) + [UInt8](repeating: 0, count: 60) + tail)
+        #expect(try GPSScrubber.detectEmbedded(psd).isEmpty)
+    }
+
+    /// Сломанный пакет не мешает следующему: поиск после ошибки продолжается за его закрывающим тегом.
+    @Test func brokenPacketDoesNotHideNextOne() {
+        let xml = "<x:xmpmeta><a:GPS></x:xmpmeta> <x:xmpmeta><d a:GPSLatitude=\"1\" b=\"2\"/></x:xmpmeta>"
+        var b = Array(xml.utf8)
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count).count == 1)
+        let text = String(decoding: b, as: UTF8.self)
+        #expect(!text.contains("GPSLatitude") && text.contains("b=\"2\"") && text.contains("<a:GPS>"))
+    }
+
+    /// Незакрытый `x:xmpmeta` не прячет следующий пакет другого вида (`x:xapmeta`).
+    @Test func unterminatedPacketDoesNotHideOtherKind() {
+        let xml = "<x:xmpmeta><a/> <x:xapmeta><d a:GPSLatitude=\"1\"/></x:xapmeta>"
+        var b = Array(xml.utf8)
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count).count == 1)
+        #expect(!String(decoding: b, as: UTF8.self).contains("GPSLatitude"))
     }
 
     @Test func wipesNestedElementWhole() {
