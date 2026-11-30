@@ -13,6 +13,8 @@ enum TIFFGPS {
     ///   - end: граница данных (не включительно); ничего за ней не читается и не пишется.
     ///   - ifd0IsGPS: IFD0 сам является GPS IFD (CR3 `CMT4`).
     /// - Returns: абсолютные смещения затёртых GPS IFD.
+    /// - Important: двухфазно: сначала валидируется вся структура и собираются диапазоны,
+    ///   затем они затираются. Если функция бросает, `bytes` не изменён.
     static func wipe(_ bytes: inout [UInt8], tiff start: Int, end: Int,
                      ifd0IsGPS: Bool = false) throws -> [Int] {
         guard start >= 0, start <= end, end <= bytes.count else {
@@ -35,9 +37,11 @@ enum TIFFGPS {
         var walker = Walker(start: start, end: end, order: order)
         let ifd0 = Int(try bytes.u32(at: start + 4, order))
         if ifd0IsGPS {
-            return try walker.wipeGPSIFD(&bytes, at: ifd0) ? [start + ifd0] : []
+            try walker.wipeGPSIFD(&bytes, at: ifd0)
+        } else {
+            try walker.walkChain(&bytes, from: ifd0)
         }
-        try walker.walkChain(&bytes, from: ifd0)
+        for r in walker.toZero { try bytes.zero(r) }
         return walker.wiped
     }
 
@@ -47,6 +51,9 @@ enum TIFFGPS {
         let order: ByteOrder
         var visited = Set<Int>()
         var wiped: [Int] = []
+        /// Диапазоны, которые будут затёрты после успешной валидации всей структуры.
+        var toZero: [Range<Int>] = []
+        var gpsSeen = Set<Int>()
 
         init(start: Int, end: Int, order: ByteOrder) {
             self.start = start
@@ -127,8 +134,7 @@ enum TIFFGPS {
         @discardableResult
         mutating func wipeGPSIFD(_ b: inout [UInt8], at ifd: Int) throws -> Bool {
             let (count, entries) = try header(b, ifd: ifd)
-            guard count > 0 else { return false }
-            // Сначала проверяем всё, потом пишем: при ошибке байты не тронуты.
+            guard count > 0, gpsSeen.insert(ifd).inserted else { return false }
             var values: [Range<Int>] = []
             for i in 0..<count {
                 let e = entries + 12 * i
@@ -141,8 +147,8 @@ enum TIFFGPS {
                     values.append(at..<at + size)
                 }
             }
-            for r in values { try b.zero(r) }
-            try b.zero(start + ifd..<entries + 12 * count + 4)
+            toZero += values
+            toZero.append(start + ifd..<entries + 12 * count + 4)
             wiped.append(start + ifd)
             return true
         }

@@ -57,12 +57,12 @@ public enum GPSScrubber {
 
         switch container {
         case .jpeg, .raf:
-            findings = sweep(&bytes)
+            findings = try sweep(&bytes)
         case .gif:
             findings = xmpSweep(&bytes)
         case .tiff:
             let wiped = try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count)
-            findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + sweep(&bytes)
+            findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + (try sweep(&bytes))
         case .png:
             findings = try PNGChunks.scrub(&bytes)
         case .webp:
@@ -76,8 +76,8 @@ public enum GPSScrubber {
     }
 
     /// EmbeddedExif + XMP по всему файлу.
-    private static func sweep(_ bytes: inout [UInt8]) -> [GPSFinding] {
-        EmbeddedExif.wipeAll(&bytes).map { GPSFinding(kind: .exif, offset: $0) } + xmpSweep(&bytes)
+    private static func sweep(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
+        try EmbeddedExif.wipeAll(&bytes).map { GPSFinding(kind: .exif, offset: $0) } + xmpSweep(&bytes)
     }
 
     private static func xmpSweep(_ bytes: inout [UInt8]) -> [GPSFinding] {

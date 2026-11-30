@@ -104,16 +104,33 @@ struct GPSScrubberTests {
         #expect(throws: GPSScrubError.unsupported) { try GPSScrubber.scrub(Data("hello".utf8)) }
     }
 
-    @Test(.timeLimit(.minutes(1))) func manyExifSignaturesStayLinear() throws {
+    private static func manyBlocks(_ n: Int) -> [UInt8] {
         let block = Array(Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropFirst(2).dropLast(8))
         var buf: [UInt8] = [0xFF, 0xD8]
-        for _ in 0..<20_000 { buf += block }
-        let offsets = EmbeddedExif.wipeAll(&buf)
-        #expect(offsets.count == 20_000)
-        #expect(EmbeddedExif.wipeAll(&buf).isEmpty)
+        for _ in 0..<n { buf += block }
+        return buf
     }
 
-    @Test func failedExifBlockIsRolledBack() throws {
+    @Test(.timeLimit(.minutes(1))) func thousandExifBlocksAreWiped() throws {
+        var buf = Self.manyBlocks(1000)
+        #expect(try EmbeddedExif.wipeAll(&buf).count == 1000)
+        #expect(try EmbeddedExif.wipeAll(&buf).isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func tooManyExifBlocksIsMalformed() {
+        var buf = Self.manyBlocks(20_000)
+        #expect(throws: GPSScrubError.self) { try EmbeddedExif.wipeAll(&buf) }
+        #expect(throws: GPSScrubError.self) { try GPSScrubber.scrub(Data(buf)) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func bareSignaturesAreRejectedCheaply() throws {
+        let sig: [UInt8] = [0xFF, 0xE1, 0xFF, 0xFF, 0x45, 0x78, 0x69, 0x66, 0, 0]
+        var buf: [UInt8] = []
+        for _ in 0..<1_000_000 { buf += sig }
+        #expect(try EmbeddedExif.wipeAll(&buf).isEmpty)
+    }
+
+    @Test func failedExifBlockIsLeftUntouched() throws {
         var bad = Fix.tiff()
         try bad.setU32(0x7000, at: 34, .little)   // следующий IFD вне границ: wipe бросает после затирания GPS
         let good = Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropLast(8)
@@ -121,7 +138,7 @@ struct GPSScrubberTests {
         var buf = Array(good) + Array(badBlock)
         let badRange = good.count..<buf.count
         let badBefore = Array(buf[badRange])
-        let offsets = EmbeddedExif.wipeAll(&buf)
+        let offsets = try EmbeddedExif.wipeAll(&buf)
         #expect(offsets.count == 1)
         #expect(Array(buf[badRange]) == badBefore)
         #expect(Array(buf[..<good.count]) != Array(good))

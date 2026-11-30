@@ -82,4 +82,12 @@ struct TIFFGPSTests {
         try b.setU32(1_000_000, at: 14, .little)
         #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
     }
+
+    @Test func wipeLeavesBytesUntouchedOnError() throws {
+        var bytes = Fix.tiff()
+        try bytes.setU32(0x7000, at: 34, .little)   // следующий IFD вне границ, GPS IFD0 при этом валиден
+        let original = bytes
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count) }
+        #expect(bytes == original)
+    }
 }
