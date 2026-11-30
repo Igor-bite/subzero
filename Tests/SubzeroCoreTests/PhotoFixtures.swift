@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Синтетические файлы для тестов чистки GPS.
@@ -145,5 +146,95 @@ enum Fix {
         var b = Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0]
         if let xmp { b += [0x21, 0xFF, 0x0B] + Array("XMP DataXMP".utf8) + Array(xmp.utf8) + [0] }
         return b + [0x3B]
+    }
+
+    // MARK: ISOBMFF и JPEG XL
+
+    private static func be16(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v >> 8), UInt8(truncatingIfNeeded: v)] }
+
+    static func box(_ type: String, _ payload: [UInt8]) -> [UInt8] {
+        be32(8 + payload.count) + Array(type.utf8) + payload
+    }
+
+    static func fullBox(_ type: String, version: UInt8, _ payload: [UInt8]) -> [UInt8] {
+        box(type, [version, 0, 0, 0] + payload)
+    }
+
+    /// AVIF: ftyp + meta(hdlr `pict`, iinf(infe v2: 1 `av01`, 2 `Exif`), iloc, [idat]) + mdat.
+    /// Элемент Exif: `u32BE(6)`, "Exif\0\0", затем `exif`. Для `ilocVersion` 1/2 у элементов в mdat
+    /// смещение делится на base_offset и extent_offset, у экстентов есть extent_index.
+    /// `exifItems` > 1 — несколько Exif-элементов (ID 2, 3, …) на одном и том же экстенте.
+    static func heif(exif: [UInt8], inIdat: Bool, ilocVersion: UInt8, exifItems: Int = 1) -> [UInt8] {
+        precondition(ilocVersion <= 2 && !(inIdat && ilocVersion == 0))
+        let v = Int(ilocVersion)
+        let item = be32(6) + Array("Exif".utf8) + [0, 0] + exif
+        let image: [UInt8] = [0xAA, 0xBB, 0xCC, 0xDD]
+        let ftyp = box("ftyp", Array("avif".utf8) + be32(0) + Array("mif1avif".utf8))
+
+        func number(_ n: Int) -> [UInt8] { v < 2 ? be16(n) : be32(n) }
+        func location(id: Int, method: Int, base: Int, offset: Int, length: Int) -> [UInt8] {
+            var e = number(id)
+            if v > 0 { e += be16(method) }
+            e += be16(0)                        // data_reference_index
+            if v > 0 { e += be32(base) }
+            e += be16(1)                        // extent_count
+            if v > 0 { e += be32(0) }           // extent_index
+            return e + be32(offset) + be32(length)
+        }
+        func meta(mdat: Int) -> [UInt8] {
+            let hdlr = fullBox("hdlr", version: 0, be32(0) + Array("pict".utf8) + [UInt8](repeating: 0, count: 13))
+            let exifIDs = 2..<(2 + exifItems)
+            var infes = fullBox("infe", version: 2, be16(1) + be16(0) + Array("av01".utf8) + [0])
+            for id in exifIDs { infes += fullBox("infe", version: 2, be16(id) + be16(0) + Array("Exif".utf8) + [0]) }
+            let iinf = fullBox("iinf", version: 0, be16(1 + exifItems) + infes)
+            var loc: [UInt8] = [0x44, v == 0 ? 0x00 : 0x44] + number(1 + exifItems)
+            loc += v == 0 ? location(id: 1, method: 0, base: 0, offset: mdat, length: image.count)
+                          : location(id: 1, method: 0, base: mdat, offset: 0, length: image.count)
+            for id in exifIDs {
+                if inIdat {
+                    loc += location(id: id, method: 1, base: 0, offset: 0, length: item.count)
+                } else {
+                    loc += v == 0 ? location(id: id, method: 0, base: 0, offset: mdat + image.count, length: item.count)
+                                  : location(id: id, method: 0, base: mdat, offset: image.count, length: item.count)
+                }
+            }
+            let iloc = fullBox("iloc", version: ilocVersion, loc)
+            return fullBox("meta", version: 0, hdlr + iinf + iloc + (inIdat ? box("idat", item) : []))
+        }
+        let mdat = ftyp.count + meta(mdat: 0).count + 8
+        return ftyp + meta(mdat: mdat) + box("mdat", image + (inIdat ? [] : item))
+    }
+
+    static let canonUUID: [UInt8] = [0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+                                     0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48]
+
+    /// CR3: ftyp `crx ` + moov(uuid Canon(CNCV, CMT1, CMT4 = `gpsIFD`), mvhd) + mdat.
+    static func cr3(gpsIFD: [UInt8]) -> [UInt8] {
+        let ftyp = box("ftyp", Array("crx ".utf8) + be32(1) + Array("crx isom".utf8))
+        let canon = box("uuid", canonUUID + box("CNCV", Array("CanonCR3_001/00.09.00/00.00.00".utf8))
+            + box("CMT1", tiff(gps: false)) + box("CMT4", gpsIFD))
+        let moov = box("moov", canon + fullBox("mvhd", version: 0, [UInt8](repeating: 0, count: 96)))
+        return ftyp + moov + box("mdat", [1, 2, 3, 4])
+    }
+
+    static let jxlSignature: [UInt8] = [0, 0, 0, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A]
+
+    /// JPEG XL-контейнер: сигнатура + ftyp + `boxes` + jxlc.
+    static func jxl(boxes: [[UInt8]]) -> [UInt8] {
+        jxlSignature + box("ftyp", Array("jxl ".utf8) + be32(0) + Array("jxl ".utf8))
+            + Array(boxes.joined()) + box("jxlc", [0xFF, 0x0A, 0x01, 0x02])
+    }
+
+    /// Бокс `Exif` (смещение TIFF 0 + `exif`) либо `brob` с тем же содержимым, сжатым Brotli.
+    static func jxl(exif: [UInt8], brotli: Bool) -> [UInt8] {
+        let payload = be32(0) + exif
+        return jxl(boxes: [brotli ? box("brob", Array("Exif".utf8) + Self.brotli(payload)) : box("Exif", payload)])
+    }
+
+    static func brotli(_ src: [UInt8]) -> [UInt8] {
+        var dst = [UInt8](repeating: 0, count: src.count + 1024)
+        let n = compression_encode_buffer(&dst, dst.count, src, src.count, nil, COMPRESSION_BROTLI)
+        precondition(n > 0, "Brotli-кодирование не удалось")
+        return Array(dst[..<n])
     }
 }

@@ -69,8 +69,17 @@ public enum GPSScrubber {
             findings = try WebPChunks.scrub(&bytes)
         case .jxlCodestream:
             break
-        case .isobmff, .jxlContainer:
-            throw GPSScrubError.unsupported
+        case .isobmff where ISOBMFF.isCR3(bytes):
+            // CR3 — RAW со встроенными JPEG-превью: после CMT4, как у TIFF-RAW и RAF, EmbeddedExif + XMP.
+            findings = try ISOBMFF.scrubCR3(&bytes)
+            findings += try sweep(&bytes)
+        case .isobmff:
+            findings = try ISOBMFF.scrubHEIF(&bytes)
+            findings += xmpSweep(&bytes)
+        case .jxlContainer:
+            let r = try JXLBoxes.scrub(bytes)
+            bytes = r.bytes
+            findings = r.findings + xmpSweep(&bytes)
         }
         return GPSScrubResult(data: findings.isEmpty ? data : Data(bytes), findings: findings)
     }
