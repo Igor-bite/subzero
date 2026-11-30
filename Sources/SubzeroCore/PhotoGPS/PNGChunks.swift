@@ -11,7 +11,8 @@ enum PNGChunks {
         var end: Int { data.upperBound + 4 }
     }
 
-    /// Чанки от сигнатуры до конца файла.
+    /// Чанки от сигнатуры до IEND включительно. То, что после IEND, читатели PNG не разбирают, и здесь
+    /// оно не разбирается: его видит только общий проход по файлу.
     static func chunks(_ bytes: [UInt8]) throws -> [Chunk] {
         var out: [Chunk] = []
         var pos = 8
@@ -21,6 +22,7 @@ enum PNGChunks {
             guard length <= bytes.count - pos - 12 else { throw GPSScrubError.malformed("PNG: чанк длиннее файла") }
             let chunk = Chunk(start: pos, data: (pos + 8)..<(pos + 8 + length))
             out.append(chunk)
+            if bytes[(pos + 4)..<(pos + 8)].elementsEqual("IEND".utf8) { break }
             pos = chunk.end
         }
         return out

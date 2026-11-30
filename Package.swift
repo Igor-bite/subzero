@@ -3,10 +3,12 @@ import PackageDescription
 
 // Layers, each depends only on the ones above it:
 //
-//   SubzeroCore    pure models and decisions (IP math, policy verdict, process matching).
-//                  Foundation only, no side effects, fully unit-testable.
+//   SubzeroCore    pure models and decisions (IP math, policy verdict, process matching,
+//                  the byte-level photo GPS scrubber). Foundation and Compression (Brotli
+//                  for JPEG XL) only, no side effects, fully unit-testable.
 //   SubzeroSystem  macOS adapters: external IP probes, network/sleep monitors,
-//                  process scanning and signals, config file storage.
+//                  process scanning and signals, config file storage, photo GPS checks
+//                  and copies through ImageIO.
 //   SubzeroEngine  UI-free orchestrator (`GuardEngine`): check loop + enforcement.
 //                  Talks to the system through injectable protocols.
 //   Subzero        the menu bar app (SwiftUI/AppKit), not part of the public API.

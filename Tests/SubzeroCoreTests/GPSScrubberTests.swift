@@ -112,12 +112,34 @@ struct GPSScrubberTests {
 
     @Test func malformedGIFStructureThrows() {
         let full = Fix.gifSubBlocks(xmp: Fix.xmp, cuts: []).bytes
-        // No 0x3B trailer; cut inside the XMP sub-blocks; unknown block introducer.
-        for bad in [Array(full.dropLast()), Array(full.prefix(full.count / 2)), Array(full.dropLast()) + [0x99]] {
+        // Cut inside the XMP sub-blocks; unknown block introducer.
+        for bad in [Array(full.prefix(full.count / 2)), Array(full.dropLast()) + [0x99]] {
             guard let error = #expect(throws: GPSScrubError.self, performing: { try GPSScrubber.scrub(Data(bad)) }) else { continue }
             if case .malformed = error { continue }
             Issue.record("expected .malformed, got \(error)")
         }
+    }
+
+    /// The file ends exactly where the next block introducer would be, without the 0x3B trailer: that is the end
+    /// of the file, as for other readers, not damage.
+    @Test func gifWithoutTrailerEndsAtBlockBoundary() throws {
+        let src = Data(Fix.gifSubBlocks(xmp: Fix.xmp, cuts: []).bytes.dropLast())
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.count == 5)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    /// Chunks are walked up to IEND; what follows is not a chunk (here it would read as a chunk longer than the file),
+    /// but the whole-file sweep still finds and wipes GPS there.
+    @Test func pngStopsAtIENDAndSweepsTheRest() throws {
+        let png = Fix.png(exif: nil, xmp: nil)
+        let tail = Array("<x:xmpmeta><d exif:GPSLatitude=\"55,45.348N\"/></x:xmpmeta>".utf8)
+        #expect(try GPSScrubber.scrub(Data(png + [1, 2, 3])).findings.isEmpty)
+        let src = Data(png + tail)
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings == [GPSFinding(kind: .xmp, offset: png.count + 14)])
+        #expect(r.data.prefix(png.count) == Data(png))
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 
     @Test func scrubsTIFFBasedRaw() throws {

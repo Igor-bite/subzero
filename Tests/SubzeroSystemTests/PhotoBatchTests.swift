@@ -104,6 +104,39 @@ private func touch(_ url: URL, _ bytes: String = "x") throws {
         #expect(PhotoFiles.mirrorURL(forFolder: folder).lastPathComponent == "Отпуск (без GPS) 2")
     }
 
+    /// A volume root (an SD card at `/Volumes/CARD`) has no writable parent: the mirror goes inside it.
+    @Test func mirrorOfVolumeRootGoesInside() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let card = root.appendingPathComponent("CARD")
+        try FileManager.default.createDirectory(at: card, withIntermediateDirectories: true)
+        let mirror = PhotoFiles.mirrorURL(forFolder: card, isVolume: true)
+        #expect(mirror.path == card.appendingPathComponent("CARD (без GPS)").path)
+        try FileManager.default.createDirectory(at: mirror, withIntermediateDirectories: true)
+        #expect(PhotoFiles.mirrorURL(forFolder: card, isVolume: true).lastPathComponent == "CARD (без GPS) 2")
+        #expect(PhotoFiles.mirrorURL(forFolder: card, isVolume: false).path == root.appendingPathComponent("CARD (без GPS)").path)
+    }
+
+    /// Adding the volume root again does not take in the mirrors made inside it. Elsewhere a folder named like
+    /// a mirror is an ordinary folder.
+    @Test func itemsSkipMirrorsInsideVolumeRoot() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let card = root.appendingPathComponent("CARD")
+        try touch(card.appendingPathComponent("DCIM/a.jpg"))
+        try touch(card.appendingPathComponent("CARD (без GPS)/DCIM/a.jpg"))
+        try touch(card.appendingPathComponent("CARD (без GPS) 2/DCIM/a.jpg"))
+        try touch(card.appendingPathComponent("DCIM/Old (без GPS)/b.jpg"))
+
+        let onCard = PhotoBatch.items(from: [card], isVolume: { $0.lastPathComponent == "CARD" })
+        #expect(onCard.map(\.relativeDirectory) == ["DCIM", "DCIM/Old (без GPS)"])
+        let plain = PhotoBatch.items(from: [card], isVolume: { _ in false })
+        #expect(plain.count == 4)
+
+        for name in ["CARD (без GPS)", "CARD (без GPS) 2", "CARD (без GPS) 12"] { #expect(PhotoFiles.isMirrorName(name)) }
+        for name in ["CARD", "CARD (без GPS) x", "CARD (без GPS)2", "CARD (без GPS) "] { #expect(!PhotoFiles.isMirrorName(name)) }
+    }
+
     @Test func writeKeepsDatesAndRefusesOverwrite() throws {
         let root = try makeTemp()
         defer { try? FileManager.default.removeItem(at: root) }

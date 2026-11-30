@@ -81,7 +81,7 @@ public enum GPSScrubber {
             let wiped = try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count)
             findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + (try sweep(&bytes))
         case .png:
-            // Чанки, затем общий проход по всему файлу: Exif и XMP в прочих чанках.
+            // Чанки до IEND, затем общий проход по всему файлу: Exif и XMP в прочих чанках и после IEND.
             // Чанкам, которые он изменил, пересчитывается CRC.
             let chunks = try PNGChunks.chunks(bytes)
             findings = try PNGChunks.scrub(&bytes, chunks)

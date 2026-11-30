@@ -27,8 +27,14 @@ public enum PhotoBatch {
 
     /// Recursive, sorted by path, deduplicated. A file inside a selected folder, or a selected folder inside
     /// another selected folder, is absorbed by the outermost folder. Hidden files, symlinks and package
-    /// contents (and packages themselves) are skipped.
+    /// contents (and packages themselves) are skipped, and so are mirror folders (`Name (без GPS)`, `… 2`)
+    /// right inside a selected volume root, where `PhotoFiles.mirrorURL` puts them. Elsewhere a mirror is
+    /// a sibling of its folder and is taken in only if the user selects it or a folder holding it.
     public static func items(from urls: [URL]) -> [PhotoItem] {
+        items(from: urls, isVolume: PhotoFiles.isVolume)
+    }
+
+    static func items(from urls: [URL], isVolume: (URL) -> Bool) -> [PhotoItem] {
         let fm = FileManager.default
         var folders: [(url: URL, path: String)] = []
         var files: [(url: URL, path: String)] = []
@@ -52,8 +58,14 @@ public enum PhotoBatch {
             guard let walker = fm.enumerator(
                 at: folder.url, includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            let volumeRoot = isVolume(folder.url)
             for case let file as URL in walker {
                 let values = try? file.resourceValues(forKeys: Set(keys))
+                if volumeRoot, walker.level == 1, values?.isDirectory == true,
+                   PhotoFiles.isMirrorName(file.lastPathComponent) {
+                    walker.skipDescendants()
+                    continue
+                }
                 // Regular files only: directories, packages and symlinks (which could point outside) are skipped.
                 guard values?.isRegularFile == true, values?.isPackage != true else { continue }
                 let parent = canonical(file.deletingLastPathComponent())

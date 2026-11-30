@@ -12,7 +12,8 @@ enum GIFBlocks {
     private static let maxBlocks = 1_000_000
 
     /// Затирает GPS в XMP, разбитом на под-блоки. Возвращает находки XMP с абсолютными смещениями в файле.
-    /// Обрезанный файл, неизвестный блок или нет завершающего `0x3B` — `.malformed`.
+    /// Файл, кончающийся ровно на границе блока без завершающего `0x3B`, — просто конец файла, как и для
+    /// других читателей. Обрезанный блок или неизвестный блок — `.malformed`.
     static func wipeXMP(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
         guard bytes.count >= 13 else { throw GPSScrubError.malformed("GIF: заголовок обрезан") }
         var budget = maxBlocks
@@ -21,7 +22,7 @@ enum GIFBlocks {
         while true {
             budget -= 1
             guard budget >= 0 else { throw GPSScrubError.malformed("GIF: слишком много блоков") }
-            guard i < bytes.count else { throw GPSScrubError.malformed("GIF: нет завершающего 0x3B") }
+            guard i < bytes.count else { return findings }
             switch bytes[i] {
             case 0x3B:
                 return findings
