@@ -215,7 +215,7 @@ enum SnapshotRenderer {
         // while saving, and the empty drop zone.
         let photos = PhotoCleanModel(previewRows: samplePhotoRows(), summary: samplePhotoSummary())
         for (suffix, appearance) in appearances {
-            save(PhotosTab(model: photos), width: 600, height: 680, appearance: appearance, to: dir.appendingPathComponent("settings-photos-\(suffix).png"))
+            save(PhotosTab(model: photos), width: 600, height: 770, appearance: appearance, to: dir.appendingPathComponent("settings-photos-\(suffix).png"))
         }
         let saving = PhotoCleanModel(previewRows: samplePhotoRows(), summary: nil, activity: .saving(done: 1208, total: 4815))
         save(PhotosTab(model: saving), width: 600, height: 400, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-photos-saving-dark.png"))
@@ -247,6 +247,8 @@ enum SnapshotRenderer {
             .init(item: inTrip("день 2/горы", "IMG_1240.HEIC"), status: .copied(mirror.appendingPathComponent("день 2/горы/IMG_1240.HEIC"))),
             .init(item: inTrip("день 2", "DJI_0042 панорама над перевалом в тумане, вид на ледник и озеро с вертолётной площадки.DNG"), status: .gps(nil)),
             .init(item: inTrip("", "scan.dng"), status: .failed(PhotoCleanError.metadataLost(["exif:LensModel", "tiff:Software"]).text)),
+            .init(item: inTrip("", "обложка.psd"), status: .failed(PhotoCleanError.refused(.nestedGPS).text)),
+            .init(item: loose("Панорама 360.tif"), status: .failed(PhotoReadError.tooLarge.text)),
             .init(item: loose("Снимок экрана 2026-11-28 в 14.03.11.png"), status: .checking),
             .init(item: loose("old-favicon.ico"), status: .unsupported),
             .init(item: loose("заметки.txt"), status: .notPhoto),
