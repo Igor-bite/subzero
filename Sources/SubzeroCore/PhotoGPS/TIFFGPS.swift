@@ -47,6 +47,24 @@ enum TIFFGPS {
         return walker.wiped
     }
 
+    /// Нестрогое чтение для обнаружения: `true`, только если записи IFD0 читаются в пределах `[tiff, end)`
+    /// и среди них нет GPSInfo (0x8825). Указатель на следующий IFD и значения записей не проверяются.
+    static func ifd0LacksGPS(_ b: [UInt8], tiff: Int, end: Int) -> Bool {
+        guard tiff >= 0, end <= b.count, end - tiff >= 8 else { return false }
+        let order: ByteOrder
+        switch (b[tiff], b[tiff + 1]) {
+        case (0x49, 0x49): order = .little
+        case (0x4D, 0x4D): order = .big
+        default: return false
+        }
+        // BigTIFF устроен иначе (8-байтовые смещения, 20-байтовые записи): ничего не доказывает.
+        guard let magic = try? b.u16(at: tiff + 2, order), magic != 43,
+              let ifd0 = try? Int(b.u32(at: tiff + 4, order)) else { return false }
+        let abs = tiff + ifd0
+        guard abs <= end - 2, let count = try? Int(b.u16(at: abs, order)), 12 * count <= end - abs - 2 else { return false }
+        return (0..<count).allSatisfy { (try? b.u16(at: abs + 2 + 12 * $0, order)) != gpsInfoTag }
+    }
+
     private struct Walker {
         let start: Int
         let end: Int

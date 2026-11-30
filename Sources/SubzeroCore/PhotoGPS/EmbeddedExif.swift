@@ -6,11 +6,12 @@ enum EmbeddedExif {
     /// Бюджет блоков на файл, дошедших до разбора TIFF: защита от подложенных файлов.
     private static let maxBlocks = 1024
 
-    /// Ошибки разбора внутри блока проглатываются (сигнатура может быть ложной); `TIFFGPS.wipe`
-    /// при ошибке ничего не пишет. Возвращает абсолютные смещения затёртых GPS IFD.
-    /// Бросает `.malformed`, если блоков с валидной TIFF-магией больше бюджета.
-    static func wipeAll(_ bytes: inout [UInt8]) throws -> [Int] {
-        var offsets: [Int] = []
+    /// Блок, который не разбирается (`TIFFGPS.wipe` бросает), не трогается: чистильщик не пишет в то, что
+    /// не проверил. Но и молча не пропускается: если нестрогое чтение IFD0 не доказывает, что GPSInfo в нём нет,
+    /// блок попадает в находки как `.unparsed` (смещение TIFF-заголовка) — ImageIO может прочитать в нём GPS.
+    /// Затёртые GPS IFD — находки `.exif`. Бросает `.malformed`, если блоков с валидной TIFF-магией больше бюджета.
+    static func wipeAll(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
+        var findings: [GPSFinding] = []
         var blocks = 0
         var i = 0
         while i + 10 + 8 <= bytes.count {
@@ -21,10 +22,17 @@ enum EmbeddedExif {
                   isTIFFMagic(bytes, at: i + 10) else { continue }
             blocks += 1
             guard blocks <= maxBlocks else { throw GPSScrubError.malformed("too many embedded Exif blocks") }
+            let tiff = i + 10
             let end = min(bytes.count, i + 2 + Int(length))
-            if let wiped = try? TIFFGPS.wipe(&bytes, tiff: i + 10, end: end) { offsets += wiped }
+            do {
+                findings += try TIFFGPS.wipe(&bytes, tiff: tiff, end: end).map { GPSFinding(kind: .exif, offset: $0) }
+            } catch {
+                if !TIFFGPS.ifd0LacksGPS(bytes, tiff: tiff, end: end) {
+                    findings.append(GPSFinding(kind: .unparsed, offset: tiff))
+                }
+            }
         }
-        return offsets
+        return findings
     }
 
     private static func isTIFFMagic(_ b: [UInt8], at: Int) -> Bool {

@@ -87,21 +87,48 @@ enum PhotoSamples {
         return data as Data
     }
 
-    /// PSD without GPS of its own whose layer and mask section ends with an `8BIMlnk2` block holding `make(.jpeg)`
-    /// (GPS in its Exif), the way Photoshop keeps a smart object's original file.
-    static func makePSDWithEmbeddedJPEG() -> Data {
-        let bytes = [UInt8](make(psd, gps: false))
+    /// PSD (with or without GPS of its own) whose layer and mask section ends with an `8BIMlnk2` block holding
+    /// `embedded` (by default `make(.jpeg)`, GPS in its Exif), the way Photoshop keeps a smart object's original file.
+    static func makePSDWithEmbeddedJPEG(gps: Bool = false, embedded: Data? = nil) -> Data {
+        let bytes = [UInt8](make(psd, gps: gps))
         func u32(_ at: Int) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(bytes[at + $1]) } }
         func be32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (24 - 8 * $0)) } }
         // 26-byte header, then color mode data, image resources, layer and mask info: each a u32 length + body.
         let resources = 26 + 4 + u32(26)
         let layers = resources + 4 + u32(resources)
         let layersEnd = layers + 4 + u32(layers)
-        var jpeg = [UInt8](make(.jpeg))
+        var jpeg = [UInt8](embedded ?? make(.jpeg))
         while jpeg.count % 4 != 0 { jpeg.append(0) }
         let block = Array("8BIMlnk2".utf8) + be32(jpeg.count) + jpeg
         return Data(Array(bytes[..<layers]) + be32(u32(layers) + block.count)
             + Array(bytes[(layers + 4)..<layersEnd]) + block + Array(bytes[layersEnd...]))
+    }
+
+    /// `make(.jpeg)` with its Exif edited in place: `nextIFD` replaces IFD0's next-IFD pointer, `unknownGPSType`
+    /// gives the last GPS IFD entry (GPSAltitude) a type TIFF does not define. ImageIO still reads the coordinates
+    /// of both; the scrubber walks the first (the chain just ends) but not the second.
+    static func makeJPEGWithEditedExif(nextIFD: Int? = nil, unknownGPSType: Bool = false) -> Data {
+        var b = [UInt8](make(.jpeg))
+        let exif = Array("Exif".utf8) + [0, 0]
+        let app1 = (0..<(b.count - 10)).first { b[$0] == 0xFF && b[$0 + 1] == 0xE1 && b[($0 + 4)..<($0 + 10)].elementsEqual(exif) }!
+        let tiff = app1 + 10
+        let big = b[tiff] == 0x4D
+        func read(_ at: Int, _ n: Int) -> Int {
+            let s = b[at..<(at + n)]
+            return big ? s.reduce(0) { $0 << 8 | Int($1) } : s.reversed().reduce(0) { $0 << 8 | Int($1) }
+        }
+        func write(_ at: Int, _ n: Int, _ v: Int) {
+            for k in 0..<n { b[at + k] = UInt8(truncatingIfNeeded: v >> (8 * (big ? n - 1 - k : k))) }
+        }
+        let ifd0 = tiff + read(tiff + 4, 4)
+        let count = read(ifd0, 2)
+        if let nextIFD { write(ifd0 + 2 + 12 * count, 4, nextIFD) }
+        if unknownGPSType {
+            let pointer = (0..<count).map { ifd0 + 2 + 12 * $0 }.first { read($0, 2) == 0x8825 }!
+            let gps = tiff + read(pointer + 8, 4)
+            write(gps + 2 + 12 * (read(gps, 2) - 1) + 2, 2, 99)
+        }
+        return Data(b)
     }
 
     static let psd = UTType("com.adobe.photoshop-image")!

@@ -4,7 +4,8 @@ import SubzeroCore
 /// Read-only verdict for one file.
 public struct PhotoCheck: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
-        /// GPS found; the coordinate is nil when only the own detector or a non-coordinate GPS tag saw it.
+        /// GPS found; the coordinate is nil when only the own detector or a non-coordinate GPS tag saw it, including
+        /// a structure the detector could not parse that may hold GPS (`GPSFinding.Kind.unparsed`).
         case gps(PhotoCoordinate?)
         case noGPS
         case notImage
@@ -24,8 +25,9 @@ public enum PhotoCleanError: Error, Equatable, Sendable {
 }
 
 public enum PhotoCleaner {
-    /// ImageIO plus the own detector (embedded sweep for unknown containers). A detector error counts as no finding:
-    /// this is read-only, `clean` surfaces it. Data ImageIO cannot open or reads no image size from is `.notImage`.
+    /// ImageIO plus the own detector (embedded sweep for unknown containers). Any finding, `.unparsed` included, is GPS.
+    /// A detector error counts as no finding: this is read-only, `clean` surfaces it. Data ImageIO cannot open or reads
+    /// no image size from is `.notImage`.
     public static func check(_ data: Data, fileExtension: String?) -> PhotoCheck {
         guard let info = readable(data, fileExtension: fileExtension) else {
             return PhotoCheck(kind: .notImage, supported: false)
@@ -69,7 +71,9 @@ public enum PhotoCleaner {
         return copy
     }
 
-    /// Spec «Перепроверка копии». `strict` (ImageIO route): same size, auxiliary data and metadata as the original.
+    /// Spec «Перепроверка копии». Any own-detector finding in the copy, `.unparsed` included, is `.gpsRemains`: a block
+    /// the scrubber could not parse was left as is, and ImageIO may still read GPS there.
+    /// `strict` (ImageIO route): same size, auxiliary data and metadata as the original.
     private static func verify(original: PhotoInfo, copy: Data, fileExtension: String?, strict: Bool) throws {
         guard let info = readable(copy, fileExtension: fileExtension) else {
             throw PhotoCleanError.imageChanged("copy does not open")

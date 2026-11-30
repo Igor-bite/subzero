@@ -22,11 +22,14 @@ enum JXLBoxes {
                 let shift = base - box.start
                 findings += try ISOBMFF.wipeExifPayload(&out, (box.payload + shift)..<(box.end + shift))
             case "brob":
-                if let (inner, content, found) = try unpackWithGPS(b, box, budget: &budget) {
+                let unpacked = try unpackWithGPS(b, box, budget: &budget)
+                if let (inner, content, found) = unpacked, found.contains(where: { $0.kind != .unparsed }) {
                     out += withUnsafeBytes(of: UInt32(8 + content.count).bigEndian, Array.init) + inner + content
                     findings += found.map { GPSFinding(kind: $0.kind, offset: base + 8 + $0.offset) }
                 } else {
+                    // Ничего не затёрто: бокс остаётся сжатым, сломанный XMP в нём — находка на месте бокса.
                     out += b[box.start..<box.end]
+                    if unpacked != nil { findings.append(GPSFinding(kind: .unparsed, offset: base)) }
                 }
             default:
                 out += b[box.start..<box.end]
@@ -35,8 +38,8 @@ enum JXLBoxes {
         return (out, findings)
     }
 
-    /// Распакованное и вычищенное содержимое `brob` с `Exif`/`xml ` — только если GPS нашёлся.
-    /// Смещения находок — внутри `content`. Распакованный объём вычитается из `budget`.
+    /// Распакованное и вычищенное содержимое `brob` с `Exif`/`xml ` — только если нашлось что-то (затёртое
+    /// или `.unparsed`). Смещения находок — внутри `content`. Распакованный объём вычитается из `budget`.
     private static func unpackWithGPS(_ b: [UInt8], _ box: ISOBMFF.Box, budget: inout Int) throws
         -> (inner: [UInt8], content: [UInt8], findings: [GPSFinding])? {
         guard box.end - box.payload >= 4 else { throw GPSScrubError.malformed("JXL: brob без внутреннего типа") }
@@ -48,7 +51,7 @@ enum JXLBoxes {
         budget -= content.count
         let found = isExif
             ? try ISOBMFF.wipeExifPayload(&content, 0..<content.count)
-            : XMPGPS.wipe(&content, in: 0..<content.count).map { GPSFinding(kind: .xmp, offset: $0) }
+            : XMPGPS.wipe(&content, in: 0..<content.count)
         return found.isEmpty ? nil : (inner, content, found)
     }
 

@@ -24,14 +24,33 @@ struct XMPGPSTests {
         var b = pad + Array(Fix.xmp.utf8) + pad
         let wiped = XMPGPS.wipe(&b, in: 0..<b.count)
         #expect(wiped.count == 5)
-        #expect(wiped.allSatisfy { $0 >= 100 })
+        #expect(wiped.allSatisfy { $0.kind == .xmp && $0.offset >= 100 })
         #expect(Array(b[0..<100]) == pad && Array(b[(b.count - 100)...]) == pad)
     }
 
-    @Test func ignoresUnterminatedPacket() {
+    /// Незакрытый пакет не трогается, но GPS-имя в нём делает его находкой `.unparsed`.
+    @Test func unterminatedPacketIsUnparsedAndUntouched() {
         var b = Array("<x:xmpmeta xmlns:x=\"a\"><rdf:Description exif:GPSLatitude=\"1\"".utf8)
         let before = b
-        #expect(XMPGPS.wipe(&b, in: 0..<b.count).isEmpty)
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count) == [GPSFinding(kind: .unparsed, offset: 0)])
+        #expect(b == before)
+    }
+
+    /// Пакет, который не разбирается: `.unparsed`, если в его байтах есть `:gps`, `latitude` или `longitude`
+    /// (без учёта регистра), иначе ничего. Байты не меняются.
+    @Test(arguments: [
+        ("<x:xmpmeta><d exif:GPSLatitude=\"1></x:xmpmeta>", true),   // незакрытая кавычка
+        ("<x:xmpmeta><a:latitude>1</x:xmpmeta>", true),               // незакрытый GPS-элемент
+        ("<x:xmpmeta><d a=\"1></x:xmpmeta>", false),
+        ("pad <x:xmpmeta><d drone-dji:GpsLatitude='5'", true),         // незакрытый пакет
+        ("pad <x:xmpmeta><d a='LONGITUDE'", true),
+        ("pad <x:xmpmeta><d a='5'", false),
+    ])
+    func brokenPacketIsUnparsedOnlyWithGPSName(xml: String, unparsed: Bool) {
+        var b = Array(xml.utf8)
+        let before = b
+        let start = xml.hasPrefix("pad ") ? 4 : 0
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count) == (unparsed ? [GPSFinding(kind: .unparsed, offset: start)] : []))
         #expect(b == before)
     }
 
@@ -54,7 +73,7 @@ struct XMPGPSTests {
         for tail in ["", "</x:xmpmeta>"] {
             var b = body + Array(tail.utf8)
             let before = b
-            #expect(XMPGPS.wipe(&b, in: 0..<b.count).isEmpty)
+            #expect(XMPGPS.wipe(&b, in: 0..<b.count) == [GPSFinding(kind: .unparsed, offset: 0)])
             #expect(b == before)
         }
     }
@@ -63,17 +82,22 @@ struct XMPGPSTests {
     @Test(.timeLimit(.minutes(1))) func unterminatedGPSTailInFileIsLinear() throws {
         let unit = Array("<x:xmpmeta><a:GPS>".utf8)
         let tail = Array([[UInt8]](repeating: unit, count: (1 << 20) / unit.count).joined())
-        let jpeg = Data(Fix.jpeg(exif: nil, xmp: nil) + tail)
-        #expect(try GPSScrubber.scrub(jpeg).data == jpeg)
+        let head = Fix.jpeg(exif: nil, xmp: nil)
+        let jpeg = Data(head + tail)
+        let r = try GPSScrubber.scrub(jpeg)
+        #expect(r.data == jpeg)
+        #expect(r.findings == [GPSFinding(kind: .unparsed, offset: head.count)])
         let psd = Data(Array("8BPS".utf8) + [UInt8](repeating: 0, count: 60) + tail)
-        #expect(try GPSScrubber.detectEmbedded(psd).isEmpty)
+        #expect(try GPSScrubber.detectEmbedded(psd) == [GPSFinding(kind: .unparsed, offset: 64)])
     }
 
     /// Сломанный пакет не мешает следующему: поиск после ошибки продолжается за его закрывающим тегом.
     @Test func brokenPacketDoesNotHideNextOne() {
         let xml = "<x:xmpmeta><a:GPS></x:xmpmeta> <x:xmpmeta><d a:GPSLatitude=\"1\" b=\"2\"/></x:xmpmeta>"
         var b = Array(xml.utf8)
-        #expect(XMPGPS.wipe(&b, in: 0..<b.count).count == 1)
+        let found = XMPGPS.wipe(&b, in: 0..<b.count)
+        #expect(found.filter { $0.kind == .xmp }.count == 1)
+        #expect(found.contains(GPSFinding(kind: .unparsed, offset: 0)))
         let text = String(decoding: b, as: UTF8.self)
         #expect(!text.contains("GPSLatitude") && text.contains("b=\"2\"") && text.contains("<a:GPS>"))
     }
@@ -82,7 +106,7 @@ struct XMPGPSTests {
     @Test func unterminatedPacketDoesNotHideOtherKind() {
         let xml = "<x:xmpmeta><a/> <x:xapmeta><d a:GPSLatitude=\"1\"/></x:xapmeta>"
         var b = Array(xml.utf8)
-        #expect(XMPGPS.wipe(&b, in: 0..<b.count).count == 1)
+        #expect(XMPGPS.wipe(&b, in: 0..<b.count).filter { $0.kind == .xmp }.count == 1)
         #expect(!String(decoding: b, as: UTF8.self).contains("GPSLatitude"))
     }
 

@@ -18,7 +18,7 @@ enum WebPChunks {
                 let wiped = try TIFFGPS.wipe(&bytes, tiff: start, end: data.upperBound)
                 findings += wiped.map { GPSFinding(kind: .exif, offset: $0) }
             } else if type == "XMP " {
-                findings += XMPGPS.wipe(&bytes, in: data).map { GPSFinding(kind: .xmp, offset: $0) }
+                findings += XMPGPS.wipe(&bytes, in: data)
             }
             pos = data.upperBound + (size & 1)   // выравнивание до чётного
         }

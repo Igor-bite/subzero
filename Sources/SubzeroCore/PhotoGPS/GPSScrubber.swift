@@ -1,7 +1,13 @@
 import Foundation
 
-public struct GPSFinding: Equatable, Sendable {
-    public enum Kind: Equatable, Sendable { case exif, xmp }
+public struct GPSFinding: Hashable, Sendable {
+    public enum Kind: Hashable, Sendable {
+        case exif, xmp
+        /// GPS may be present, but the structure could not be parsed, so nothing there was wiped: an Exif block
+        /// whose TIFF does not walk while its IFD0 may point at GPS, or an XMP packet that does not parse while
+        /// its bytes hold a GPS-like name. Counts as GPS: a file with such a finding is never reported clean.
+        case unparsed
+    }
     public let kind: Kind
     /// Абсолютное смещение в файле.
     public let offset: Int
@@ -9,7 +15,7 @@ public struct GPSFinding: Equatable, Sendable {
 
 public struct GPSScrubResult: Equatable, Sendable {
     public let data: Data
-    /// Пусто — `data` равен входным данным.
+    /// Пусто — `data` равен входным данным. `.unparsed` в `data` остаётся: такой результат не чистый.
     public let findings: [GPSFinding]
 }
 
@@ -46,15 +52,17 @@ public enum GPSScrubber {
         return nil
     }
 
+    /// Findings of `scrub`, `.unparsed` included: any finding means the file may carry GPS.
     public static func detect(_ data: Data) throws -> [GPSFinding] {
         try scrub(data).findings
     }
 
     /// Только поиск, для контейнеров без своего разбора (PSD, BMP…): встроенные Exif-блоки и XMP по всему файлу,
-    /// как общий проход в `scrub` (тот же бюджет блоков). Например, исходный JPEG смарт-объекта в PSD.
+    /// как общий проход в `scrub` (тот же бюджет блоков), вместе с `.unparsed`. Например, исходный JPEG
+    /// смарт-объекта в PSD.
     public static func detectEmbedded(_ data: Data) throws -> [GPSFinding] {
         var bytes = [UInt8](data)
-        return try sweep(&bytes)
+        return unique(try sweep(&bytes))
     }
 
     public static func scrub(_ data: Data) throws -> GPSScrubResult {
@@ -67,15 +75,21 @@ public enum GPSScrubber {
             findings = try sweep(&bytes)
         case .gif:
             // Сначала XMP в под-блоках (байты длины не трогаются), затем общий проход: пакет по спецификации XMP
-            // лежит сплошным текстом. Затёртое первым проходом второй не видит; множество — на всякий случай.
-            let split = try GIFBlocks.wipeXMP(&bytes)
-            let raw = XMPGPS.wipe(&bytes, in: 0..<bytes.count)
-            findings = Set(split + raw).sorted().map { GPSFinding(kind: .xmp, offset: $0) }
+            // лежит сплошным текстом. Затёртое первым проходом второй не видит; повторы убираются ниже.
+            findings = try GIFBlocks.wipeXMP(&bytes) + xmpSweep(&bytes)
         case .tiff:
             let wiped = try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count)
             findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + (try sweep(&bytes))
         case .png:
-            findings = try PNGChunks.scrub(&bytes)
+            // Чанки, затем общий проход по всему файлу: Exif и XMP в прочих чанках.
+            // Чанкам, которые он изменил, пересчитывается CRC.
+            let chunks = try PNGChunks.chunks(bytes)
+            findings = try PNGChunks.scrub(&bytes, chunks)
+            let swept = try sweep(&bytes)
+            if swept.contains(where: { $0.kind != .unparsed }) {
+                try PNGChunks.updateCRCs(&bytes, chunks, changedFrom: data)
+            }
+            findings += swept
         case .webp:
             findings = try WebPChunks.scrub(&bytes)
         case .jxlCodestream:
@@ -85,22 +99,39 @@ public enum GPSScrubber {
             findings = try ISOBMFF.scrubCR3(&bytes)
             findings += try sweep(&bytes)
         case .isobmff:
+            // Exif-элементы по iinf/iloc, затем общий проход: JPEG-элементы (превью) со своим Exif и XMP.
             findings = try ISOBMFF.scrubHEIF(&bytes)
-            findings += xmpSweep(&bytes)
+            findings += try sweep(&bytes)
         case .jxlContainer:
             let r = try JXLBoxes.scrub(bytes)
             bytes = r.bytes
             findings = r.findings + xmpSweep(&bytes)
         }
+        findings = unique(findings)
         return GPSScrubResult(data: findings.isEmpty ? data : Data(bytes), findings: findings)
     }
 
     /// EmbeddedExif + XMP по всему файлу.
     private static func sweep(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
-        try EmbeddedExif.wipeAll(&bytes).map { GPSFinding(kind: .exif, offset: $0) } + xmpSweep(&bytes)
+        try EmbeddedExif.wipeAll(&bytes) + xmpSweep(&bytes)
     }
 
     private static func xmpSweep(_ bytes: inout [UInt8]) -> [GPSFinding] {
-        XMPGPS.wipe(&bytes, in: 0..<bytes.count).map { GPSFinding(kind: .xmp, offset: $0) }
+        XMPGPS.wipe(&bytes, in: 0..<bytes.count)
+    }
+
+    /// Без повторов, по смещению: один и тот же пакет могут найти и разбор контейнера, и общий проход.
+    private static func unique(_ findings: [GPSFinding]) -> [GPSFinding] {
+        Set(findings).sorted { ($0.offset, $0.kind.rank) < ($1.offset, $1.kind.rank) }
+    }
+}
+
+private extension GPSFinding.Kind {
+    var rank: Int {
+        switch self {
+        case .exif: 0
+        case .xmp: 1
+        case .unparsed: 2
+        }
     }
 }

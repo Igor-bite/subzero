@@ -101,6 +101,15 @@ struct GPSScrubberTests {
         #expect(try GPSScrubber.scrub(Data(src)).findings.count == 1)
     }
 
+    /// Сломанный пакет с GPS-именем в под-блоках: одна находка `.unparsed` на начале пакета в файле.
+    @Test func brokenGIFXMPIsUnparsed() throws {
+        let xml = "<x:xmpmeta><d exif:GPSLatitude=\"1></x:xmpmeta>"
+        let (bytes, lengths) = Fix.gifSubBlocks(xmp: xml, cuts: [20])
+        let r = try GPSScrubber.scrub(Data(bytes))
+        #expect(r.findings == [GPSFinding(kind: .unparsed, offset: lengths[0] + 1)])
+        #expect(r.data == Data(bytes))
+    }
+
     @Test func malformedGIFStructureThrows() {
         let full = Fix.gifSubBlocks(xmp: Fix.xmp, cuts: []).bytes
         // No 0x3B trailer; cut inside the XMP sub-blocks; unknown block introducer.
@@ -184,17 +193,77 @@ struct GPSScrubberTests {
         #expect(try EmbeddedExif.wipeAll(&buf).isEmpty)
     }
 
+    /// Блок, который не разбирается, чистильщик не трогает, но и не пропускает: он попадает в находки как
+    /// `.unparsed`, так что файл с ним никогда не считается чистым, даже после `scrub`.
     @Test func failedExifBlockIsLeftUntouched() throws {
         var bad = Fix.tiff()
         try bad.setU32(0xFFFF_FF00, at: Fix.latValueField, .little)   // значение GPSLatitude вне границ: wipe бросает
         let good = Fix.jpeg(exif: Fix.tiff(), xmp: nil).dropLast(8)
         let badBlock = Fix.jpeg(exif: bad, xmp: nil).dropFirst(2).dropLast(8)
-        var buf = Array(good) + Array(badBlock)
+        let src = Array(good) + Array(badBlock)
+        var buf = src
         let badRange = good.count..<buf.count
-        let badBefore = Array(buf[badRange])
-        let offsets = try EmbeddedExif.wipeAll(&buf)
-        #expect(offsets.count == 1)
-        #expect(Array(buf[badRange]) == badBefore)
+        let unparsed = GPSFinding(kind: .unparsed, offset: good.count + 10)
+        let findings = try EmbeddedExif.wipeAll(&buf)
+        #expect(findings == [GPSFinding(kind: .exif, offset: 12 + 38), unparsed])
+        #expect(Array(buf[badRange]) == Array(src[badRange]))
         #expect(Array(buf[..<good.count]) != Array(good))
+
+        #expect(try GPSScrubber.detect(Data(src)) == findings)
+        let r = try GPSScrubber.scrub(Data(src))
+        #expect(r.findings == findings)
+        #expect(try GPSScrubber.detect(r.data) == [unparsed])
+    }
+
+    /// Блок не разбирается из-за SubIFDs, но нестрогое чтение IFD0 показывает, что GPSInfo в нём нет: находки нет.
+    @Test func unparsableExifWithoutGPSPointerIsNoFinding() throws {
+        var tiff = Fix.tiff(gps: false)
+        try tiff.setU16(0x014A, at: 10, .little)   // Model → SubIFDs с типом ASCII: wipe бросает
+        var buf = Fix.jpeg(exif: tiff, xmp: nil)
+        let before = buf
+        #expect(try EmbeddedExif.wipeAll(&buf).isEmpty)
+        #expect(buf == before)
+    }
+
+    /// IFD0 вне блока: нестрогое чтение ничего не доказывает, блок — `.unparsed`.
+    @Test func exifWithUnreadableIFD0IsUnparsed() throws {
+        var tiff = Fix.tiff()
+        try tiff.setU32(0x7000, at: 4, .little)
+        #expect(try GPSScrubber.detect(Data(Fix.jpeg(exif: tiff, xmp: nil))) == [GPSFinding(kind: .unparsed, offset: 12)])
+    }
+
+    /// Находка ревьюера (C1) внутри APP1 обычного JPEG: быстро и как `.unparsed`.
+    @Test(.timeLimit(.minutes(1))) func amplifiedExifBlockIsUnparsedQuickly() throws {
+        let jpeg = Fix.jpeg(exif: TIFFGPSTests.amplified(chain: 1, pointers: 1000, count: 1000), xmp: nil)
+        #expect(try GPSScrubber.detect(Data(jpeg)) == [GPSFinding(kind: .unparsed, offset: 12)])
+    }
+
+    /// JPEG с GPS в частном чанке PNG: общий проход находит его и затирает, CRC чанка пересчитан.
+    @Test func scrubsExifInPrivatePNGChunk() throws {
+        let png = Fix.png(exif: nil, xmp: nil)
+        let src = Data(Array(png.dropLast(12)) + Fix.pngChunk("prVt", Fix.jpeg(exif: Fix.tiff(), xmp: Fix.xmp))
+            + Fix.pngChunk("IEND", []))
+        #expect(try GPSScrubber.detect(src).count == 6)
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.data.count == src.count)
+        let b = [UInt8](r.data)
+        var pos = 8
+        while pos < b.count {
+            let len = Int(try b.u32BE(at: pos))
+            #expect(try b.u32BE(at: pos + 8 + len) == Fix.crc32(Array(b[(pos + 4)..<(pos + 8 + len)])))
+            pos += 12 + len
+        }
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    /// HEIF/AVIF: JPEG-элемент (превью) со своим Exif вне Exif-элементов iinf находится общим проходом.
+    @Test func scrubsJPEGInsideHEIF() throws {
+        let heif = Fix.heif(exif: Fix.tiff(gps: false), inIdat: false, ilocVersion: 0)
+        let src = Data(heif + Fix.box("free", Fix.jpeg(exif: Fix.tiff(), xmp: nil)))
+        let findings = try GPSScrubber.detect(src)
+        #expect(findings.map(\.kind) == [.exif])
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.data.count == src.count)
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 }

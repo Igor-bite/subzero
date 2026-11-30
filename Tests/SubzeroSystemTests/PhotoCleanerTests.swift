@@ -80,6 +80,32 @@ func cleanFixtureRemovesGPS(ext: String) throws {
     #expect(throws: PhotoCleanError.gpsRemains) { try PhotoCleaner.clean(src, fileExtension: "psd") }
 }
 
+/// The final review's case: a PSD with GPS of its own and a smart object JPEG whose Exif ImageIO reads (coordinates
+/// included) while the scrubber walks it only partly or not at all. Before, the own detector found nothing in the
+/// second case, the PSD's own GPS was removed and the copy reported clean with the smart object's coordinates in it.
+@Test(arguments: [(Int?(0x7000), false), (nil, true)])
+func psdWithEditedEmbeddedExifIsNotSaved(nextIFD: Int?, unknownGPSType: Bool) throws {
+    let jpeg = PhotoSamples.makeJPEGWithEditedExif(nextIFD: nextIFD, unknownGPSType: unknownGPSType)
+    guard case .gps(let c?) = PhotoCleaner.check(jpeg, fileExtension: "jpg").kind else {
+        Issue.record("ImageIO no longer reads the edited Exif"); return
+    }
+    #expect(abs(c.latitude - 55.7558) < 1e-4)
+
+    let psd = PhotoSamples.makePSDWithEmbeddedJPEG(gps: true, embedded: jpeg)
+    #expect(Set(try GPSScrubber.detectEmbedded(psd).map(\.kind)) == [unknownGPSType ? .unparsed : .exif])
+    #expect(foundGPS(PhotoCleaner.check(psd, fileExtension: "psd")))
+    #expect(throws: PhotoCleanError.gpsRemains) { try PhotoCleaner.clean(psd, fileExtension: "psd") }
+}
+
+/// The final review's hang, end to end: a JPEG followed by 1 MB of `<x:xmpmeta><a:GPS>` took seconds per 512 KB.
+/// The broken packet holds a GPS-like name, so it counts as GPS.
+@Test(.timeLimit(.minutes(1))) func checkWithBrokenXMPTailIsQuick() {
+    let unit = Array("<x:xmpmeta><a:GPS>".utf8)
+    let tail = Array([[UInt8]](repeating: unit, count: (1 << 20) / unit.count).joined())
+    let data = PhotoSamples.make(.jpeg, gps: false) + Data(tail)
+    #expect(PhotoCleaner.check(data, fileExtension: "jpg") == PhotoCheck(kind: .gps(nil), supported: true))
+}
+
 @Test func cleanKeepsHEICDisparity() throws {
     let src = PhotoSamples.make(.heic, disparity: true)
     let out = try PhotoCleaner.clean(src, fileExtension: "heic")

@@ -3,6 +3,16 @@ import Testing
 @testable import SubzeroCore
 
 struct ISOBMFFTests {
+    /// Сломанный XMP с GPS-именем в `brob`: бокс остаётся сжатым, находка `.unparsed` — на его месте.
+    @Test func brokenXMPInBrobIsUnparsed() throws {
+        // Повтор сжимается: в потоке Brotli нет сырого текста, который нашёл бы общий проход по файлу.
+        let xml = Array(("<x:xmpmeta>" + String(repeating: "<a>b</a>", count: 64) + "<d exif:GPSLatitude=\"1></x:xmpmeta>").utf8)
+        let src = Fix.jxl(boxes: [Fix.box("brob", Array("xml ".utf8) + Fix.brotli(xml))])
+        let r = try GPSScrubber.scrub(Data(src))
+        #expect(r.findings == [GPSFinding(kind: .unparsed, offset: Fix.jxlSignature.count + 20)])   // за ftyp
+        #expect(r.data == Data(src))
+    }
+
     /// Абсолютное смещение TIFF-заголовка внутри Exif-элемента HEIF (последнее вхождение "Exif\0\0").
     private static func heifTIFFStart(_ b: [UInt8]) -> Int {
         Data(b).range(of: Data(Array("Exif".utf8) + [0, 0]), options: .backwards)!.upperBound

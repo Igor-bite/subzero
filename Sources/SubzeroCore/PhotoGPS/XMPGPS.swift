@@ -14,33 +14,60 @@ public enum GPSTagName {
 /// Пакет — от `<x:xmpmeta` (или `<x:xapmeta`) до первого закрывающего тега того же вида; весь разбор
 /// внутри пакета ограничен этим тегом, а после сломанного пакета поиск продолжается за ним. Так проход
 /// линеен по размеру буфера, сколько бы незакрытых элементов и пакетов в нём ни было.
+///
+/// Сломанный или незакрытый пакет не трогается. Если в его байтах есть GPS-подобное имя (`:gps`, `latitude`,
+/// `longitude` без учёта регистра), он становится находкой `.unparsed`: ImageIO может прочитать то,
+/// что не разобрал этот сканер.
 enum XMPGPS {
     private static let lt = UInt8(ascii: "<"), gt = UInt8(ascii: ">"), slash = UInt8(ascii: "/")
     private static let colon = UInt8(ascii: ":"), eq = UInt8(ascii: "=")
     private static let dq = UInt8(ascii: "\""), sq = UInt8(ascii: "'")
 
-    /// Возвращает абсолютные смещения начала каждого затёртого свойства. Не бросает.
-    static func wipe(_ bytes: inout [UInt8], in range: Range<Int>) -> [Int] {
+    /// Возвращает находки: `.xmp` — начало каждого затёртого свойства, `.unparsed` — начало сломанного пакета
+    /// с GPS-подобным именем. Смещения абсолютные. Не бросает.
+    static func wipe(_ bytes: inout [UInt8], in range: Range<Int>) -> [GPSFinding] {
         let lo = max(0, range.lowerBound), hi = min(bytes.count, range.upperBound)
         guard lo < hi else { return [] }
         var spans: [Range<Int>] = []
+        var unparsed: [Int] = []
         var closes = Closes()
+        var unterminated = Set<[UInt8]>()
         var i = lo
         while i + 10 <= hi {
             guard bytes[i] == lt, bytes[i + 1] == UInt8(ascii: "x"), bytes[i + 2] == colon,
                   let kind = packetKind(bytes, at: i + 3, hi) else { i += 1; continue }
-            // Без закрывающего тега этот пакет не полон, как и любой следующий того же вида.
-            guard let close = closes.first(kind, in: bytes, from: i, hi) else { i += 1; continue }
+            // Без закрывающего тега этот пакет не полон, как и любой следующий того же вида: они лежат
+            // внутри уже проверенного хвоста.
+            guard let close = closes.first(kind, in: bytes, from: i, hi) else {
+                if unterminated.insert(kind).inserted, hasGPSLikeName(bytes, i..<hi) { unparsed.append(i) }
+                i += 1
+                continue
+            }
             var found: [Range<Int>] = []
             if let end = scanPacket(bytes, from: i, closeAt: close.lowerBound, closeEnd: close.upperBound, hi, &found) {
                 spans += found
                 i = end
             } else {
+                if hasGPSLikeName(bytes, i..<close.upperBound) { unparsed.append(i) }
                 i = close.upperBound
             }
         }
         for s in spans { for k in s { bytes[k] = 0x20 } }
-        return spans.map(\.lowerBound)
+        return spans.map { GPSFinding(kind: .xmp, offset: $0.lowerBound) }
+            + unparsed.map { GPSFinding(kind: .unparsed, offset: $0) }
+    }
+
+    private static let gpsLikeNames = [":gps", "latitude", "longitude"].map { Array($0.utf8) }
+
+    /// Есть ли в `range` `:gps`, `latitude` или `longitude` без учёта регистра (ASCII).
+    private static func hasGPSLikeName(_ b: [UInt8], _ range: Range<Int>) -> Bool {
+        func lower(_ c: UInt8) -> UInt8 { c >= 0x41 && c <= 0x5A ? c | 0x20 : c }
+        for k in range {
+            for name in gpsLikeNames where k + name.count <= range.upperBound && lower(b[k]) == name[0] {
+                if (1..<name.count).allSatisfy({ lower(b[k + $0]) == name[$0] }) { return true }
+            }
+        }
+        return false
     }
 
     /// "xmpmeta" или "xapmeta" в позиции `at`.
