@@ -89,11 +89,13 @@ import SubzeroSystem
 
     var savableCount: Int { rows.count(where: \.isSavable) }
 
+    /// Only local files: a web URL (an image dragged from Safari) would otherwise be downloaded.
     func add(_ urls: [URL]) {
-        guard activity == .idle, !urls.isEmpty else { return }
+        let files = urls.filter(\.isFileURL)
+        guard activity == .idle, !files.isEmpty else { return }
         summary = nil
         activity = .checking(done: 0, total: 0)
-        task = Task { await runCheck(urls) }
+        task = Task { await runCheck(files) }
     }
 
     func save() {
@@ -127,17 +129,22 @@ import SubzeroSystem
         let items = await PhotoWorker.items(from: urls)
         guard !Task.isCancelled else { return }
 
+        var updated = rows
+        let index = Dictionary(rows.enumerated().map { ($1.item.source.path, $0) }) { first, _ in first }
         var newRows: [Row] = []
         for item in items {
-            guard seen.insert(item.source.path).inserted else { continue }
-            if PhotoBatch.isVideo(item.source) {
-                if item.folder == nil { newRows.append(Row(item: item, status: .video)) } else { skippedVideos += 1 }
-            } else {
-                newRows.append(Row(item: item, status: .checking))
+            if seen.insert(item.source.path).inserted {
+                if PhotoBatch.isVideo(item.source) {
+                    if item.folder == nil { newRows.append(Row(item: item, status: .video)) } else { skippedVideos += 1 }
+                } else {
+                    newRows.append(Row(item: item, status: .checking))
+                }
+            } else if let i = index[item.source.path] {
+                updated[i] = Self.adopt(updated[i], into: item)
             }
         }
-        rows += newRows
-        let jobs = newRows.filter { $0.status == .checking }.map(\.item)
+        rows = updated + newRows
+        let jobs = rows.filter { $0.status == .checking }.map(\.item)
 
         await run(jobs, report: { .checking(done: $0, total: $1) }) { item in
             await PhotoWorker.check(item)
@@ -150,6 +157,23 @@ import SubzeroSystem
         if !unchecked.isEmpty {
             rows.removeAll { $0.status == .checking }
             for row in unchecked { seen.remove(row.item.source.path) }
+        }
+    }
+
+    /// A file listed earlier (loose, or from an inner folder) arrives again from an outer folder: the row moves
+    /// to that folder, like `PhotoBatch` does within one selection, so the folder's mirror gets the file too.
+    /// Rows whose meaning changes with the move are checked again: a loose `.noGPS` may be a format the mirror
+    /// must not take, and `.saved`/`.copied` went beside the original or into the inner mirror.
+    private static func adopt(_ row: Row, into item: PhotoItem) -> Row {
+        guard let folder = item.folder else { return row }
+        if let current = row.item.folder, current.path.count <= folder.path.count { return row }
+        switch row.status {
+        case .saved, .copied:
+            return Row(item: item, status: .checking)
+        case .noGPS where row.item.folder == nil:
+            return Row(item: item, status: .checking)
+        default:
+            return Row(item: item, status: row.status)
         }
     }
 
@@ -190,6 +214,14 @@ import SubzeroSystem
                 summary.failed.append(Failure(name: item.source.lastPathComponent, reason: reason))
             default:
                 break
+            }
+        }
+        // Folder files that failed earlier (unreadable at check time, or in a previous save) are missing
+        // from the mirror too, so the summary names them as well.
+        let jobIDs = Set(jobs.map(\.source))
+        for row in rows where row.item.folder != nil && !jobIDs.contains(row.id) {
+            if case .failed(let reason) = row.status {
+                summary.failed.append(Failure(name: row.item.source.lastPathComponent, reason: reason))
             }
         }
         summary.videos = skippedVideos + rows.count(where: { $0.status == .video })

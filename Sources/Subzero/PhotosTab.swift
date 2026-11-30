@@ -96,8 +96,10 @@ struct PhotosTab: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard !isBusy else { return false }
-            model.add(urls)
+            // Web URLs (an image dragged from Safari) are refused: the tab never touches the network.
+            let files = urls.filter(\.isFileURL)
+            guard !isBusy, !files.isEmpty else { return false }
+            model.add(files)
             return true
         } isTargeted: {
             dropTargeted = $0
