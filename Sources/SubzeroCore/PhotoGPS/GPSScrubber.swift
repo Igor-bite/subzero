@@ -50,6 +50,13 @@ public enum GPSScrubber {
         try scrub(data).findings
     }
 
+    /// Только поиск, для контейнеров без своего разбора (PSD, BMP…): встроенные Exif-блоки и XMP по всему файлу,
+    /// как общий проход в `scrub` (тот же бюджет блоков). Например, исходный JPEG смарт-объекта в PSD.
+    public static func detectEmbedded(_ data: Data) throws -> [GPSFinding] {
+        var bytes = [UInt8](data)
+        return try sweep(&bytes)
+    }
+
     public static func scrub(_ data: Data) throws -> GPSScrubResult {
         guard let container = container(of: data) else { throw GPSScrubError.unsupported }
         var bytes = [UInt8](data)   // работаем на копии: при ошибке частично затёртое не возвращается

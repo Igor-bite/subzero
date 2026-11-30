@@ -117,6 +117,18 @@ struct GPSScrubberTests {
         #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 
+    /// A container without a parser (here a PSD-like buffer) holding a whole JPEG, as a smart object would.
+    @Test func detectsEmbeddedGPSWithoutContainer() throws {
+        let head = Array("8BPS".utf8) + [UInt8](repeating: 0, count: 60)
+        let withGPS = Data(head + Fix.jpeg(exif: Fix.tiff(), xmp: Fix.xmp) + [0, 0])
+        #expect(GPSScrubber.container(of: withGPS) == nil)
+        let findings = try GPSScrubber.detectEmbedded(withGPS)
+        #expect(findings.count == 6)
+        #expect(findings.filter { $0.kind == .exif }.count == 1)
+        let clean = Data(head + Fix.jpeg(exif: Fix.tiff(gps: false), xmp: nil) + [0, 0])
+        #expect(try GPSScrubber.detectEmbedded(clean).isEmpty)
+    }
+
     @Test func scrubsRAFPreview() throws {
         let raf = Array("FUJIFILMCCD-RAW 0201".utf8) + Fix.jpeg(exif: Fix.tiff(), xmp: Fix.xmp)
         let r = try GPSScrubber.scrub(Data(raf))

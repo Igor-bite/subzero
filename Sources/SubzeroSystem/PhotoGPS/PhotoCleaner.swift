@@ -24,7 +24,7 @@ public enum PhotoCleanError: Error, Equatable, Sendable {
 }
 
 public enum PhotoCleaner {
-    /// ImageIO plus the own detector (when it knows the container). A detector error counts as no finding:
+    /// ImageIO plus the own detector (embedded sweep for unknown containers). A detector error counts as no finding:
     /// this is read-only, `clean` surfaces it. Data ImageIO cannot open or reads no image size from is `.notImage`.
     public static func check(_ data: Data, fileExtension: String?) -> PhotoCheck {
         guard let info = readable(data, fileExtension: fileExtension) else {
@@ -102,9 +102,10 @@ public enum PhotoCleaner {
         return info
     }
 
-    /// Own detector findings; empty for containers it does not know.
+    /// Own detector findings. A container it cannot parse (PSD, BMP…) still gets the embedded Exif/XMP sweep:
+    /// a PSD smart object keeps its original JPEG, GPS included, where ImageIO does not look.
     private static func detect(_ data: Data) throws -> [GPSFinding] {
-        GPSScrubber.container(of: data) == nil ? [] : try GPSScrubber.detect(data)
+        GPSScrubber.container(of: data) == nil ? try GPSScrubber.detectEmbedded(data) : try GPSScrubber.detect(data)
     }
 
     /// Own scrubber/detector errors (`GPSScrubError`) as `.scrubFailed`.

@@ -87,6 +87,23 @@ enum PhotoSamples {
         return data as Data
     }
 
+    /// PSD without GPS of its own whose layer and mask section ends with an `8BIMlnk2` block holding `make(.jpeg)`
+    /// (GPS in its Exif), the way Photoshop keeps a smart object's original file.
+    static func makePSDWithEmbeddedJPEG() -> Data {
+        let bytes = [UInt8](make(psd, gps: false))
+        func u32(_ at: Int) -> Int { (0..<4).reduce(0) { $0 << 8 | Int(bytes[at + $1]) } }
+        func be32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (24 - 8 * $0)) } }
+        // 26-byte header, then color mode data, image resources, layer and mask info: each a u32 length + body.
+        let resources = 26 + 4 + u32(26)
+        let layers = resources + 4 + u32(resources)
+        let layersEnd = layers + 4 + u32(layers)
+        var jpeg = [UInt8](make(.jpeg))
+        while jpeg.count % 4 != 0 { jpeg.append(0) }
+        let block = Array("8BIMlnk2".utf8) + be32(jpeg.count) + jpeg
+        return Data(Array(bytes[..<layers]) + be32(u32(layers) + block.count)
+            + Array(bytes[(layers + 4)..<layersEnd]) + block + Array(bytes[layersEnd...]))
+    }
+
     static let psd = UTType("com.adobe.photoshop-image")!
     static let avif = UTType("public.avif")!
 }

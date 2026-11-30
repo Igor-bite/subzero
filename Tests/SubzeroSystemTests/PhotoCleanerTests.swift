@@ -69,6 +69,17 @@ func cleanFixtureRemovesGPS(ext: String) throws {
     #expect(dateTimeOriginal(out) == sampleDate)
 }
 
+/// GPS in a smart object's original JPEG inside a PSD: ImageIO neither sees it nor drops it from its copy,
+/// so only the embedded sweep catches it. PSD has no fallback: the copy is refused.
+@Test func psdEmbeddedJPEGGPSIsNotSaved() throws {
+    let src = PhotoSamples.makePSDWithEmbeddedJPEG()
+    let info = try #require(PhotoInspector.inspect(src, fileExtension: "psd"))
+    #expect(info.typeIdentifier == PhotoSamples.psd.identifier)
+    #expect(!info.hasGPS)
+    #expect(PhotoCleaner.check(src, fileExtension: "psd") == PhotoCheck(kind: .gps(nil), supported: true))
+    #expect(throws: PhotoCleanError.gpsRemains) { try PhotoCleaner.clean(src, fileExtension: "psd") }
+}
+
 @Test func cleanKeepsHEICDisparity() throws {
     let src = PhotoSamples.make(.heic, disparity: true)
     let out = try PhotoCleaner.clean(src, fileExtension: "heic")
