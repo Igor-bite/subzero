@@ -16,7 +16,7 @@ struct SubzeroApp: App {
         .menuBarExtraStyle(.window)
 
         Window("Subzero — настройки", id: SettingsView.windowID) {
-            SettingsView(engine: appDelegate.engine)
+            SettingsView(engine: appDelegate.engine, photos: appDelegate.photos)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
@@ -81,6 +81,9 @@ enum DockPolicy {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let engine = GuardEngine()
+    /// The «Фото» tab's state lives as long as the app: closing the settings window must not orphan a running
+    /// save (its summary lost) or forget the mirror folders already in use.
+    let photos = PhotoCleanModel()
     private lazy var bridge = EngineBridge(engine: engine)
     private var signalSources: [DispatchSourceSignal] = []
 

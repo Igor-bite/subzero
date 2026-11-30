@@ -9,8 +9,9 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     static let windowID = "settings"
     @Bindable var engine: GuardEngine
-    /// Lives here, not in the tab, so a running check or save survives switching tabs.
-    @State private var photos = PhotoCleanModel()
+    /// Owned by the app (`AppDelegate`), not the window: a running check or save survives switching tabs and
+    /// closing the window.
+    let photos: PhotoCleanModel
 
     var body: some View {
         VStack(spacing: 0) {

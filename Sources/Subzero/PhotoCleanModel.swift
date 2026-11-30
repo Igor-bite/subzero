@@ -309,7 +309,9 @@ private enum PhotoWorker {
     @concurrent static func check(_ item: PhotoItem) async -> PhotoCleanModel.Status {
         let data: Data
         do {
-            data = try Data(contentsOf: item.source, options: .mappedIfSafe)
+            data = try PhotoFiles.read(item.source)
+        } catch let error as PhotoReadError {
+            return .failed(error.text)
         } catch {
             return .failed(error.localizedDescription)
         }
@@ -328,12 +330,14 @@ private enum PhotoWorker {
     /// Every byte written goes through `PhotoCleaner.clean`, which also verifies photos without GPS.
     @concurrent static func save(_ item: PhotoItem, mirrorRoot: URL?) async -> PhotoCleanModel.Status {
         do {
-            let data = try Data(contentsOf: item.source, options: .mappedIfSafe)
+            let data = try PhotoFiles.read(item.source)
             let clean = try PhotoCleaner.clean(data, fileExtension: fileExtension(item))
             let destination = PhotoBatch.destination(for: item, mirrorRoot: mirrorRoot)
             try PhotoFiles.write(clean, to: destination, datesFrom: item.source)
             return clean == data ? .copied(destination) : .saved(destination)
         } catch let error as PhotoCleanError {
+            return .failed(error.text)
+        } catch let error as PhotoReadError {
             return .failed(error.text)
         } catch {
             return .failed(error.localizedDescription)

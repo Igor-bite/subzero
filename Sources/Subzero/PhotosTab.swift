@@ -350,6 +350,25 @@ extension PhotoCleanError {
         case .scrubFailed(let detail): "файл не разобран: \(detail)"
         case .unsupportedFormat: "формат не поддерживается"
         case .notAnImage: "не фото"
+        case .refused(let refusal): "не удалось безопасно очистить этот формат: \(refusal.text)"
+        }
+    }
+}
+
+extension PhotoCleanError.Refusal {
+    var text: String {
+        switch self {
+        case .nestedGPS: "GPS во вложенной структуре XMP"
+        case .gpsBeyondFirstImage: "GPS не в первом кадре"
+        case .noMetadata: "нет метаданных"
+        }
+    }
+}
+
+extension PhotoReadError {
+    var text: String {
+        switch self {
+        case .tooLarge: "файл больше 1 ГБ"
         }
     }
 }

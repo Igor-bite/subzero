@@ -1,9 +1,26 @@
 import Darwin
 import Foundation
 
-/// Naming and atomic writing of GPS-free copies. Originals are never touched or overwritten.
+public enum PhotoReadError: Error, Equatable, Sendable {
+    /// Larger than `PhotoFiles.maxReadSize`.
+    case tooLarge
+}
+
+/// Reading photos, naming and atomic writing of GPS-free copies. Originals are never touched or overwritten.
 public enum PhotoFiles {
     public static let suffix = " (без GPS)"
+    /// 1 GiB. A file is held in memory several times over (the data, the scrubber's working copy, the copy written
+    /// out, ImageIO's buffers), up to four files at a time, so larger ones are not read at all.
+    public static let maxReadSize = 1 << 30
+
+    /// The whole file, after checking its size: over `maxReadSize` throws `PhotoReadError.tooLarge` without reading.
+    public static func read(_ url: URL) throws -> Data {
+        let values = try url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey])
+        if let size = values.fileSize ?? values.totalFileAllocatedSize, size > maxReadSize {
+            throw PhotoReadError.tooLarge
+        }
+        return try Data(contentsOf: url, options: .mappedIfSafe)
+    }
 
     /// `url` itself when free, otherwise `name 2.ext`, `name 3.ext`… (folders: `Name 2`).
     /// Collisions are checked with `fileExists(atPath:)`, which is Unicode-normalization aware.

@@ -154,6 +154,16 @@ func cleanFallsBackOnNestedXMPGPS(ext: String, type: UTType) throws {
     #expect(city as String? == "Moscow")
 }
 
+/// On the route without a fallback (PSD) an ImageIO refusal is its own error, not «GPS remains after cleaning».
+/// Not reproducible end to end with generated samples: ImageIO always writes metadata into a PSD and drops
+/// nested XMP from it, and a PSD holds one image.
+@Test func imageIORefusalsMapToRefused() {
+    #expect(PhotoCleaner.cleanError(.nestedGPS) == .refused(.nestedGPS))
+    #expect(PhotoCleaner.cleanError(.gpsBeyondFirstImage) == .refused(.gpsBeyondFirstImage))
+    #expect(PhotoCleaner.cleanError(.noMetadata) == .refused(.noMetadata))
+    #expect(PhotoCleaner.cleanError(.cannotOpen) == .scrubFailed("ImageIO: cannotOpen"))
+}
+
 /// ImageIO only rewrites index 0; GPS on the second TIFF page goes to the scrubber.
 @Test func cleanFallsBackOnGPSBeyondFirstImage() throws {
     let src = PhotoSamples.makeGPSOnSecondImage(.tiff)

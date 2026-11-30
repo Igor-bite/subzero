@@ -22,6 +22,17 @@ public enum PhotoCleanError: Error, Equatable, Sendable {
     case metadataLost([String])
     case imageChanged(String)
     case scrubFailed(String)
+    /// ImageIO refused to rewrite this file and the format has no scrubber fallback (PSD).
+    case refused(Refusal)
+
+    public enum Refusal: Equatable, Sendable {
+        /// A GPS tag sits inside an XMP struct or array.
+        case nestedGPS
+        /// A secondary image carries GPS.
+        case gpsBeyondFirstImage
+        /// The first image has no metadata block.
+        case noMetadata
+    }
 }
 
 public enum PhotoCleaner {
@@ -119,9 +130,12 @@ public enum PhotoCleaner {
         }
     }
 
-    private static func cleanError(_ error: ImageIOGPSError) -> PhotoCleanError {
+    /// ImageIO refusing a file it reads fine is not «GPS remains after cleaning»: nothing was cleaned.
+    static func cleanError(_ error: ImageIOGPSError) -> PhotoCleanError {
         switch error {
-        case .nestedGPS, .gpsBeyondFirstImage, .noMetadata: .gpsRemains
+        case .nestedGPS: .refused(.nestedGPS)
+        case .gpsBeyondFirstImage: .refused(.gpsBeyondFirstImage)
+        case .noMetadata: .refused(.noMetadata)
         case .cannotOpen, .copyFailed: .scrubFailed("ImageIO: \(error)")
         }
     }

@@ -164,6 +164,22 @@ private func touch(_ url: URL, _ bytes: String = "x") throws {
         #expect(try FileManager.default.contentsOfDirectory(atPath: dest.deletingLastPathComponent().path) == ["o.jpg"])
     }
 
+    /// Files over `PhotoFiles.maxReadSize` are refused before any byte is read (a sparse file: no disk used).
+    @Test func readRefusesFilesOverLimit() throws {
+        let root = try makeTemp()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let small = root.appendingPathComponent("small.jpg")
+        try touch(small, "abc")
+        #expect(try PhotoFiles.read(small) == Data("abc".utf8))
+
+        let big = root.appendingPathComponent("big.tif")
+        #expect(FileManager.default.createFile(atPath: big.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: big)
+        try handle.truncate(atOffset: UInt64(PhotoFiles.maxReadSize) + 1)
+        try handle.close()
+        #expect(throws: PhotoReadError.tooLarge) { try PhotoFiles.read(big) }
+    }
+
     @Test func videoDetection() {
         #expect(PhotoBatch.isVideo(URL(fileURLWithPath: "/x/a.MOV")))
         #expect(PhotoBatch.isVideo(URL(fileURLWithPath: "/x/b.mp4")))
