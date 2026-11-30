@@ -59,7 +59,11 @@ public enum GPSScrubber {
         case .jpeg, .raf:
             findings = try sweep(&bytes)
         case .gif:
-            findings = xmpSweep(&bytes)
+            // Сначала XMP в под-блоках (байты длины не трогаются), затем общий проход: пакет по спецификации XMP
+            // лежит сплошным текстом. Затёртое первым проходом второй не видит; множество — на всякий случай.
+            let split = try GIFBlocks.wipeXMP(&bytes)
+            let raw = XMPGPS.wipe(&bytes, in: 0..<bytes.count)
+            findings = Set(split + raw).sorted().map { GPSFinding(kind: .xmp, offset: $0) }
         case .tiff:
             let wiped = try TIFFGPS.wipe(&bytes, tiff: 0, end: bytes.count)
             findings = wiped.map { GPSFinding(kind: .exif, offset: $0) } + (try sweep(&bytes))

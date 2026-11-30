@@ -28,7 +28,8 @@ private let samples: [(String, UTType)] = [
 ]
 
 /// GPS goes, EXIF stays, and the copy is exactly what the format's route produces:
-/// ImageIO samples do not silently fall back to the scrubber.
+/// ImageIO samples do not silently fall back to the scrubber. The GIF sample keeps its XMP in real
+/// sub-blocks (length bytes split the packet), which the scrubber reassembles.
 @Test(arguments: samples)
 func cleanRemovesGPS(ext: String, type: UTType) throws {
     let src = PhotoSamples.make(type)
@@ -36,22 +37,13 @@ func cleanRemovesGPS(ext: String, type: UTType) throws {
     #expect(before.supported)
     #expect(foundGPS(before), "\(before)")
     #expect(dateTimeOriginal(src) == sampleDate)
-    // Known gap, GIF: ImageIO writes the "XMP DataXMP" application extension as real GIF sub-blocks, so
-    // length bytes split the packet (`</exif:GPSLatitu` 0xEA `de>`); the raw XMP sweep finds nothing and
-    // the re-check refuses the copy. Fails closed (.gpsRemains), never a silent miss.
-    try withKnownIssue("GIF XMP in sub-blocks is not scrubbed") {
-        let out = try PhotoCleaner.clean(src, fileExtension: ext)
-        #expect(PhotoCleaner.check(out, fileExtension: ext).kind == .noGPS)
-        #expect(dateTimeOriginal(out) == sampleDate)
-        switch PhotoRouting.route(typeIdentifier: type.identifier, fileExtension: ext, data: src) {
-        case .imageIO: #expect(out == (try ImageIOGPSRemover.strip(src, typeIdentifier: type.identifier)))
-        case .scrubber: #expect(out == (try GPSScrubber.scrub(src)).data)
-        case .unsupported: Issue.record("no route for \(ext)")
-        }
-    } when: {
-        type == .gif
-    } matching: { issue in
-        issue.error as? PhotoCleanError == .gpsRemains
+    let out = try PhotoCleaner.clean(src, fileExtension: ext)
+    #expect(PhotoCleaner.check(out, fileExtension: ext).kind == .noGPS)
+    #expect(dateTimeOriginal(out) == sampleDate)
+    switch PhotoRouting.route(typeIdentifier: type.identifier, fileExtension: ext, data: src) {
+    case .imageIO: #expect(out == (try ImageIOGPSRemover.strip(src, typeIdentifier: type.identifier)))
+    case .scrubber: #expect(out == (try GPSScrubber.scrub(src)).data)
+    case .unsupported: Issue.record("no route for \(ext)")
     }
 }
 

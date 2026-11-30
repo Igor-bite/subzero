@@ -69,6 +69,48 @@ struct GPSScrubberTests {
         #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 
+    /// ImageIO's layout: length bytes split the packet, here inside an element name (`<exif:GPSLon` | `gitude>`).
+    @Test func scrubsGIFXMPSplitAcrossSubBlocks() throws {
+        let xmp = Array(Fix.xmp.utf8)
+        let name = Array("<exif:GPSLongitude>".utf8)
+        let at = try #require((0...(xmp.count - name.count)).first { xmp[$0..<($0 + name.count)].elementsEqual(name) })
+        let (bytes, lengthBytes) = Fix.gifSubBlocks(xmp: Fix.xmp, cuts: [at + 9])
+        let src = Data(bytes)
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.count == 5)
+        #expect(Set(r.findings.map(\.offset)).count == 5)
+        #expect(r.data.count == src.count)
+        #expect(lengthBytes.allSatisfy { r.data[$0] == src[$0] })
+        // Only XMP data bytes change, and only to spaces; the non-GPS properties stay.
+        #expect(src.indices.allSatisfy { r.data[$0] == src[$0] || r.data[$0] == 0x20 })
+        let text = String(decoding: r.data, as: UTF8.self)
+        #expect(text.contains("xmp:CreateDate=\"2024-01-01\"") && text.contains("<dc:title>Title</dc:title>"))
+        #expect(try GPSScrubber.detect(r.data).isEmpty)
+    }
+
+    /// Spec layout (raw packet + magic trailer) is left to the whole-file sweep. Here a leading 0xFF reads as one
+    /// 255-byte "sub-block" holding the whole packet, so reassembling it would parse by accident.
+    @Test func gifWalkLeavesTrailerLayoutToRawSweep() throws {
+        let packet = Array(("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+            + "<rdf:Description xmlns:exif=\"http://ns.adobe.com/exif/1.0/\" exif:GPSLatitude=\"55,45.348N\"/>"
+            + "</rdf:RDF></x:xmpmeta>").utf8)
+        var bytes = Fix.gif(rawXMP: [0xFF] + packet + [UInt8](repeating: 0x20, count: 255 - packet.count))
+        let src = bytes
+        #expect(try GIFBlocks.wipeXMP(&bytes).isEmpty)
+        #expect(bytes == src)
+        #expect(try GPSScrubber.scrub(Data(src)).findings.count == 1)
+    }
+
+    @Test func malformedGIFStructureThrows() {
+        let full = Fix.gifSubBlocks(xmp: Fix.xmp, cuts: []).bytes
+        // No 0x3B trailer; cut inside the XMP sub-blocks; unknown block introducer.
+        for bad in [Array(full.dropLast()), Array(full.prefix(full.count / 2)), Array(full.dropLast()) + [0x99]] {
+            guard let error = #expect(throws: GPSScrubError.self, performing: { try GPSScrubber.scrub(Data(bad)) }) else { continue }
+            if case .malformed = error { continue }
+            Issue.record("expected .malformed, got \(error)")
+        }
+    }
+
     @Test func scrubsTIFFBasedRaw() throws {
         let r = try GPSScrubber.scrub(Data(Fix.tiff(bigEndian: true)))
         #expect(r.findings.count == 1)

@@ -142,10 +142,36 @@ enum Fix {
         return Array("RIFF".utf8) + le32(body.count) + body
     }
 
+    /// XMP по спецификации: сырой пакет, затем магический хвост 0x01, 0xFF…0x00 и терминатор блока.
     static func gif(xmp: String?) -> [UInt8] {
-        var b = Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0]
-        if let xmp { b += [0x21, 0xFF, 0x0B] + Array("XMP DataXMP".utf8) + Array(xmp.utf8) + [0] }
-        return b + [0x3B]
+        xmp.map { gif(rawXMP: Array($0.utf8)) } ?? Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0, 0x3B]
+    }
+
+    static func gif(rawXMP data: [UInt8]) -> [UInt8] {
+        let trailer: [UInt8] = [0x01] + (0...255).reversed().map { UInt8($0) }
+        return Array("GIF89a".utf8) + [1, 0, 1, 0, 0, 0, 0]
+            + [0x21, 0xFF, 0x0B] + Array("XMP DataXMP".utf8) + data + trailer + [0, 0x3B]
+    }
+
+    /// XMP в настоящих под-блоках, как пишет ImageIO, после изображения с глобальной и локальной палитрами.
+    /// `cuts` — дополнительные границы под-блоков (смещения в пакете). `lengthBytes` — смещения байтов длины XMP.
+    static func gifSubBlocks(xmp: String, cuts: Set<Int>) -> (bytes: [UInt8], lengthBytes: [Int]) {
+        var b = Array("GIF89a".utf8) + [1, 0, 1, 0, 0x80, 0, 0] + [UInt8](repeating: 0, count: 6)
+        b += [0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0x80] + [UInt8](repeating: 0, count: 6) + [2, 2, 0x4C, 0x01, 0]
+        b += [0x21, 0xFF, 0x0B] + Array("XMP DataXMP".utf8)
+        var lengths: [Int] = []
+        var chunk: [UInt8] = []
+        func flush() {
+            lengths.append(b.count)
+            b += [UInt8(chunk.count)] + chunk
+            chunk = []
+        }
+        for (k, c) in Array(xmp.utf8).enumerated() {
+            if !chunk.isEmpty, cuts.contains(k) || chunk.count == 255 { flush() }
+            chunk.append(c)
+        }
+        flush()
+        return (b + [0, 0x3B], lengths)
     }
 
     // MARK: ISOBMFF и JPEG XL
