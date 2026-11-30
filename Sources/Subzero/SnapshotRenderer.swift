@@ -211,12 +211,55 @@ enum SnapshotRenderer {
         save(JournalTab(engine: engine), width: 600, height: 400, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-journal-empty-dark.png"))
         save(StatsTab(engine: engine, fixedNow: journalNow), width: 600, height: 400, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-stats-empty-dark.png"))
 
+        // Photos: one row per status with a save summary (tall enough to show every row), the progress bar
+        // while saving, and the empty drop zone.
+        let photos = PhotoCleanModel(previewRows: samplePhotoRows(), summary: samplePhotoSummary())
+        for (suffix, appearance) in appearances {
+            save(PhotosTab(model: photos), width: 600, height: 680, appearance: appearance, to: dir.appendingPathComponent("settings-photos-\(suffix).png"))
+        }
+        let saving = PhotoCleanModel(previewRows: samplePhotoRows(), summary: nil, activity: .saving(done: 1208, total: 4815))
+        save(PhotosTab(model: saving), width: 600, height: 400, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-photos-saving-dark.png"))
+        save(PhotosTab(model: PhotoCleanModel()), width: 600, height: 400, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-photos-empty-dark.png"))
+
         // Only IP addresses allowed, no countries: no "nothing allowed" warning.
         let countries = engine.config.allowedCountries
         engine.config.allowedCountries = []
         save(AllowTab(engine: engine), width: 600, height: 540, appearance: appearances[1].1, to: dir.appendingPathComponent("settings-allow-ipsonly-dark.png"))
         engine.config.allowedCountries = countries
         print("Snapshots written to \(dir.path)")
+    }
+
+    private static func samplePhotoRows() -> [PhotoCleanModel.Row] {
+        let pictures = URL(fileURLWithPath: "/Users/me/Pictures", isDirectory: true)
+        let trip = pictures.appendingPathComponent("Отпуск", isDirectory: true)
+        let mirror = pictures.appendingPathComponent("Отпуск (без GPS)", isDirectory: true)
+        func inTrip(_ dir: String, _ name: String) -> PhotoItem {
+            let parent = dir.isEmpty ? trip : trip.appendingPathComponent(dir, isDirectory: true)
+            return PhotoItem(source: parent.appendingPathComponent(name), folder: trip, relativeDirectory: dir)
+        }
+        func loose(_ name: String) -> PhotoItem {
+            PhotoItem(source: URL(fileURLWithPath: "/Users/me/Desktop/\(name)"), folder: nil, relativeDirectory: "")
+        }
+        return [
+            .init(item: inTrip("день 1", "IMG_1234.HEIC"), status: .gps(PhotoCoordinate(latitude: 55.7558, longitude: 37.6173))),
+            .init(item: inTrip("день 1", "IMG_1235.HEIC"), status: .noGPS),
+            .init(item: inTrip("", "IMG_1236.jpg"), status: .saved(mirror.appendingPathComponent("IMG_1236.jpg"))),
+            .init(item: inTrip("день 2/горы", "IMG_1240.HEIC"), status: .copied(mirror.appendingPathComponent("день 2/горы/IMG_1240.HEIC"))),
+            .init(item: inTrip("день 2", "DJI_0042 панорама над перевалом в тумане, вид на ледник и озеро с вертолётной площадки.DNG"), status: .gps(nil)),
+            .init(item: inTrip("", "scan.dng"), status: .failed(PhotoCleanError.metadataLost(["exif:LensModel", "tiff:Software"]).text)),
+            .init(item: loose("Снимок экрана 2026-11-28 в 14.03.11.png"), status: .checking),
+            .init(item: loose("old-favicon.ico"), status: .unsupported),
+            .init(item: loose("заметки.txt"), status: .notPhoto),
+            .init(item: loose("IMG_1300.MOV"), status: .video),
+        ]
+    }
+
+    private static func samplePhotoSummary() -> PhotoCleanModel.Summary {
+        var summary = PhotoCleanModel.Summary(saved: 1, copied: 1, videos: 3, notPhotos: 1, unsupported: 1, total: 3)
+        summary.failed = [.init(name: "scan.dng", reason: PhotoCleanError.metadataLost(["exif:LensModel", "tiff:Software"]).text)]
+        summary.revealURL = URL(fileURLWithPath: "/Users/me/Pictures/Отпуск (без GPS)", isDirectory: true)
+        summary.folderName = "Отпуск (без GPS)"
+        return summary
     }
 
     /// A week of plausible history: daily runs, blocks with freezes, a kill, a DNS warning, a pause, sleep.

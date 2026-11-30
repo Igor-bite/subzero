@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     static let windowID = "settings"
     @Bindable var engine: GuardEngine
+    /// Lives here, not in the tab, so a running check or save survives switching tabs.
+    @State private var photos = PhotoCleanModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,6 +35,8 @@ struct SettingsView: View {
                 .tabItem { Label("Журнал", systemImage: "list.bullet.rectangle.fill") }
             StatsTab(engine: engine)
                 .tabItem { Label("Статистика", systemImage: "chart.bar.xaxis") }
+            PhotosTab(model: photos)
+                .tabItem { Label("Фото", systemImage: "location.slash.fill") }
         }
         .scrollContentBackground(.hidden)
         .background(Color(red: 0.06, green: 0.08, blue: 0.15))
