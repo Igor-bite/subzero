@@ -15,7 +15,12 @@ private func release(_ version: String) -> GitHubRelease {
 
 private final class FakeFeed: ReleaseFetching, @unchecked Sendable {
     let result = Mutex<Result<GitHubRelease, ReleaseFeedError>>(.success(release("0.5.0")))
-    func latestRelease() async throws -> GitHubRelease { try result.withLock { $0 }.get() }
+    let delay = Mutex<Duration>(.zero)
+    func latestRelease() async throws -> GitHubRelease {
+        let delay = delay.withLock { $0 }
+        if delay > .zero { try? await Task.sleep(for: delay) }
+        return try result.withLock { $0 }.get()
+    }
 }
 
 private final class FakeDownloader: UpdateDownloading, @unchecked Sendable {
@@ -201,6 +206,18 @@ struct UpdateModelTests {
         async let second: Void = h.model.update()
         _ = await (first, second)
         #expect(h.downloader.calls.withLock { $0 } == 1)
+    }
+
+    @Test func autoCheckInFlightDoesNotOverrideUpdate() async throws {
+        let h = Harness()
+        await h.model.check(userInitiated: true)
+        h.feed.delay.withLock { $0 = .milliseconds(200) }
+        let auto = Task { await h.model.check(userInitiated: false) }
+        try await Task.sleep(for: .milliseconds(20))   // the automatic check is waiting for GitHub
+        await h.model.update()
+        await auto.value
+        #expect(h.box.terminated == 1)
+        #expect(h.model.state == .installing(h.model.offer!))
     }
 
     @Test func dismissHidesCardForThatVersionOnly() async {

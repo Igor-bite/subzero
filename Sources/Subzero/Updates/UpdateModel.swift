@@ -134,12 +134,15 @@ import SubzeroSystem
         guard !isBusy else { return }
         let previous = state
         if userInitiated { state = .checking }
+        let started = state
         do {
             let release = try await feed.latestRelease()
             let checkedAt = now()
             lastCheck = checkedAt
             defaults.set(checkedAt, forKey: Keys.lastCheck)
             lastCheckError = nil
+            // An update started while GitHub was answering: its state wins.
+            guard state == started else { return }
             let current = currentVersion ?? AppVersion("0.0.0")!
             guard let offer = try updateOffer(for: release, appName: appName, current: current) else {
                 state = .upToDate
@@ -152,6 +155,10 @@ import SubzeroSystem
             }
         } catch {
             let text = updateErrorText(error)
+            guard state == started else {
+                lastCheckError = text
+                return
+            }
             if userInitiated {
                 state = .failed(text, offer: nil)
             } else {
