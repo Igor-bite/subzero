@@ -4,11 +4,14 @@ import Foundation
 enum TIFFGPS {
     private static let gpsInfoTag: UInt16 = 0x8825
     private static let subIFDsTag: UInt16 = 0x014A
-    /// Бюджет прочитанных записей на вызов `wipe`, по всем IFD, включая GPS IFD: подложенный файл может
-    /// направить много указателей в перекрывающиеся GPS IFD, и каждая запись стоит диапазона на затирание.
+    /// Бюджет прочитанных записей на вызов `wipe`, по всем IFD, включая GPS IFD, и элементов таблиц SubIFDs:
+    /// подложенный файл может направить много указателей в перекрывающиеся GPS IFD (каждая запись стоит диапазона
+    /// на затирание) или много записей SubIFDs в одну таблицу из нулей (каждая стоит обхода таблицы).
     static let maxEntries = 200_000
     /// Предохранитель: всего IFD на вызов (цепочка, SubIFD, GPS IFD).
     static let maxIFDs = 4096
+    /// Предел указателей в одной таблице SubIFDs: в реальных файлах их единицы.
+    static let maxSubIFDs = 64
 
     /// - Parameters:
     ///   - tiff: смещение TIFF-заголовка; все смещения внутри TIFF отсчитываются от него.
@@ -19,6 +22,15 @@ enum TIFFGPS {
     ///   затем они затираются. Если функция бросает, `bytes` не изменён.
     static func wipe(_ bytes: inout [UInt8], tiff start: Int, end: Int,
                      ifd0IsGPS: Bool = false) throws -> [Int] {
+        var budget = maxEntries
+        return try wipe(&bytes, tiff: start, end: end, ifd0IsGPS: ifd0IsGPS, budget: &budget)
+    }
+
+    /// То же, с бюджетом вызывающего (например, на все Exif-блоки файла): вызов читает не больше
+    /// `min(maxEntries, budget)` записей, и `budget` уменьшается на прочитанное, даже если вызов бросает.
+    /// Отрицательный `budget` после вызова значит, что вызов упёрся в бюджет вызывающего.
+    static func wipe(_ bytes: inout [UInt8], tiff start: Int, end: Int,
+                     ifd0IsGPS: Bool = false, budget: inout Int) throws -> [Int] {
         guard start >= 0, start <= end, end <= bytes.count else {
             throw GPSScrubError.malformed("TIFF вне границ данных")
         }
@@ -36,7 +48,8 @@ enum TIFFGPS {
         default: throw GPSScrubError.malformed("неизвестная магия TIFF")
         }
 
-        var walker = Walker(start: start, end: end, order: order)
+        var walker = Walker(start: start, end: end, order: order, limit: min(maxEntries, budget))
+        defer { budget -= walker.entriesRead }
         let ifd0 = Int(try bytes.u32(at: start + 4, order))
         if ifd0IsGPS {
             try walker.wipeGPSIFD(&bytes, at: ifd0)
@@ -74,14 +87,17 @@ enum TIFFGPS {
         /// Диапазоны, которые будут затёрты после успешной валидации всей структуры.
         var toZero: [Range<Int>] = []
         var gpsSeen = Set<Int>()
-        /// Прочитано IFD и записей в них (см. `maxIFDs`, `maxEntries`).
+        /// Прочитано IFD и записей в них, вместе с элементами таблиц SubIFDs (см. `maxIFDs`, `maxEntries`).
         var ifds = 0
         var entriesRead = 0
+        /// Предел `entriesRead`, не больше `maxEntries`.
+        let limit: Int
 
-        init(start: Int, end: Int, order: ByteOrder) {
+        init(start: Int, end: Int, order: ByteOrder, limit: Int) {
             self.start = start
             self.end = end
             self.order = order
+            self.limit = limit
         }
 
         /// Проверяет, что `[at, at + length)` внутри `[start, end]`; возвращает `at`.
@@ -111,9 +127,14 @@ enum TIFFGPS {
         /// Учитывает прочитанный IFD и его записи в бюджетах.
         mutating func charge(entries count: Int) throws {
             ifds += 1
-            entriesRead += count
             guard ifds <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много IFD") }
-            guard entriesRead <= TIFFGPS.maxEntries else { throw GPSScrubError.malformed("слишком много записей IFD") }
+            try charge(reads: count)
+        }
+
+        /// Учитывает `count` прочитанных записей IFD или элементов таблицы SubIFDs.
+        mutating func charge(reads count: Int) throws {
+            entriesRead += count
+            guard entriesRead <= limit else { throw GPSScrubError.malformed("слишком много записей IFD") }
         }
 
         /// IFD0 обязан читаться. Плохой указатель на следующий IFD (за границей, цикл) и цепочка длиннее
@@ -155,9 +176,11 @@ enum TIFFGPS {
                     guard type == 4 || type == 13 else {
                         throw GPSScrubError.malformed("некорректная запись SubIFDs")
                     }
-                    guard n <= TIFFGPS.maxIFDs else { throw GPSScrubError.malformed("слишком много SubIFD") }
+                    guard n <= TIFFGPS.maxSubIFDs else { throw GPSScrubError.malformed("слишком много SubIFD") }
                     let table = n == 1 ? e + 8 : start + Int(try b.u32(at: e + 8, order))
                     try require(table, 4 * n)
+                    // Таблица читается целиком, и нулевые указатели тоже: она идёт в бюджет до обхода.
+                    try charge(reads: n)
                     for k in 0..<n {
                         let sub = Int(try b.u32(at: table + 4 * k, order))
                         if sub == 0 { continue }

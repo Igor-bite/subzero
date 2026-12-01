@@ -111,9 +111,14 @@ enum Fix {
         return [0xFF, 0xE1, UInt8(n >> 8), UInt8(n & 0xFF)] + payload
     }
 
+    /// APP1 `FF E1 <len> "Exif\0\0"` + `tiff`.
+    static func exifAPP1(_ tiff: [UInt8]) -> [UInt8] {
+        app1(Array("Exif".utf8) + [0, 0] + tiff)
+    }
+
     static func jpeg(exif: [UInt8]?, xmp: String?) -> [UInt8] {
         var b: [UInt8] = [0xFF, 0xD8]
-        if let exif { b += app1(Array("Exif".utf8) + [0, 0] + exif) }
+        if let exif { b += exifAPP1(exif) }
         if let xmp { b += app1(Array("http://ns.adobe.com/xap/1.0/".utf8) + [0] + Array(xmp.utf8)) }
         return b + [0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22, 0xFF, 0xD9]
     }

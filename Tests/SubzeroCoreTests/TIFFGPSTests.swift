@@ -132,6 +132,53 @@ struct TIFFGPSTests {
         #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
     }
 
+    /// Одна таблица SubIFDs — не больше 64 указателей (в реальных файлах их единицы).
+    @Test func subIFDTableIsCapped() throws {
+        var atCap = Self.subIFDFanOut(ifds: 1, per: 1, n: TIFFGPS.maxSubIFDs)
+        #expect(try TIFFGPS.wipe(&atCap, tiff: 0, end: atCap.count).isEmpty)
+        var over = Self.subIFDFanOut(ifds: 1, per: 1, n: TIFFGPS.maxSubIFDs + 1)
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&over, tiff: 0, end: over.count) }
+    }
+
+    /// Таблица SubIFDs идёт в бюджет записей до обхода: 1 запись IFD0 + 64 элемента таблицы.
+    @Test func subIFDTableIsChargedToBudget() throws {
+        var b = Self.subIFDFanOut(ifds: 1, per: 1, n: 64)
+        var budget = 65
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count, budget: &budget).isEmpty)
+        #expect(budget == 0)
+        budget = 64
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count, budget: &budget) }
+        #expect(budget < 0)
+    }
+
+    /// Бюджет вызывающего: вызов читает не больше него, вычитает прочитанное, даже если бросает, и тогда
+    /// ничего не затирает. В `Fix.tiff()` 2 записи IFD0 и 4 записи GPS IFD.
+    @Test func callerBudgetIsChargedAndEnforced() throws {
+        var b = Fix.tiff()
+        var budget = 6
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count, budget: &budget) == [38])
+        #expect(budget == 0)
+        var c = Fix.tiff()
+        let before = c
+        budget = 5
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&c, tiff: 0, end: c.count, budget: &budget) }
+        #expect(budget < 0)
+        #expect(c == before)
+    }
+
+    /// Находка ревьюера (subifd, E1): три IFD по 65535 записей SubIFDs, у каждой `n` указателей на общую нулевую
+    /// таблицу. Нулевой указатель пропускался без учёта, так что каждая запись стоила `n` итераций, а в бюджет шла
+    /// одной: при `n` = 4096 — 800 млн итераций. Теперь таблица больше 64 — ошибка, а при 64 таблицы идут в бюджет.
+    @Test(.timeLimit(.minutes(1)), arguments: [64, 4096])
+    func subIFDFanOutIsBounded(n: Int) {
+        var b = Self.subIFDFanOut(ifds: 3, per: 65535, n: n)
+        let before = b
+        let start = ContinuousClock.now
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(b == before)
+    }
+
     @Test func wipeLeavesBytesUntouchedOnError() throws {
         // GPS IFD из IFD0 валиден и был бы затёрт, но GPSInfo в IFD1 указывает за границу.
         var bytes = Fix.tiff()
@@ -171,5 +218,35 @@ struct TIFFGPSTests {
         }
         for _ in 0..<(total + count + 2) { b += be16(2) + be16(5) + be32(1) + be32(count) }
         return b + [UInt8](repeating: 0, count: 64)
+    }
+
+    /// Big-endian TIFF: `ifds` IFD в цепочке по `per` записей SubIFDs (LONG, `n` указателей), все на одну
+    /// нулевую таблицу за последним IFD.
+    static func subIFDFanOut(ifds: Int, per: Int, n: Int) -> [UInt8] {
+        let ifdSize = 2 + 12 * per + 4
+        let table = 8 + ifds * ifdSize
+        var b: [UInt8] = [0x4D, 0x4D, 0, 42] + be32(8)
+        for j in 0..<ifds {
+            b += be16(per)
+            for _ in 0..<per { b += be16(0x014A) + be16(4) + be32(n) + be32(table) }
+            b += be32(j == ifds - 1 ? 0 : 8 + (j + 1) * ifdSize)
+        }
+        return b + [UInt8](repeating: 0, count: 4 * max(n, 1))
+    }
+
+    /// Находка ревьюера (chainfan): big-endian TIFF для одного APP1. IFD0 из `count` записей, у каждой значение
+    /// `count`: это и смещение нулевой таблицы, и число записей перекрывающих IFD. За IFD0 — `chain` «хвостовых»
+    /// записей; `s`-я служит указателем на следующий IFD для IFD со сдвигом `12 * s` от IFD0, так что цепочка из `chain`
+    /// IFD по `count` записей перекрывается со сдвигом в одну запись. Записи — SubIFDs с `n` указателями на нулевую
+    /// таблицу либо, при `n == nil`, обычный тег (ImageWidth). Итого `chain * count` прочитанных записей.
+    static func chainFan(count: Int, chain: Int, subIFDs n: Int?) -> [UInt8] {
+        let ifd0 = count + 4 * (n ?? 0)   // нулевая таблица на `count`, IFD0 сразу за ней
+        var t: [UInt8] = [0x4D, 0x4D, 0, 42] + be32(ifd0)
+        t += [UInt8](repeating: 0, count: ifd0 - t.count)
+        t += be16(count)
+        let head = n.map { be16(0x014A) + be16(4) + be32($0) } ?? be16(0x0100) + be16(4) + be32(1)
+        for _ in 0..<count { t += head + be32(count) }
+        for s in 0..<chain { t += be32(s == chain - 1 ? 0 : ifd0 + 12 * (s + 1)) + be32(0) + be32(0) }
+        return t + [UInt8](repeating: 0, count: 16)
     }
 }

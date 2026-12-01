@@ -5,14 +5,19 @@ enum EmbeddedExif {
     private static let exifID: [UInt8] = [0x45, 0x78, 0x69, 0x66, 0, 0]
     /// Бюджет блоков на файл, дошедших до разбора TIFF: защита от подложенных файлов.
     private static let maxBlocks = 1024
+    /// Бюджет записей IFD на файл, по всем блокам: без него каждый из `maxBlocks` блоков (а они могут
+    /// перекрываться) читал бы до `TIFFGPS.maxEntries` записей.
+    static let maxEntries = 2_000_000
 
     /// Блок, который не разбирается (`TIFFGPS.wipe` бросает), не трогается: чистильщик не пишет в то, что
     /// не проверил. Но и молча не пропускается: если нестрогое чтение IFD0 не доказывает, что GPSInfo в нём нет,
     /// блок попадает в находки как `.unparsed` (смещение TIFF-заголовка) — ImageIO может прочитать в нём GPS.
-    /// Затёртые GPS IFD — находки `.exif`. Бросает `.malformed`, если блоков с валидной TIFF-магией больше бюджета.
+    /// Затёртые GPS IFD — находки `.exif`. Бросает `.malformed`, если блоков с валидной TIFF-магией или прочитанных
+    /// записей IFD больше бюджета на файл.
     static func wipeAll(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
         var findings: [GPSFinding] = []
         var blocks = 0
+        var entriesLeft = maxEntries
         var i = 0
         while i + 10 + 8 <= bytes.count {
             defer { i += 1 }
@@ -25,8 +30,10 @@ enum EmbeddedExif {
             let tiff = i + 10
             let end = min(bytes.count, i + 2 + Int(length))
             do {
-                findings += try TIFFGPS.wipe(&bytes, tiff: tiff, end: end).map { GPSFinding(kind: .exif, offset: $0) }
+                findings += try TIFFGPS.wipe(&bytes, tiff: tiff, end: end, budget: &entriesLeft)
+                    .map { GPSFinding(kind: .exif, offset: $0) }
             } catch {
+                guard entriesLeft >= 0 else { throw GPSScrubError.malformed("too many IFD entries in embedded Exif") }
                 if !TIFFGPS.ifd0LacksGPS(bytes, tiff: tiff, end: end) {
                     findings.append(GPSFinding(kind: .unparsed, offset: tiff))
                 }
