@@ -14,10 +14,13 @@ public enum UpdateDownloadError: Error, Equatable, Sendable {
 }
 
 /// Streams the archive to disk, never accepting more bytes than the release declares.
+/// Sends only `userAgent` about the client (no system User-Agent with OS versions, no locale).
 public struct UpdateDownloader: UpdateDownloading {
+    private let userAgent: String
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
+    public init(userAgent: String, session: URLSession = .shared) {
+        self.userAgent = userAgent
         self.session = session
     }
 
@@ -35,7 +38,10 @@ public struct UpdateDownloader: UpdateDownloading {
         var finished = false
         defer { if !finished { try? fm.removeItem(at: file) } }
 
-        let (bytes, response) = try await session.bytes(from: asset.downloadURL)
+        var request = URLRequest(url: asset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("en", forHTTPHeaderField: "Accept-Language")
+        let (bytes, response) = try await session.bytes(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw UpdateDownloadError.http(http.statusCode)
         }

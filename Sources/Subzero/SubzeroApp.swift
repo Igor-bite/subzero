@@ -154,7 +154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             appURL: Bundle.main.bundleURL,
             appName: "Subzero",
             feed: ReleaseFeed(userAgent: "Subzero/\(version)"),
-            downloader: UpdateDownloader(),
+            downloader: UpdateDownloader(userAgent: "Subzero/\(version)"),
             verifier: UpdateVerifier(appName: "Subzero", bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.klyuzhevigor.subzero", requirement: requirement),
             installer: BundleInstaller(),
             defaults: .standard,

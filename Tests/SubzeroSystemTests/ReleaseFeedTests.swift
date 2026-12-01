@@ -72,6 +72,8 @@ struct ReleaseFeedTests {
         let request = try #require(StubProtocol.request(for: path))
         #expect(request.value(forHTTPHeaderField: "User-Agent") == "Subzero/0.5.0")
         #expect(request.value(forHTTPHeaderField: "Accept") == "application/vnd.github+json")
+        // Nothing about the user's locale: URLSession would otherwise add the system languages.
+        #expect(request.value(forHTTPHeaderField: "Accept-Language") == "en")
         #expect(request.url?.host() == "api.github.com")
         #expect(request.timeoutInterval == 15)
     }
@@ -120,11 +122,14 @@ struct ReleaseFeedTests {
         StubProtocol.serve(path, .init(status: 200, body: body))
         let dir = try tempDir()
         let reported = Mutex<[Double]>([])
-        let file = try await UpdateDownloader(session: StubProtocol.session)
+        let file = try await UpdateDownloader(userAgent: "Subzero/0.5.0", session: StubProtocol.session)
             .download(asset, into: dir) { value in reported.withLock { $0.append(value) } }
         #expect(file == dir.appendingPathComponent("Subzero-0.6.0.zip"))
         #expect(try Data(contentsOf: file) == body)
         #expect(reported.withLock { $0.last } == 1.0)
+        let request = try #require(StubProtocol.request(for: path))
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == "Subzero/0.5.0")
+        #expect(request.value(forHTTPHeaderField: "Accept-Language") == "en")
     }
 
     @Test func downloadRejectsSizeMismatch() async throws {
@@ -133,7 +138,7 @@ struct ReleaseFeedTests {
             StubProtocol.serve(path, .init(status: 200, body: Data(count: served)))
             let dir = try tempDir()
             await #expect(throws: UpdateDownloadError.self) {
-                _ = try await UpdateDownloader(session: StubProtocol.session).download(asset, into: dir) { _ in }
+                _ = try await UpdateDownloader(userAgent: "Subzero/0.5.0", session: StubProtocol.session).download(asset, into: dir) { _ in }
             }
             #expect(!FileManager.default.fileExists(atPath: dir.appendingPathComponent(asset.name).path))
         }
@@ -143,7 +148,7 @@ struct ReleaseFeedTests {
         let (asset, path) = asset(size: 10)
         StubProtocol.serve(path, .init(status: 404))
         await #expect(throws: UpdateDownloadError.http(404)) {
-            _ = try await UpdateDownloader(session: StubProtocol.session).download(asset, into: try tempDir()) { _ in }
+            _ = try await UpdateDownloader(userAgent: "Subzero/0.5.0", session: StubProtocol.session).download(asset, into: try tempDir()) { _ in }
         }
     }
 }
