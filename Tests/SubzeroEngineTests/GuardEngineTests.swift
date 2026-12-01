@@ -86,6 +86,32 @@ private func makeEngine(_ snap: NetworkSnapshot, processes: FakeProcesses, journ
 }
 
 @MainActor
+@Test func pauseSetBeforeStartKeepsAppsRunningOnForeignIP() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)
+    engine.pause(until: .distantFuture)
+    engine.start()
+    await engine.checkNow()
+    #expect(engine.phase == .paused(until: .distantFuture))
+    #expect(processes.pids(sent: SIGSTOP).isEmpty)   // even the fail-closed start freeze is skipped
+    engine.shutdown()
+}
+
+@MainActor
+@Test func timedPauseBeforeStartEndsAndFreezes() async throws {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)
+    engine.pause(until: Date().addingTimeInterval(0.2))
+    engine.start()
+    #expect(processes.pids(sent: SIGSTOP).isEmpty)
+    try await Task.sleep(for: .milliseconds(1400))
+    await engine.checkNow()
+    #expect(engine.phase == .blocked(.notAllowed(IPAddress("95.165.10.20")!, country: "RU")))
+    #expect(processes.pids(sent: SIGSTOP) == [9001, 9002])
+    engine.shutdown()
+}
+
+@MainActor
 @Test func allowedIPLeavesAppsRunning() async {
     let processes = FakeProcesses(cursorProcesses)
     let engine = makeEngine(snapshot("185.10.10.10", country: "NL"), processes: processes)

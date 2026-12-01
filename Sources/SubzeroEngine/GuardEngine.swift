@@ -367,7 +367,13 @@ public final class GuardEngine {
 
     /// Stops enforcing for `duration` seconds, or until `endPause()` when `nil`.
     public func pause(for duration: TimeInterval?) {
-        pausedUntil = duration.map { Date().addingTimeInterval($0) } ?? .distantFuture
+        pause(until: duration.map { Date().addingTimeInterval($0) } ?? .distantFuture)
+    }
+
+    /// Pauses protection until `date` (`.distantFuture`: until resumed). Works before `start()` too:
+    /// a pause restored after an update restart then skips even the fail-closed freeze on start.
+    public func pause(until date: Date) {
+        pausedUntil = date
         tick()
     }
 
