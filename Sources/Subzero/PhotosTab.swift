@@ -350,7 +350,7 @@ extension PhotoCleanError {
         case .scrubFailed(let detail): "файл не разобран: \(detail)"
         case .unsupportedFormat: "формат не поддерживается"
         case .notAnImage: "не фото"
-        case .refused(let refusal): "не удалось безопасно очистить этот формат: \(refusal.text)"
+        case .refused(let refusal): "этот формат нельзя безопасно очистить: \(refusal.text)"
         }
     }
 }

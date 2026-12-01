@@ -59,5 +59,10 @@ let package = Package(
             dependencies: ["SubzeroCore", "SubzeroSystem", "SubzeroEngine"],
             path: "Tests/SubzeroEngineTests"
         ),
+        .testTarget(
+            name: "SubzeroAppTests",
+            dependencies: ["Subzero", "SubzeroSystem"],
+            path: "Tests/SubzeroAppTests"
+        ),
     ]
 )
