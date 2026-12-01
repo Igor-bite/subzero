@@ -35,6 +35,13 @@ public struct GitHubRelease: Decodable, Equatable, Sendable {
         public let digest: String?
         public let downloadURL: URL
 
+        public init(name: String, size: Int, digest: String?, downloadURL: URL) {
+            self.name = name
+            self.size = size
+            self.digest = digest
+            self.downloadURL = downloadURL
+        }
+
         enum CodingKeys: String, CodingKey {
             case name, size, digest
             case downloadURL = "browser_download_url"
@@ -49,6 +56,16 @@ public struct GitHubRelease: Decodable, Equatable, Sendable {
     public let draft: Bool
     public let prerelease: Bool
     public let assets: [Asset]
+
+    public init(tag: String, name: String? = nil, notes: String? = nil, pageURL: URL, draft: Bool = false, prerelease: Bool = false, assets: [Asset]) {
+        self.tag = tag
+        self.name = name
+        self.notes = notes
+        self.pageURL = pageURL
+        self.draft = draft
+        self.prerelease = prerelease
+        self.assets = assets
+    }
 
     enum CodingKeys: String, CodingKey {
         case tag = "tag_name"
