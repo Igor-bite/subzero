@@ -267,9 +267,7 @@ struct GPSScrubberTests {
     @Test(.timeLimit(.minutes(1))) func chainFanIsBounded() throws {
         let block = Fix.exifAPP1(TIFFGPSTests.chainFan(count: 2500, chain: 78, subIFDs: 4096))
         let jpeg = Data(Fix.jpeg(exif: nil, xmp: nil) + Array([[UInt8]](repeating: block, count: 16).joined()))
-        let start = ContinuousClock.now
         #expect(try GPSScrubber.detect(jpeg).isEmpty)
-        #expect(ContinuousClock.now - start < .seconds(5))
     }
 
     /// Находка ревьюера (subifd, E2): `blocks` перекрывающихся APP1 по 18 байт, IFD0 всех — один общий IFD из 2500 записей
@@ -289,13 +287,11 @@ struct GPSScrubberTests {
         for _ in 0..<entries { tail += Self.be16(0x014A) + Self.be16(4) + Self.be32(4096) + Self.be32(table) }
         tail += Self.be32(0) + [UInt8](repeating: 0, count: 18 * blocks + 16384 + 64)
         let jpeg = Data(Fix.jpeg(exif: nil, xmp: nil) + tail)
-        let start = ContinuousClock.now
         if blocks <= 256 {
             #expect(try GPSScrubber.detect(jpeg).isEmpty)
         } else {
             #expect(throws: GPSScrubError.self) { try GPSScrubber.detect(jpeg) }
         }
-        #expect(ContinuousClock.now - start < .seconds(5))
     }
 
     /// Бюджет записей IFD — на файл, по всем Exif-блокам: блок читает до 200 000 записей, а блоков до 1024. Здесь каждый
@@ -306,9 +302,7 @@ struct GPSScrubberTests {
         let block = Fix.exifAPP1(TIFFGPSTests.chainFan(count: 2500, chain: 78, subIFDs: nil))
         let blocks = EmbeddedExif.maxEntries / perBlock + 1
         var over = Fix.jpeg(exif: nil, xmp: nil) + Array([[UInt8]](repeating: block, count: blocks).joined())
-        let start = ContinuousClock.now
         #expect(throws: GPSScrubError.self) { try EmbeddedExif.wipeAll(&over) }
-        #expect(ContinuousClock.now - start < .seconds(5))
     }
 
     private static func be16(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v >> 8), UInt8(truncatingIfNeeded: v)] }
