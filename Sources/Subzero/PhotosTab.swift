@@ -305,7 +305,7 @@ extension PhotoCleanModel.Status {
             "GPS: " + String(format: "%.5f° %@, %.5f° %@",
                              abs(c.latitude), c.latitude >= 0 ? "N" : "S",
                              abs(c.longitude), c.longitude >= 0 ? "E" : "W")
-        case .gps(nil): "GPS есть (в превью или XMP)"
+        case .gps(nil): "Найдены данные о месте съёмки"
         case .noGPS: "GPS нет"
         case .unsupported: "Формат не поддерживается"
         case .notPhoto: "Не фото"
