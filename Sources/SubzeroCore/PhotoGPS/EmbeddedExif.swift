@@ -15,9 +15,15 @@ enum EmbeddedExif {
     /// Затёртые GPS IFD — находки `.exif`. Бросает `.malformed`, если блоков с валидной TIFF-магией или прочитанных
     /// записей IFD больше бюджета на файл.
     static func wipeAll(_ bytes: inout [UInt8]) throws -> [GPSFinding] {
+        var entriesLeft = maxEntries
+        return try wipeAll(&bytes, budget: &entriesLeft)
+    }
+
+    /// То же с бюджетом записей вызывающего: он делится с другими разборами Exif того же файла (чанки `eXIf`,
+    /// TIFF верхнего уровня), так что их сумма с общим проходом не больше `maxEntries` на файл.
+    static func wipeAll(_ bytes: inout [UInt8], budget entriesLeft: inout Int) throws -> [GPSFinding] {
         var findings: [GPSFinding] = []
         var blocks = 0
-        var entriesLeft = maxEntries
         var i = 0
         while i + 10 + 8 <= bytes.count {
             defer { i += 1 }

@@ -305,6 +305,30 @@ struct GPSScrubberTests {
         #expect(throws: GPSScrubError.self) { try EmbeddedExif.wipeAll(&over) }
     }
 
+    /// Находка ревьюера (`dense`): каждый `eXIf`/`EXIF` получал свежий бюджет на 200 000 записей, так что тысячи плотных
+    /// чанков шли без предела. Теперь чанки делят бюджет на файл (как общий проход): блок читает 195 000 записей,
+    /// а чанков на один больше, чем помещается в бюджет.
+    @Test(.timeLimit(.minutes(1))) func pngExifChunksShareTheFileBudget() throws {
+        let dense = TIFFGPSTests.chainFan(count: 2500, chain: 78, subIFDs: nil)
+        let chunks = EmbeddedExif.maxEntries / (2500 * 78) + 1
+        let base = Fix.png(exif: nil, xmp: nil)
+        let iend = Array(base.suffix(12))
+        let png = Data(base.dropLast(12) + Array([[UInt8]](repeating: Fix.pngChunk("eXIf", dense), count: chunks).joined()) + iend)
+        #expect(throws: GPSScrubError.self) { try GPSScrubber.scrub(png) }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func webpExifChunksShareTheFileBudget() throws {
+        let dense = TIFFGPSTests.chainFan(count: 2500, chain: 78, subIFDs: nil)
+        func webp(chunks: Int) -> Data {
+            var body = Array("WEBP".utf8)
+            for _ in 0..<chunks { body += Array("EXIF".utf8) + Self.le32(dense.count) + dense + (dense.count % 2 == 1 ? [0] : []) }
+            return Data(Array("RIFF".utf8) + Self.le32(body.count) + body)
+        }
+        let chunks = EmbeddedExif.maxEntries / (2500 * 78) + 1
+        #expect(throws: GPSScrubError.self) { try GPSScrubber.scrub(webp(chunks: chunks)) }
+    }
+
+    private static func le32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }
     private static func be16(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v >> 8), UInt8(truncatingIfNeeded: v)] }
     private static func be32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (24 - 8 * $0)) } }
 

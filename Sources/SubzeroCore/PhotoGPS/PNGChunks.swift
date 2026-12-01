@@ -28,14 +28,16 @@ enum PNGChunks {
         return out
     }
 
-    /// `eXIf` и несжатый XMP в `iTXt`; CRC изменённых чанков пересчитывается.
-    static func scrub(_ bytes: inout [UInt8], _ chunks: [Chunk]) throws -> [GPSFinding] {
+    /// `eXIf` и несжатый XMP в `iTXt`; CRC изменённых чанков пересчитывается. Записи IFD всех `eXIf` идут в один
+    /// бюджет `budget` на файл: исчерпание — `.malformed`.
+    static func scrub(_ bytes: inout [UInt8], _ chunks: [Chunk], budget: inout Int) throws -> [GPSFinding] {
         var findings: [GPSFinding] = []
         for chunk in chunks {
             let type = bytes[(chunk.start + 4)..<(chunk.start + 8)]
             var changed = false
             if type.elementsEqual("eXIf".utf8) {
-                let wiped = try TIFFGPS.wipe(&bytes, tiff: chunk.data.lowerBound, end: chunk.data.upperBound)
+                let wiped = try TIFFGPS.wipe(&bytes, tiff: chunk.data.lowerBound, end: chunk.data.upperBound,
+                                            budget: &budget)
                 findings += wiped.map { GPSFinding(kind: .exif, offset: $0) }
                 changed = !wiped.isEmpty
             } else if type.elementsEqual("iTXt".utf8) {
