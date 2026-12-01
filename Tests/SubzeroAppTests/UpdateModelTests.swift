@@ -42,6 +42,10 @@ private final class FakeDownloader: UpdateDownloading, @unchecked Sendable {
 
 private struct FakeVerifier: UpdateVerifying {
     let root: URL
+    var recheckFails = false
+    func recheck(_ update: VerifiedUpdate) throws {
+        if recheckFails { throw UpdateVerifyError.signatureRejected("changed") }
+    }
     func verify(archive: URL, offer: UpdateOffer, installedApp: URL) throws -> VerifiedUpdate {
         let staging = root.appendingPathComponent("staging-\(UUID().uuidString)")
         let app = staging.appendingPathComponent("Subzero.app")
@@ -80,7 +84,7 @@ private struct Harness {
     let defaults: UserDefaults
     let now: Date
 
-    init(current: String = "0.4.2", downloader: FakeDownloader = FakeDownloader(), installer: FakeInstaller = FakeInstaller(), box: Box = Box()) {
+    init(current: String = "0.4.2", downloader: FakeDownloader = FakeDownloader(), installer: FakeInstaller = FakeInstaller(), box: Box = Box(), recheckFails: Bool = false) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-model-\(UUID().uuidString)")
         let defaults = UserDefaults(suiteName: "subzero-tests-\(UUID().uuidString)")!
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -93,7 +97,7 @@ private struct Harness {
         self.now = now
         model = UpdateModel(
             currentVersion: AppVersion(current), appURL: root.appendingPathComponent("Applications/Subzero.app"), appName: "Subzero",
-            feed: feed, downloader: downloader, verifier: FakeVerifier(root: root), installer: installer,
+            feed: feed, downloader: downloader, verifier: FakeVerifier(root: root, recheckFails: recheckFails), installer: installer,
             defaults: defaults, downloadDirectory: root.appendingPathComponent("downloads"),
             isFrozen: { box.frozen },
             pausedUntil: { box.pausedUntil },
@@ -218,6 +222,17 @@ struct UpdateModelTests {
         await auto.value
         #expect(h.box.terminated == 1)
         #expect(h.model.state == .installing(h.model.offer!))
+    }
+
+    @Test func stagedUpdateIsRecheckedBeforeReplace() async {
+        let box = Box()
+        let h = Harness(box: box, recheckFails: true)
+        await h.model.check(userInitiated: true)
+        await h.model.update()
+        guard case .failed(let message, _) = h.model.state else { Issue.record("state \(h.model.state)"); return }
+        #expect(message == "подпись не совпадает с установленной версией")
+        #expect(h.installer.replaced.withLock { $0 } == 0)
+        #expect(box.terminated == 0)
     }
 
     @Test func dismissHidesCardForThatVersionOnly() async {

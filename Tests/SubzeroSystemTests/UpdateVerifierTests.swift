@@ -215,6 +215,48 @@ struct UpdateVerifierTests {
         #expect(FileManager.default.fileExists(atPath: result.appURL.path))
     }
 
+    @Test func recheckPassesUntouchedUpdate() throws {
+        let fake = try FakeApps()
+        let source = try fake.dir("src")
+        try fake.app(in: source)
+        let zip = try fake.archive(source)
+        var verifier = verifier(ownID)
+        verifier.stagingRoot = try fake.dir("staging")
+        let verified = try verifier.verify(archive: zip, offer: offer(sha256: nil), installedApp: fake.installedApp())
+        try verifier.recheck(verified)
+    }
+
+    @Test func recheckCatchesTamperingAfterVerify() throws {
+        let fake = try FakeApps()
+        let source = try fake.dir("src")
+        try fake.app(in: source)
+        let zip = try fake.archive(source)
+        var verifier = verifier(ownID)
+        verifier.stagingRoot = try fake.dir("staging")
+        let verified = try verifier.verify(archive: zip, offer: offer(sha256: nil), installedApp: fake.installedApp())
+        let plist = verified.appURL.appendingPathComponent("Contents/Info.plist")
+        var data = try Data(contentsOf: plist)
+        data.append(contentsOf: Array("\n".utf8))
+        try data.write(to: plist)
+        #expect {
+            try verifier.recheck(verified)
+        } throws: { error in
+            if case UpdateVerifyError.signatureRejected = error { true } else { false }
+        }
+    }
+
+    @Test func recheckCatchesRemovedBundle() throws {
+        let fake = try FakeApps()
+        let source = try fake.dir("src")
+        try fake.app(in: source)
+        let zip = try fake.archive(source)
+        var verifier = verifier(ownID)
+        verifier.stagingRoot = try fake.dir("staging")
+        let verified = try verifier.verify(archive: zip, offer: offer(sha256: nil), installedApp: fake.installedApp())
+        try FileManager.default.removeItem(at: verified.appURL.appendingPathComponent("Contents/MacOS"))
+        #expect(throws: UpdateVerifyError.self) { try verifier.recheck(verified) }
+    }
+
     @Test func runningTestBinaryHasRequirement() {
         // The test runner is signed (ad-hoc at least), so a designated requirement exists.
         #expect(CodeIdentity.runningRequirement() != nil)

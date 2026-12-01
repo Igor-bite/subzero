@@ -203,6 +203,13 @@ import SubzeroSystem
         guard case .ready(let offer, let verified) = state else { return }
         place = location(appURL, false)
         guard block == nil else { return }
+        do {
+            try verifier.recheck(verified)
+        } catch {
+            try? FileManager.default.removeItem(at: verified.stagingDirectory)
+            state = .failed(updateErrorText(error), offer: offer)
+            return
+        }
         state = .installing(offer)
         let handedOff = writePauseHandoff()
         do {

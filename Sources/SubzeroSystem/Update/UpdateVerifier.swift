@@ -19,6 +19,9 @@ public struct VerifiedUpdate: Equatable, Sendable {
 
 public protocol UpdateVerifying: Sendable {
     func verify(archive: URL, offer: UpdateOffer, installedApp: URL) throws -> VerifiedUpdate
+    /// Checks a staged update again right before it replaces the app: it may have waited for hours
+    /// in a folder other processes of the user can write to, or been partly cleaned up.
+    func recheck(_ update: VerifiedUpdate) throws
 }
 
 public enum UpdateVerifyError: Error, Equatable, Sendable {
@@ -74,6 +77,11 @@ public struct UpdateVerifier: UpdateVerifying {
         let dir = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    public func recheck(_ update: VerifiedUpdate) throws {
+        try checkInfo(of: update.appURL, version: update.version)
+        try checkSignature(of: update.appURL)
     }
 
     private func unpack(_ archive: URL, into staging: URL) throws -> URL {

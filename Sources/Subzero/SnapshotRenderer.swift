@@ -366,6 +366,7 @@ enum SnapshotRenderer {
             throw UpdateDownloadError.http(0)
         }
         func verify(archive: URL, offer: UpdateOffer, installedApp: URL) throws -> VerifiedUpdate { throw UpdateVerifyError.appMissing }
+        func recheck(_ update: VerifiedUpdate) throws { throw UpdateVerifyError.appMissing }
         func replace(installed: URL, with new: URL) throws {}
         func relaunch(_ app: URL, afterExitOf pid: Int32) throws {}
     }
