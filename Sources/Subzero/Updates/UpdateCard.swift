@@ -24,7 +24,7 @@ struct UpdateCard: View {
                     ProgressView(value: progress).tint(Palette.running)
                 }
                 UpdateNotices(updates: updates)
-                UpdateButton(updates: updates, offer: offer, title: "Обновить")
+                UpdateButton(updates: updates, offer: offer, title: "Обновить", fullWidth: true)
             }
         }
     }
@@ -56,21 +56,27 @@ struct UpdateButton: View {
     let updates: UpdateModel
     let offer: UpdateOffer
     let title: String
+    /// Stretch across the container (the menu card) instead of hugging the label.
+    var fullWidth = false
 
     var body: some View {
         if let block = updates.block, !block.isPassing {
-            Button("Открыть страницу релиза") { NSWorkspace.shared.open(offer.release.pageURL) }
+            Button { NSWorkspace.shared.open(offer.release.pageURL) } label: { label("Открыть страницу релиза") }
                 .buttonStyle(PillButtonStyle(color: .blue, filled: false))
-                .fixedSize()
+                .fixedSize(horizontal: !fullWidth, vertical: true)
         } else {
-            Button(isReady ? "Обновить и перезапустить" : title) {
-                Task { await updates.update() }
-            }
-            .buttonStyle(PillButtonStyle(color: Palette.running))
-            .fixedSize()
-            .disabled(updates.block != nil || updates.isBusy)
-            .opacity(updates.block != nil || updates.isBusy ? 0.5 : 1)
+            Button { Task { await updates.update() } } label: { label(isReady ? "Обновить и перезапустить" : title) }
+                .buttonStyle(PillButtonStyle(color: Palette.running))
+                .fixedSize(horizontal: !fullWidth, vertical: true)
+                .disabled(updates.block != nil || updates.isBusy)
+                .opacity(updates.block != nil || updates.isBusy ? 0.5 : 1)
         }
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .lineLimit(1)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
     }
 
     private var isReady: Bool {

@@ -19,8 +19,9 @@ struct SubzeroApp: App {
         Window("Subzero — настройки", id: SettingsView.windowID) {
             SettingsView(engine: appDelegate.engine, photos: appDelegate.photos, updates: appDelegate.updates)
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 860, height: 640)
+        .defaultSize(width: 880, height: 720)
         .defaultLaunchBehavior(.suppressed)
         .commands { SubzeroCommands(updates: appDelegate.updates) }
     }

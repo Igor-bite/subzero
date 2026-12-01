@@ -217,7 +217,7 @@ enum SnapshotRenderer {
             save(AllowTab(engine: engine), width: 600, height: 540, appearance: appearance, to: dir.appendingPathComponent("settings-allow-\(suffix).png"))
             engine.config.dnsCountryRules = [DNSCountryRule(country: "RU", action: .kill), DNSCountryRule(country: "US", action: .off)]
             save(BehaviorTab(engine: engine), width: 600, height: 900, appearance: appearance, to: dir.appendingPathComponent("settings-behavior-\(suffix).png"))
-            save(SettingsView(engine: engine, photos: PhotoCleanModel(), updates: makeUpdates(state: .available(snapshotOffer)), navigation: SettingsNavigation(defaults: UserDefaults(suiteName: "subzero-snapshot")!)), width: 860, height: 640, appearance: appearance, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
+            save(SettingsView(engine: engine, photos: PhotoCleanModel(), updates: makeUpdates(state: .available(snapshotOffer)), navigation: SettingsNavigation(defaults: UserDefaults(suiteName: "subzero-snapshot")!)), width: 880, height: 720, appearance: appearance, titled: true, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
         }
         // Journal and stats over a made-up week.
         let today = Calendar.current.startOfDay(for: Date())
@@ -388,7 +388,8 @@ enum SnapshotRenderer {
         return model
     }
 
-    private static func save(_ view: some View, width: CGFloat, height: CGFloat?, appearance: NSAppearance, to url: URL) {
+    /// - Parameter titled: render in a window with a transparent title bar over the content, like the settings window.
+    private static func save(_ view: some View, width: CGFloat, height: CGFloat?, appearance: NSAppearance, titled: Bool = false, to url: URL) {
         let root = view
             .frame(width: width)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -396,7 +397,10 @@ enum SnapshotRenderer {
         host.appearance = appearance
         let size = NSSize(width: width, height: height ?? host.fittingSize.height)
 
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        let style: NSWindow.StyleMask = titled ? [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView] : [.borderless]
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
+        window.titlebarAppearsTransparent = titled
+        window.titleVisibility = titled ? .hidden : .visible
         window.appearance = appearance
         window.contentView = host
         host.frame = NSRect(origin: .zero, size: size)

@@ -75,36 +75,40 @@ struct SettingsView: View {
     var navigation: SettingsNavigation = .shared
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                SidebarHeader(engine: engine)
-                List(selection: selection) {
-                    ForEach(SettingsPage.allCases) { page in
-                        HStack {
-                            Label { Text(page.title) } icon: { IconTile(symbol: page.symbol, color: page.color) }
-                            if page == .updates, updates.offer != nil {
-                                Spacer()
-                                Circle().fill(Palette.running).frame(width: 8, height: 8)
-                                    .help("Доступна новая версия")
-                            }
-                        }
-                        .tag(page)
-                    }
-                }
-                .listStyle(.sidebar)
+        VStack(spacing: 0) {
+            SettingsBanner(engine: engine)
+            HStack(spacing: 0) {
+                sidebar
+                    .frame(width: 210)
+                Rectangle().fill(Arcade.night).frame(width: 1)
+                detail(navigation.page)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .scrollContentBackground(.hidden)
+                    .background(Color(red: 0.06, green: 0.08, blue: 0.15))
             }
-            .navigationSplitViewColumnWidth(210)
-            .toolbar(removing: .sidebarToggle)
-        } detail: {
-            detail(navigation.page)
-                .frame(minWidth: 540, minHeight: 560)
-                .scrollContentBackground(.hidden)
-                .background(Color(red: 0.06, green: 0.08, blue: 0.15))
-                .navigationTitle(navigation.page.title)
         }
+        .frame(minWidth: 760, minHeight: 600)
         .background(Arcade.night)
         .environment(\.colorScheme, .dark)
         .tint(Arcade.ice)
+    }
+
+    private var sidebar: some View {
+        List(selection: selection) {
+            ForEach(SettingsPage.allCases) { page in
+                HStack {
+                    Label { Text(page.title) } icon: { IconTile(symbol: page.symbol, color: page.color) }
+                    if page == .updates, updates.offer != nil {
+                        Spacer()
+                        Circle().fill(Palette.running).frame(width: 8, height: 8)
+                            .help("Доступна новая версия")
+                    }
+                }
+                .tag(page)
+            }
+        }
+        .listStyle(.sidebar)
+        .contentMargins(.top, 12, for: .scrollContent)
     }
 
     private var selection: Binding<SettingsPage?> {
@@ -125,31 +129,38 @@ struct SettingsView: View {
     }
 }
 
-/// Top of the sidebar: the fighter, the game name and the current state.
-private struct SidebarHeader: View {
+/// Title strip across the whole window: the fighter, the game name and the current state.
+/// Its backdrop runs up under the transparent title bar; the window can be dragged by it.
+private struct SettingsBanner: View {
     let engine: GuardEngine
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .bottom, spacing: 8) {
-                SpriteView(sprite: Frost.sprite(.stance), scale: 2, bob: true)
-                PixelText(text: "SUBZERO", scale: 3, colors: [Arcade.frost, Arcade.ice, Arcade.iceDeep])
-                    .padding(.bottom, 10)
+        HStack(alignment: .bottom, spacing: 12) {
+            SpriteView(sprite: Frost.sprite(.stance), scale: 2, bob: true)
+                .padding(.bottom, 4)
+            VStack(alignment: .leading, spacing: 4) {
+                PixelText(text: "SUBZERO", scale: 5, colors: [Arcade.frost, Arcade.ice, Arcade.iceDeep])
+                Text("Заморозка программ при чужом IP или утечке DNS")
+                    .font(Arcade.font(11, weight: .bold))
+                    .foregroundStyle(Arcade.frost.opacity(0.85))
+                    .padding(.leading, 5)
             }
+            .padding(.bottom, 26)
+            Spacer()
             Text(engine.statusSummary.uppercased())
                 .font(Arcade.font(10, weight: .black))
                 .foregroundStyle(engine.phase.tint)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Chamfer(cut: 3).fill(Arcade.night.opacity(0.8)))
                 .overlay(Chamfer(cut: 3).strokeBorder(engine.phase.tint.opacity(0.7), lineWidth: 1))
+                .padding(.bottom, 30)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(ArenaBackdrop(tint: engine.phase.tint))
+        .background(ArenaBackdrop(tint: engine.phase.tint).ignoresSafeArea(edges: .top))
         .overlay(alignment: .bottom) { Rectangle().fill(Arcade.gold.opacity(0.8)).frame(height: 1) }
+        .gesture(WindowDragGesture())
     }
 }
 
