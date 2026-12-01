@@ -158,10 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             verifier: UpdateVerifier(appName: "Subzero", bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.klyuzhevigor.subzero", requirement: requirement),
             installer: BundleInstaller(),
             defaults: .standard,
-            isFrozen: { [engine] in
-                if case .blocked = engine.phase { return true }
-                return engine.frozenAppCount > 0
-            },
+            isFrozen: { [engine] in engine.quitReleasesProtection },
             pausedUntil: { [engine] in
                 if case .paused(let until) = engine.phase { return until }
                 return nil

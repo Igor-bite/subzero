@@ -112,6 +112,30 @@ private func makeEngine(_ snap: NetworkSnapshot, processes: FakeProcesses, journ
 }
 
 @MainActor
+@Test func quitReleasesProtectionUntilAllowedVerdict() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("185.10.10.10", country: "NL"), processes: processes)
+    engine.start()
+    #expect(engine.quitReleasesProtection)   // fail-closed start: apps and Safari sites are held
+    await engine.checkNow()
+    #expect(engine.phase == .protected)
+    #expect(!engine.quitReleasesProtection)
+    engine.shutdown()
+}
+
+@MainActor
+@Test func quitReleasesProtectionWhileBlockedButNotWhilePaused() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)
+    engine.start()
+    await engine.checkNow()
+    #expect(engine.quitReleasesProtection)
+    engine.pause(for: nil)
+    #expect(!engine.quitReleasesProtection)
+    engine.shutdown()
+}
+
+@MainActor
 @Test func allowedIPLeavesAppsRunning() async {
     let processes = FakeProcesses(cursorProcesses)
     let engine = makeEngine(snapshot("185.10.10.10", country: "NL"), processes: processes)
