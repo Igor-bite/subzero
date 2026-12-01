@@ -106,6 +106,31 @@ func psdWithEditedEmbeddedExifIsNotSaved(nextIFD: Int?, unknownGPSType: Bool) th
     #expect(PhotoCleaner.check(data, fileExtension: "jpg") == PhotoCheck(kind: .gps(nil), supported: true))
 }
 
+/// `moov/meta` with QuickTime keys and an ISO 6709 location after a HEIC's own boxes (as in an image sequence).
+private func moovWithLocation() -> Data {
+    func be32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (24 - 8 * $0)) } }
+    func box(_ type: [UInt8], _ payload: [UInt8]) -> [UInt8] { be32(8 + payload.count) + type + payload }
+    func box(_ type: String, _ payload: [UInt8]) -> [UInt8] { box(Array(type.utf8), payload) }
+    let key = Array("com.apple.quicktime.location.ISO6709".utf8)
+    let hdlr = box("hdlr", [0, 0, 0, 0] + be32(0) + Array("mdta".utf8) + [UInt8](repeating: 0, count: 13))
+    let keys = box("keys", [0, 0, 0, 0] + be32(1) + be32(8 + key.count) + Array("mdta".utf8) + key)
+    let ilst = box("ilst", box(be32(1), box("data", be32(1) + be32(0) + Array("+55.7558+037.6173+150.000/".utf8))))
+    return Data(box("moov", box("meta", hdlr + keys + ilst)))
+}
+
+/// ImageIO reads only the primary image, so it does not see a location in `moov`; the own detector does,
+/// and no copy keeps it.
+@Test func quickTimeLocationInMoovIsGPS() throws {
+    let src = PhotoSamples.make(.heic, gps: false) + moovWithLocation()
+    let info = try #require(PhotoInspector.inspect(src, fileExtension: "heic"))
+    #expect(!info.hasGPS)
+    #expect(try GPSScrubber.detect(src).map(\.kind) == [.location])
+    #expect(PhotoCleaner.check(src, fileExtension: "heic") == PhotoCheck(kind: .gps(nil), supported: true))
+    let out = try PhotoCleaner.clean(src, fileExtension: "heic")
+    #expect(try GPSScrubber.detect(out).isEmpty)
+    #expect(PhotoCleaner.check(out, fileExtension: "heic").kind == .noGPS)
+}
+
 @Test func cleanKeepsHEICDisparity() throws {
     let src = PhotoSamples.make(.heic, disparity: true)
     let out = try PhotoCleaner.clean(src, fileExtension: "heic")

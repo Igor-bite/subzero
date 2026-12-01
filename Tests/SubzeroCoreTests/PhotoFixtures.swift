@@ -239,13 +239,66 @@ enum Fix {
     static let canonUUID: [UInt8] = [0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
                                      0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48]
 
-    /// CR3: ftyp `crx ` + moov(uuid Canon(CNCV, CMT1, CMT4 = `gpsIFD`), mvhd) + mdat.
-    static func cr3(gpsIFD: [UInt8]) -> [UInt8] {
+    static let mvhd = fullBox("mvhd", version: 0, [UInt8](repeating: 0, count: 96))
+
+    /// CR3: ftyp `crx ` + moov(uuid Canon(CNCV, CMT1, CMT4 = `gpsIFD`), mvhd, `moov`) + mdat.
+    static func cr3(gpsIFD: [UInt8], moov extra: [UInt8] = []) -> [UInt8] {
         let ftyp = box("ftyp", Array("crx ".utf8) + be32(1) + Array("crx isom".utf8))
         let canon = box("uuid", canonUUID + box("CNCV", Array("CanonCR3_001/00.09.00/00.00.00".utf8))
             + box("CMT1", tiff(gps: false)) + box("CMT4", gpsIFD))
-        let moov = box("moov", canon + fullBox("mvhd", version: 0, [UInt8](repeating: 0, count: 96)))
+        let moov = box("moov", canon + mvhd + extra)
         return ftyp + moov + box("mdat", [1, 2, 3, 4])
+    }
+
+    // MARK: Вложенные meta (последовательности, QuickTime)
+
+    /// Бокс с произвольным 4-байтовым типом (индекс ключа в `ilst`, `©xyz`).
+    static func box(_ type: [UInt8], _ payload: [UInt8]) -> [UInt8] {
+        be32(8 + payload.count) + type + payload
+    }
+
+    static let xyzType: [UInt8] = [0xA9, 0x78, 0x79, 0x7A]   // ©xyz
+
+    /// Последовательность изображений (как `.heics`): ftyp `msf1` + moov(mvhd + `moov`) + mdat.
+    static func sequence(moov: [UInt8]) -> [UInt8] {
+        box("ftyp", Array("msf1".utf8) + be32(0) + Array("msf1heic".utf8)) + box("moov", mvhd + moov)
+            + box("mdat", [1, 2, 3, 4])
+    }
+
+    static func trak(_ children: [UInt8]) -> [UInt8] {
+        box("trak", fullBox("tkhd", version: 0, [UInt8](repeating: 0, count: 80)) + children)
+    }
+
+    /// `meta` (hdlr `pict`) с одним Exif-элементом (ID 1) в `idat`: iloc версии 1, construction_method 1,
+    /// поля offset/length по 4 байта, без base_offset и extent_index.
+    static func exifItemMeta(exif: [UInt8]) -> [UInt8] {
+        let item = be32(6) + Array("Exif".utf8) + [0, 0] + exif
+        let hdlr = fullBox("hdlr", version: 0, be32(0) + Array("pict".utf8) + [UInt8](repeating: 0, count: 13))
+        let iinf = fullBox("iinf", version: 0, be16(1) + fullBox("infe", version: 2, be16(1) + be16(0) + Array("Exif".utf8) + [0]))
+        let iloc = fullBox("iloc", version: 1, [0x44, 0x00] + be16(1)
+            + be16(1) + be16(1) + be16(0) + be16(1) + be32(0) + be32(item.count))
+        return fullBox("meta", version: 0, hdlr + iinf + iloc + box("idat", item))
+    }
+
+    static let iso6709 = "+55.7558+037.6173+150.000/"
+
+    /// Метаданные QuickTime: meta(hdlr `mdta`, keys, ilst). `values` — значение (UTF-8) для ключа с этим индексом
+    /// (с 1). `versioned`: у meta есть version/flags (MP4), иначе нет (QuickTime).
+    static func quickTimeMeta(keys: [String], values: [Int: String], versioned: Bool = false) -> [UInt8] {
+        let hdlr = fullBox("hdlr", version: 0, be32(0) + Array("mdta".utf8) + [UInt8](repeating: 0, count: 13))
+        var entries: [UInt8] = []
+        for name in keys { entries += be32(8 + name.utf8.count) + Array("mdta".utf8) + Array(name.utf8) }
+        var items: [UInt8] = []
+        for (index, value) in values.sorted(by: { $0.key < $1.key }) {
+            items += box(be32(index), box("data", be32(1) + be32(0) + Array(value.utf8)))
+        }
+        let body = hdlr + fullBox("keys", version: 0, be32(keys.count) + entries) + box("ilst", items)
+        return versioned ? fullBox("meta", version: 0, body) : box("meta", body)
+    }
+
+    /// Классический `©xyz` из `udta`: u16 длина строки, u16 язык, строка.
+    static func xyz(_ text: String) -> [UInt8] {
+        box(xyzType, be16(text.utf8.count) + be16(0x15C7) + Array(text.utf8))
     }
 
     static let jxlSignature: [UInt8] = [0, 0, 0, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A]

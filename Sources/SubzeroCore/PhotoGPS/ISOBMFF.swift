@@ -1,9 +1,10 @@
 import Foundation
 
-/// Боксы ISOBMFF: GPS в Exif-элементах HEIF/AVIF и в `CMT4` у Canon CR3. Длина файла не меняется.
+/// Боксы ISOBMFF: GPS в Exif-элементах HEIF/AVIF (в `meta` верхнего уровня и во вложенных в `moov`),
+/// координаты QuickTime (`keys`/`ilst`, `©xyz`) и `CMT4` у Canon CR3. Длина файла не меняется.
 ///
-/// Обход нерекурсивный и фиксированной глубины (не больше трёх уровней: `meta` → `iinf` → `infe`,
-/// `moov` → `uuid` → `CMT4`), число боксов и элементов ограничено бюджетом.
+/// Обход нерекурсивный и фиксированной глубины (самый глубокий путь —
+/// `moov` → `trak` → `udta` → `meta` → `ilst` → элемент → `data`), число боксов и элементов ограничено бюджетом.
 enum ISOBMFF {
     struct Box: Equatable {
         let type: String
@@ -27,8 +28,10 @@ enum ISOBMFF {
                                              0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48]
 
     /// Боксы одного уровня внутри `range`. Размер 1 — 64-битный largesize после типа, 0 — до конца `range`.
-    /// Бокс меньше своего заголовка или выходящий за `range` → `.malformed`.
-    static func boxes(_ b: [UInt8], in range: Range<Int>) throws -> [Box] {
+    /// Бокс меньше своего заголовка или выходящий за `range` → `.malformed`. `terminator`: меньше 8 нулевых байт
+    /// в конце — не обрезанный бокс, а завершающий 32-битный ноль списка `udta` в QuickTime.
+    /// Тип читается побайтно как Latin-1: `©xyz` — это `A9 78 79 7A`.
+    static func boxes(_ b: [UInt8], in range: Range<Int>, terminator: Bool = false) throws -> [Box] {
         guard range.lowerBound >= 0, range.upperBound <= b.count else {
             throw GPSScrubError.malformed("ISOBMFF: диапазон вне данных")
         }
@@ -36,8 +39,9 @@ enum ISOBMFF {
         var pos = range.lowerBound
         while pos < range.upperBound {
             let left = range.upperBound - pos
+            if terminator, left < 8, b[pos..<range.upperBound].allSatisfy({ $0 == 0 }) { break }
             guard left >= 8 else { throw GPSScrubError.malformed("ISOBMFF: обрезанный заголовок бокса") }
-            let type = String(decoding: b[(pos + 4)..<(pos + 8)], as: UTF8.self)
+            let type = String(String.UnicodeScalarView(b[(pos + 4)..<(pos + 8)].map { Unicode.Scalar($0) }))
             let size: Int, header: Int
             switch try b.u32BE(at: pos) {
             case 0:
@@ -64,28 +68,182 @@ enum ISOBMFF {
         b.count >= 12 && b[4..<8].elementsEqual("ftyp".utf8) && b[8..<12].elementsEqual("crx ".utf8)
     }
 
-    // MARK: HEIF / AVIF
+    // MARK: meta: HEIF / AVIF, последовательности, QuickTime
 
-    static func scrubHEIF(_ b: inout [UInt8]) throws -> [GPSFinding] {
-        var walk = Walk()
-        var findings: [GPSFinding] = []
-        var exifItems = 0
-        for meta in try walk.children(b, in: 0..<b.count) where meta.type == "meta" {
-            let children = try walk.children(b, in: try fullBoxBody(meta))
-            guard let iinf = try single("iinf", children) else { continue }
-            let ids = try exifItemIDs(b, iinf: iinf, walk: &walk)
-            if ids.isEmpty { continue }
-            exifItems += ids.count
-            guard exifItems <= maxExifItems else { throw GPSScrubError.malformed("HEIF: слишком много Exif-элементов") }
-            guard let iloc = try single("iloc", children) else {
-                throw GPSScrubError.malformed("HEIF: нет iloc для Exif")
-            }
-            let idat = try single("idat", children)
-            for item in try exifLocations(b, iloc: iloc, ids: ids, idat: idat) {
-                findings += try wipeExifPayload(&b, item)
+    /// Все `meta` файла: верхнего уровня (строго: ошибка разбора бросается, как раньше) и вложенные в `moov` по путям
+    /// `moov/meta`, `moov/udta/meta`, `moov/trak/meta`, `moov/trak/udta/meta`, а также `©xyz` в `moov/udta` и
+    /// `moov/trak/udta`. В каждом `meta` — Exif-элементы по `iinf`/`iloc`/`idat` и координаты QuickTime в `ilst`.
+    ///
+    /// Вложенная структура, которая не разбирается, не бросает, а становится находкой `.unparsed` на своём начале,
+    /// если в её байтах есть признак GPS (`Exif`, `location.ISO6709`, `©xyz`); без признака она пропускается.
+    /// Бюджеты на файл (боксы, Exif-элементы) бросают всегда.
+    static func scrubMetas(_ b: inout [UInt8]) throws -> [GPSFinding] {
+        var scan = Scan()
+        for box in try scan.walk.children(b, in: 0..<b.count) {
+            switch box.type {
+            case "meta": try scrubMeta(&b, box, &scan)
+            case "moov": try lenient(&b, box, &scan) { b, scan in try scrubMoov(&b, box, &scan) }
+            default: break
             }
         }
-        return findings
+        return scan.findings
+    }
+
+    /// Состояние обхода: бюджеты на файл и находки.
+    private struct Scan {
+        var walk = Walk()
+        var exifItems = 0
+        var findings: [GPSFinding] = []
+
+        /// Исчерпан бюджет на файл: такая ошибка не становится `.unparsed`.
+        var overBudget: Bool { walk.visited > ISOBMFF.maxBoxes || exifItems > ISOBMFF.maxExifItems }
+    }
+
+    /// Признаки GPS для вложенной структуры, которая не разобралась: тип Exif-элемента, ключ ISO 6709, `©xyz`.
+    private static let markers: [[UInt8]] = [Array("Exif".utf8), Array("location.ISO6709".utf8), [0xA9, 0x78, 0x79, 0x7A]]
+
+    /// Разбирает вложенную структуру `box`; ошибка разбора — `.unparsed` на `box.start`, если в `box` есть признак GPS.
+    private static func lenient(_ b: inout [UInt8], _ box: Box, _ scan: inout Scan,
+                                _ body: (inout [UInt8], inout Scan) throws -> Void) throws {
+        do {
+            try body(&b, &scan)
+        } catch {
+            guard !scan.overBudget else { throw error }
+            if markers.contains(where: { contains(b, $0, in: box.start..<box.end) }) {
+                scan.findings.append(GPSFinding(kind: .unparsed, offset: box.start))
+            }
+        }
+    }
+
+    private static func scrubMoov(_ b: inout [UInt8], _ moov: Box, _ scan: inout Scan) throws {
+        for box in try scan.walk.children(b, in: moov.payload..<moov.end) {
+            if box.type == "trak" {
+                try lenient(&b, box, &scan) { b, scan in
+                    for inner in try scan.walk.children(b, in: box.payload..<box.end) {
+                        try scrubNested(&b, inner, &scan)
+                    }
+                }
+            } else {
+                try scrubNested(&b, box, &scan)
+            }
+        }
+    }
+
+    /// `meta` или `udta` внутри `moov` или `trak`; в `udta` — `meta` и `©xyz`.
+    private static func scrubNested(_ b: inout [UInt8], _ box: Box, _ scan: inout Scan) throws {
+        switch box.type {
+        case "meta":
+            try lenient(&b, box, &scan) { b, scan in try scrubMeta(&b, box, &scan) }
+        case "udta":
+            try lenient(&b, box, &scan) { b, scan in
+                for inner in try scan.walk.children(b, in: box.payload..<box.end, terminator: true) {
+                    switch inner.type {
+                    case "meta": try lenient(&b, inner, &scan) { b, scan in try scrubMeta(&b, inner, &scan) }
+                    case "©xyz": try lenient(&b, inner, &scan) { b, scan in try scrubXYZ(&b, inner, &scan) }
+                    default: break
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    /// Один `meta`: Exif-элементы (`iinf` → `iloc` → смещение в файле или в `idat`) и координаты QuickTime в `ilst`.
+    private static func scrubMeta(_ b: inout [UInt8], _ meta: Box, _ scan: inout Scan) throws {
+        let children = try scan.walk.children(b, in: try metaBody(b, meta))
+        if let iinf = try single("iinf", children) {
+            let ids = try exifItemIDs(b, iinf: iinf, walk: &scan.walk)
+            if !ids.isEmpty {
+                scan.exifItems += ids.count
+                guard scan.exifItems <= maxExifItems else { throw GPSScrubError.malformed("HEIF: слишком много Exif-элементов") }
+                guard let iloc = try single("iloc", children) else {
+                    throw GPSScrubError.malformed("HEIF: нет iloc для Exif")
+                }
+                let idat = try single("idat", children)
+                for item in try exifLocations(b, iloc: iloc, ids: ids, idat: idat) {
+                    scan.findings += try wipeExifPayload(&b, item)
+                }
+            }
+        }
+        if let ilst = try single("ilst", children) {
+            let keys = try single("keys", children).map { try locationKeys(b, keys: $0) } ?? []
+            try scrubIlst(&b, ilst, locationKeys: keys, &scan)
+        }
+    }
+
+    /// Тело `meta`: в ISOBMFF это FullBox (4 байта version/flags), а QuickTime пишет `meta` без них —
+    /// тогда сразу за заголовком идёт `hdlr`.
+    private static func metaBody(_ b: [UInt8], _ meta: Box) throws -> Range<Int> {
+        if meta.end - meta.payload >= 8, b[(meta.payload + 4)..<(meta.payload + 8)].elementsEqual("hdlr".utf8) {
+            return meta.payload..<meta.end
+        }
+        return try fullBoxBody(meta)
+    }
+
+    /// Индексы (с 1) записей `keys`, в имени которых есть `location.ISO6709`.
+    private static func locationKeys(_ b: [UInt8], keys: Box) throws -> Set<Int> {
+        var c = Cursor(pos: keys.payload, end: keys.end)
+        try c.skip(4)   // version/flags
+        let count = try c.u32(b)
+        guard count <= maxItems else { throw GPSScrubError.malformed("QuickTime: слишком много ключей") }
+        var result = Set<Int>()
+        for index in 0..<count {
+            let size = try c.u32(b)
+            guard size >= 8 else { throw GPSScrubError.malformed("QuickTime: ключ короче заголовка") }
+            try c.skip(4)   // key_namespace
+            let name = try c.take(size - 8)
+            if contains(b, Array("location.ISO6709".utf8), in: name..<(name + size - 8)) { result.insert(index + 1) }
+        }
+        return result
+    }
+
+    /// Значения `data` в элементах `ilst` с ключом из `locationKeys` (тип элемента — индекс ключа) или типа `©xyz`.
+    /// Двухфазно: сначала разбираются все такие элементы, затем значения затираются.
+    private static func scrubIlst(_ b: inout [UInt8], _ ilst: Box, locationKeys: Set<Int>, _ scan: inout Scan) throws {
+        var values: [Range<Int>] = []
+        for item in try scan.walk.children(b, in: ilst.payload..<ilst.end) {
+            let index = Int(try b.u32BE(at: item.start + 4))
+            guard locationKeys.contains(index) || item.type == "©xyz" else { continue }
+            for data in try scan.walk.children(b, in: item.payload..<item.end) where data.type == "data" {
+                // type indicator (4) и locale (4), затем значение.
+                guard data.end - data.payload >= 8 else { throw GPSScrubError.malformed("QuickTime: data без заголовка") }
+                values.append((data.payload + 8)..<data.end)
+            }
+        }
+        for value in values { blank(&b, value, &scan) }
+    }
+
+    /// Классический `©xyz`: строки (u16 длина, u16 язык, байты) до конца бокса. Двухфазно, как `scrubIlst`.
+    private static func scrubXYZ(_ b: inout [UInt8], _ box: Box, _ scan: inout Scan) throws {
+        var c = Cursor(pos: box.payload, end: box.end)
+        var strings: [Range<Int>] = []
+        while c.pos < c.end {
+            let length = try c.u16(b)
+            try c.skip(2)   // язык
+            let at = try c.take(length)
+            strings.append(at..<(at + length))
+        }
+        for string in strings { blank(&b, string, &scan) }
+    }
+
+    /// Затирает текст координат пробелами (длина та же) и записывает находку `.location`. Значение только из
+    /// пробелов и нулей уже пусто: ни находки, ни записи.
+    private static func blank(_ b: inout [UInt8], _ value: Range<Int>, _ scan: inout Scan) {
+        guard b[value].contains(where: { $0 != 0x20 && $0 != 0 }) else { return }
+        for i in value { b[i] = 0x20 }
+        scan.findings.append(GPSFinding(kind: .location, offset: value.lowerBound))
+    }
+
+    /// `needle` встречается в `b[range]`.
+    private static func contains(_ b: [UInt8], _ needle: [UInt8], in range: Range<Int>) -> Bool {
+        guard let first = needle.first, range.count >= needle.count else { return false }
+        var i = range.lowerBound
+        while i <= range.upperBound - needle.count {
+            if b[i] == first, b[(i + 1)..<(i + needle.count)].elementsEqual(needle.dropFirst()) { return true }
+            i += 1
+        }
+        return false
     }
 
     /// Exif-полезная нагрузка HEIF и JPEG XL: `u32BE` смещение TIFF-заголовка от конца этого поля,
@@ -214,8 +372,8 @@ enum ISOBMFF {
     private struct Walk {
         var visited = 0
 
-        mutating func children(_ b: [UInt8], in range: Range<Int>) throws -> [Box] {
-            let found = try ISOBMFF.boxes(b, in: range)
+        mutating func children(_ b: [UInt8], in range: Range<Int>, terminator: Bool = false) throws -> [Box] {
+            let found = try ISOBMFF.boxes(b, in: range, terminator: terminator)
             visited += found.count
             guard visited <= ISOBMFF.maxBoxes else { throw GPSScrubError.malformed("ISOBMFF: слишком много боксов") }
             return found

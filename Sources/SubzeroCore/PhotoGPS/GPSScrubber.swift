@@ -3,9 +3,14 @@ import Foundation
 public struct GPSFinding: Hashable, Sendable {
     public enum Kind: Hashable, Sendable {
         case exif, xmp
+        /// QuickTime location text, blanked with spaces: the `ilst` value of a `keys` entry named `…location.ISO6709`
+        /// or of a `©xyz` item, or a classic `©xyz` string in `udta`.
+        case location
         /// GPS may be present, but the structure could not be parsed, so nothing there was wiped: an Exif block
-        /// whose TIFF does not walk while its IFD0 may point at GPS, or an XMP packet that does not parse while
-        /// its bytes hold a GPS-like name. Counts as GPS: a file with such a finding is never reported clean.
+        /// whose TIFF does not walk while its IFD0 may point at GPS, an XMP packet that does not parse while
+        /// its bytes hold a GPS-like name, or an ISOBMFF structure nested in `moov` (`trak`, `udta`, `meta`, `©xyz`)
+        /// that does not parse while its bytes hold an `Exif` item type, an ISO 6709 key or `©xyz`.
+        /// Counts as GPS: a file with such a finding is never reported clean.
         case unparsed
     }
     public let kind: Kind
@@ -95,12 +100,14 @@ public enum GPSScrubber {
         case .jxlCodestream:
             break
         case .isobmff where ISOBMFF.isCR3(bytes):
-            // CR3 — RAW со встроенными JPEG-превью: после CMT4, как у TIFF-RAW и RAF, EmbeddedExif + XMP.
+            // CR3 — RAW со встроенными JPEG-превью: после CMT4 и meta, как у TIFF-RAW и RAF, EmbeddedExif + XMP.
             findings = try ISOBMFF.scrubCR3(&bytes)
+            findings += try ISOBMFF.scrubMetas(&bytes)
             findings += try sweep(&bytes)
         case .isobmff:
-            // Exif-элементы по iinf/iloc, затем общий проход: JPEG-элементы (превью) со своим Exif и XMP.
-            findings = try ISOBMFF.scrubHEIF(&bytes)
+            // Exif-элементы и координаты QuickTime во всех meta (и вложенных в moov), затем общий проход:
+            // JPEG-элементы (превью) со своим Exif и XMP.
+            findings = try ISOBMFF.scrubMetas(&bytes)
             findings += try sweep(&bytes)
         case .jxlContainer:
             let r = try JXLBoxes.scrub(bytes)
@@ -131,7 +138,8 @@ private extension GPSFinding.Kind {
         switch self {
         case .exif: 0
         case .xmp: 1
-        case .unparsed: 2
+        case .location: 2
+        case .unparsed: 3
         }
     }
 }
