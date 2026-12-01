@@ -17,10 +17,11 @@
 #   BUILD_NUMBER    CFBundleVersion (default: number of git commits).
 #
 # Output (in dist/):
-#   Subzero-<version>.zip   archive to attach to the GitHub release
+#   Subzero-<version>.zip   archive to attach to the GitHub release (cask and in-app updates use it)
+#   Subzero-<version>.dmg   disk image for manual downloads (app + link to /Applications)
 #   subzero.rb              ready-to-commit cask for the tap repository
 #
-# --publish creates GitHub release v<version> with the zip via `gh`.
+# --publish creates GitHub release v<version> with the zip and the dmg via `gh`.
 # Requires a Developer ID signature and notarization.
 set -euo pipefail
 
@@ -155,6 +156,32 @@ else
   warn "NOTARY_PROFILE is empty: notarization skipped, Gatekeeper will block the app after download"
 fi
 
+# --- Disk image ----------------------------------------------------------------
+
+DMG="$DIST/${APP_NAME}-${VERSION}.dmg"
+
+make_dmg() {
+  local root="$DIST/dmg-root"
+  rm -rf "$root" "$DMG"
+  mkdir -p "$root"
+  ditto "$APP" "$root/${APP_NAME}.app"
+  ln -s /Applications "$root/Applications"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$root" -ov -format UDZO "$DMG" >/dev/null
+  rm -rf "$root"
+}
+
+log "Building disk image"
+make_dmg
+if [[ $SIGNED -eq 1 ]]; then
+  codesign --force --sign "$APP_IDENTITY" --timestamp "$DMG"
+fi
+if [[ $NOTARIZED -eq 1 ]]; then
+  log "Notarizing the disk image"
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG"
+  spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+fi
+
 SHA256=$(shasum -a 256 "$ZIP" | awk '{print $1}')
 
 # --- Cask ----------------------------------------------------------------------
@@ -174,7 +201,7 @@ sed \
 
 if [[ $PUBLISH -eq 1 ]]; then
   log "Creating GitHub release ${TAG} in ${GITHUB_REPO}"
-  gh release create "$TAG" "$ZIP" \
+  gh release create "$TAG" "$ZIP" "$DMG" \
     --repo "$GITHUB_REPO" \
     --title "${APP_NAME} ${VERSION}" \
     --generate-notes
@@ -187,6 +214,7 @@ cat <<EOF
 Done.
   Version:    ${VERSION} (${BUILD_NUMBER})
   Archive:    ${ZIP}
+  DMG:        ${DMG}
   SHA-256:    ${SHA256}
   Cask:       ${CASK}
   Signed:     $([[ $SIGNED -eq 1 ]] && echo "Developer ID" || echo "ad-hoc (NOT for distribution)")
@@ -197,7 +225,7 @@ if [[ $PUBLISH -eq 0 && $NOTARIZED -eq 1 ]]; then
   cat <<EOF
 
 Next:
-  gh release create ${TAG} "${ZIP}" --repo ${GITHUB_REPO} --generate-notes
+  gh release create ${TAG} "${ZIP}" "${DMG}" --repo ${GITHUB_REPO} --generate-notes
   cp "${CASK}" <tap-repo>/Casks/ && commit && push
 EOF
 fi
