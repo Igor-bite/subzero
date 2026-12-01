@@ -292,15 +292,14 @@ enum Fix {
     /// AVFoundation `udta/©xyz`.
     static func quickTimeMeta(rawKeys: [(namespace: String, name: [UInt8])], values: [Int: String],
                               versioned: Bool = false) -> [UInt8] {
-        let keys = rawKeys
         let hdlr = fullBox("hdlr", version: 0, be32(0) + Array("mdta".utf8) + [UInt8](repeating: 0, count: 13))
         var entries: [UInt8] = []
-        for key in keys { entries += be32(8 + key.name.count) + Array(key.namespace.utf8) + key.name }
+        for key in rawKeys { entries += be32(8 + key.name.count) + Array(key.namespace.utf8) + key.name }
         var items: [UInt8] = []
         for (index, value) in values.sorted(by: { $0.key < $1.key }) {
             items += box(be32(index), box("data", be32(1) + be32(0) + Array(value.utf8)))
         }
-        let body = hdlr + fullBox("keys", version: 0, be32(keys.count) + entries) + box("ilst", items)
+        let body = hdlr + fullBox("keys", version: 0, be32(rawKeys.count) + entries) + box("ilst", items)
         return versioned ? fullBox("meta", version: 0, body) : box("meta", body)
     }
 
