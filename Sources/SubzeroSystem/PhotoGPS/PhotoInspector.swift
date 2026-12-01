@@ -18,7 +18,8 @@ public struct PhotoInfo: Equatable, Sendable {
     public let imageCount: Int
     public let pixelWidth: Int
     public let pixelHeight: Int
-    /// Any image index has a non-empty `{GPS}` dictionary or a GPS-named metadata tag.
+    /// Any image index has a `{GPS}` field or a GPS-named metadata tag with a position (`PhotoInspector.hasPosition`,
+    /// `isPositionTag`). A GPS block with only the version, time or other non-position fields does not count.
     public let hasGPS: Bool
     /// First index that has both latitude and longitude; S and W are negative.
     public let coordinate: PhotoCoordinate?
@@ -79,12 +80,44 @@ public enum PhotoInspector {
         )
     }
 
-    /// `{GPS}` dictionary non-empty, or a GPS-named metadata tag, at this index.
+    /// `{GPS}` dictionary with a position field, or a GPS-named metadata tag with a position, at this index.
     static func imageHasGPS(_ src: CGImageSource, index: Int) -> Bool {
         let props = CGImageSourceCopyPropertiesAtIndex(src, index, nil) as? [CFString: Any]
-        if let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any], !gps.isEmpty { return true }
-        if let meta = CGImageSourceCopyMetadataAtIndex(src, index, nil), !gpsPaths(in: meta).isEmpty { return true }
-        return false
+        if let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any], hasPosition(gps) { return true }
+        guard let meta = CGImageSourceCopyMetadataAtIndex(src, index, nil) else { return false }
+        var found = false
+        enumerate(meta) { _, name in if !found, isPositionTag(name) { found = true } }
+        return found
+    }
+
+    /// `{GPS}` keys without a position: version, datum, time and date, satellites, status, measure mode, DOP,
+    /// speed, track, image direction, processing method, differential correction, positioning error. The same fields
+    /// the own detector ignores in a GPS IFD (`TIFFGPS.positionTags`): a camera without a GPS module writes the
+    /// version alone (Canon CR3).
+    private static let nonPositionKeys: Set<String> = Set([
+        kCGImagePropertyGPSVersion, kCGImagePropertyGPSMapDatum, kCGImagePropertyGPSTimeStamp,
+        kCGImagePropertyGPSDateStamp, kCGImagePropertyGPSSatellites, kCGImagePropertyGPSStatus,
+        kCGImagePropertyGPSMeasureMode, kCGImagePropertyGPSDOP, kCGImagePropertyGPSSpeed, kCGImagePropertyGPSSpeedRef,
+        kCGImagePropertyGPSTrack, kCGImagePropertyGPSTrackRef, kCGImagePropertyGPSImgDirection,
+        kCGImagePropertyGPSImgDirectionRef, kCGImagePropertyGPSProcessingMethod, kCGImagePropertyGPSDifferental,
+        kCGImagePropertyGPSHPositioningError,
+    ].map { $0 as String })
+
+    /// The same fields as metadata tag names (`exif:GPSVersionID` …), lowercased.
+    private static let nonPositionTags: Set<String> = [
+        "gpsversionid", "gpsmapdatum", "gpstimestamp", "gpsdatestamp", "gpssatellites", "gpsstatus",
+        "gpsmeasuremode", "gpsdop", "gpsspeed", "gpsspeedref", "gpstrack", "gpstrackref", "gpsimgdirection",
+        "gpsimgdirectionref", "gpsprocessingmethod", "gpsdifferential", "gpshpositioningerror",
+    ]
+
+    /// A `{GPS}` dictionary with any key other than the known non-position ones: unknown keys count.
+    static func hasPosition(_ gps: [CFString: Any]) -> Bool {
+        gps.keys.contains { !nonPositionKeys.contains($0 as String) }
+    }
+
+    /// A GPS-named tag (`GPSTagName`) other than the known non-position ones: unknown and vendor names count.
+    static func isPositionTag(_ name: String) -> Bool {
+        GPSTagName.matches(name) && !nonPositionTags.contains(name.lowercased())
     }
 
     private static func coordinate(from gps: [CFString: Any]) -> PhotoCoordinate? {

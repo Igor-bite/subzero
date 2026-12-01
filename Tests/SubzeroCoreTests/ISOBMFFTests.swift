@@ -264,6 +264,15 @@ struct ISOBMFFTests {
         #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 
+    /// CR3 без GPS-модуля: в CMT4 (IFD0 — GPS IFD) только GPSVersionID — не находка, файл не меняется.
+    @Test func cr3VersionOnlyCMT4IsNoFinding() throws {
+        let cmt4: [UInt8] = [0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0] + [0, 0, 1, 0, 4, 0, 0, 0, 2, 3, 0, 0] + [0, 0, 0, 0]
+        let src = Data(Fix.cr3(gpsIFD: cmt4))
+        let r = try GPSScrubber.scrub(src)
+        #expect(r.findings.isEmpty)
+        #expect(r.data == src)
+    }
+
     @Test func scrubsJXLPlainExif() throws {
         let src = Data(Fix.jxl(exif: Fix.tiff(), brotli: false))
         let r = try GPSScrubber.scrub(src)

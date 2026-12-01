@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import SubzeroCore
 
@@ -189,7 +190,65 @@ struct TIFFGPSTests {
         #expect(bytes == original)
     }
 
+    // MARK: GPS IFD без координат
+
+    /// Камеры без GPS-модуля (Canon, Nikon, Olympus, Pentax) пишут GPS IFD только с версией: это не GPS.
+    @Test func versionOnlyGPSIFDIsNotAFinding() throws {
+        var b = Self.gpsIFD([(0, 1, 4, 0x0000_0302)])
+        let before = b
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count).isEmpty)
+        #expect(b == before)
+        let jpeg = Data(Fix.jpeg(exif: before, xmp: nil))
+        #expect(try GPSScrubber.detect(jpeg).isEmpty)
+        #expect(try GPSScrubber.scrub(jpeg).data == jpeg)
+    }
+
+    /// Теги без координат: версия, время, спутники, статус, режим, DOP, скорость, курс, направление снимка, датум,
+    /// метод, дата, дифференциальная поправка, погрешность. Внешние значения (датум, время) тоже не трогаются.
+    @Test(arguments: [0, 7, 8, 9, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x1B, 0x1D, 0x1E, 0x1F])
+    func gpsIFDWithoutPositionTagsIsLeft(tag: Int) throws {
+        let tail = Self.tailOffset(4)
+        var b = Self.gpsIFD([(0, 1, 4, 0x0000_0302), (0x12, 2, 7, tail), (7, 5, 3, tail + 8), (tag, 7, 4, 0x0102_0304)],
+                            tail: Array("WGS-84\0\0".utf8) + [UInt8](repeating: 1, count: 24))
+        let before = b
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count).isEmpty)
+        #expect(b == before)
+    }
+
+    /// Позиционные теги: широта, долгота и высота с Ref, точка назначения (широта, долгота, азимут, расстояние
+    /// с Ref), название места. Хватает одного, чтобы GPS IFD затирался целиком.
+    @Test(arguments: [1, 2, 3, 4, 5, 6, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1C])
+    func gpsIFDWithAPositionTagIsWiped(tag: Int) throws {
+        var b = Self.gpsIFD([(0, 1, 4, 0x0000_0302), (tag, 7, 4, 0x0102_0304)])
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count) == [26])
+        #expect(b[26...].allSatisfy { $0 == 0 })
+    }
+
+    /// Только высота (RATIONAL во внешнем значении): находка, затёрты и записи, и значение.
+    @Test func altitudeOnlyGPSIFDIsWiped() throws {
+        var b = Self.gpsIFD([(5, 1, 1, 0), (6, 5, 1, Self.tailOffset(2))], tail: Self.le32(150) + Self.le32(1))
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count) == [26])
+        #expect(b[26...].allSatisfy { $0 == 0 })
+        #expect(try GPSScrubber.detect(Data(b)).isEmpty)
+    }
+
+    /// Строгая проверка GPS IFD остаётся и без координат: неизвестный тип или значение вне границ — ошибка.
+    @Test func malformedGPSIFDWithoutPositionStillThrows() {
+        var badType = Self.gpsIFD([(0, 99, 4, 0)])
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&badType, tiff: 0, end: badType.count) }
+        var outside = Self.gpsIFD([(0, 1, 4, 0x0302), (0x12, 2, 16, 0x7000)])
+        #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&outside, tiff: 0, end: outside.count) }
+    }
+
     // MARK: Помощники
+
+    /// Little-endian TIFF: IFD0 из одного GPSInfo на GPS IFD (смещение 26) из `entries`; `tail` — сразу за GPS IFD,
+    /// на `tailOffset(entries.count)`.
+    static func gpsIFD(_ entries: [(tag: Int, type: Int, count: Int, value: Int)], tail: [UInt8] = []) -> [UInt8] {
+        [0x49, 0x49, 42, 0] + le32(8) + ifd([(0x8825, 4, 1, 26)], next: 0) + ifd(entries, next: 0) + tail
+    }
+
+    static func tailOffset(_ entries: Int) -> Int { 26 + 2 + 12 * entries + 4 }
 
     private static func le16(_ v: Int) -> [UInt8] { [UInt8(truncatingIfNeeded: v), UInt8(truncatingIfNeeded: v >> 8)] }
     private static func le32(_ v: Int) -> [UInt8] { (0..<4).map { UInt8(truncatingIfNeeded: v >> (8 * $0)) } }

@@ -20,7 +20,8 @@ enum PhotoSamples {
         return ctx.makeImage()!
     }
 
-    static func make(_ type: UTType, gps: Bool = true, disparity: Bool = false) -> Data {
+    /// `gpsFields` replaces the default `{GPS}` dictionary.
+    static func make(_ type: UTType, gps: Bool = true, disparity: Bool = false, gpsFields: [CFString: Any]? = nil) -> Data {
         var props: [CFString: Any] = [
             kCGImagePropertyExifDictionary: [
                 kCGImagePropertyExifUserComment: "hello",
@@ -28,7 +29,9 @@ enum PhotoSamples {
             ] as [CFString: Any],
             kCGImageDestinationLossyCompressionQuality: 0.8,
         ]
-        if gps {
+        if let gpsFields {
+            props[kCGImagePropertyGPSDictionary] = gpsFields
+        } else if gps {
             props[kCGImagePropertyGPSDictionary] = [
                 kCGImagePropertyGPSLatitude: 55.7558, kCGImagePropertyGPSLatitudeRef: "N",
                 kCGImagePropertyGPSLongitude: 37.6173, kCGImagePropertyGPSLongitudeRef: "E",

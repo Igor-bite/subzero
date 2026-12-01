@@ -1,5 +1,6 @@
 import Foundation
 import SubzeroCore
+import UniformTypeIdentifiers
 
 /// Read-only verdict for one file.
 public struct PhotoCheck: Equatable, Sendable {
@@ -37,8 +38,8 @@ public enum PhotoCleanError: Error, Equatable, Sendable {
 
 public enum PhotoCleaner {
     /// ImageIO plus the own detector (embedded sweep for unknown containers). Any finding, `.unparsed` included, is GPS.
-    /// A detector error counts as no finding: this is read-only, `clean` surfaces it. Data ImageIO cannot open or reads
-    /// no image size from is `.notImage`.
+    /// A detector error counts as no finding: this is read-only, `clean` surfaces it. Data ImageIO cannot open, or reads
+    /// no image size from while it is not RAW (`hasImage`), is `.notImage`.
     public static func check(_ data: Data, fileExtension: String?) -> PhotoCheck {
         guard let info = readable(data, fileExtension: fileExtension) else {
             return PhotoCheck(kind: .notImage, supported: false)
@@ -108,13 +109,23 @@ public enum PhotoCleaner {
         if !lost.isEmpty { throw PhotoCleanError.metadataLost(lost.sorted()) }
     }
 
-    /// ImageIO opens the data and reads the image size. A JPEG cut before its frame header opens as 0×0
-    /// with its Exif unreadable: neither ImageIO nor the detector would see GPS left in it.
+    /// ImageIO opens the data and reads the image size (or the image is RAW, see `hasImage`).
     private static func readable(_ data: Data, fileExtension: String?) -> PhotoInfo? {
         guard let info = PhotoInspector.inspect(data, fileExtension: fileExtension),
-              info.pixelWidth > 0, info.pixelHeight > 0
+              hasImage(typeIdentifier: info.typeIdentifier, fileExtension: fileExtension,
+                       pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight)
         else { return nil }
         return info
+    }
+
+    /// ImageIO read an image size, or the image is RAW by its ImageIO type or its extension. A JPEG cut before its
+    /// frame header opens as 0×0 with its Exif unreadable, so neither ImageIO nor the detector would see GPS left
+    /// in it. ImageIO reads no size from some valid RAW files too (Panasonic RW2, Samsung SRW), but RAW goes to
+    /// the own scrubber, whose detector walks the whole TIFF structure.
+    static func hasImage(typeIdentifier: String, fileExtension: String?, pixelWidth: Int, pixelHeight: Int) -> Bool {
+        if pixelWidth > 0, pixelHeight > 0 { return true }
+        let types = [UTType(typeIdentifier), fileExtension.flatMap { UTType(filenameExtension: $0) }]
+        return types.contains { $0?.conforms(to: .rawImage) == true }
     }
 
     /// Own detector findings. A container it cannot parse (PSD, BMP…) still gets the embedded Exif/XMP sweep:

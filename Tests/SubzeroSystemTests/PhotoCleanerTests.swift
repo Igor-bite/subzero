@@ -198,3 +198,49 @@ func cleanFallsBackOnNestedXMPGPS(ext: String, type: UTType) throws {
     #expect(out == (try GPSScrubber.scrub(src)).data)
     #expect(PhotoInspector.inspect(out, fileExtension: "tiff")?.imageCount == 2)
 }
+
+/// ImageIO reads no image size from some RAW files it recognizes (Panasonic RW2, Samsung SRW): by the ImageIO type
+/// or by the extension, a RAW at 0×0 is still a photo. Any other 0×0 (a JPEG cut before its frame) is not.
+@Test func zeroSizeIsUnreadableUnlessRAW() {
+    func readable(_ type: String, _ ext: String?, _ w: Int, _ h: Int) -> Bool {
+        PhotoCleaner.hasImage(typeIdentifier: type, fileExtension: ext, pixelWidth: w, pixelHeight: h)
+    }
+    #expect(readable("com.panasonic.rw2-raw-image", "RW2", 0, 0))
+    #expect(readable("com.samsung.raw-image", nil, 0, 0))
+    #expect(readable("public.tiff", "srw", 0, 0))
+    #expect(!readable("public.jpeg", "jpg", 0, 0))
+    #expect(!readable("public.tiff", nil, 0, 0))
+    #expect(!readable("public.jpeg", "jpg", 64, 0))
+    #expect(readable("public.jpeg", "jpg", 64, 48))
+}
+
+/// A GPS block counts only with a position field. ImageIO's view: `{GPS}` keys and GPS-named tags without one
+/// (a camera without a GPS module writes the version alone) are not GPS; anything else, unknown keys included, is.
+@Test func imageIOGPSCountsOnlyWithAPosition() {
+    #expect(!PhotoInspector.hasPosition([kCGImagePropertyGPSVersion: [2, 3, 0, 0]]))
+    #expect(!PhotoInspector.hasPosition([kCGImagePropertyGPSTimeStamp: "03:04:05", kCGImagePropertyGPSDateStamp: "2026:01:02",
+                                         kCGImagePropertyGPSSatellites: "5", kCGImagePropertyGPSImgDirection: 90.0]))
+    #expect(PhotoInspector.hasPosition([kCGImagePropertyGPSVersion: [2, 3, 0, 0], kCGImagePropertyGPSAltitude: 150.0]))
+    #expect(PhotoInspector.hasPosition([kCGImagePropertyGPSDestLatitude: 55.0]))
+    #expect(PhotoInspector.hasPosition(["SomethingNew" as CFString: 1]))
+    for name in ["GPSVersionID", "GPSTimeStamp", "gpsMapDatum", "GPSImgDirection"] { #expect(!PhotoInspector.isPositionTag(name)) }
+    for name in ["GPSLatitude", "GpsLongtitude", "GPSAltitude", "GPSAreaInformation", "Latitude"] { #expect(PhotoInspector.isPositionTag(name)) }
+    #expect(!PhotoInspector.isPositionTag("CreateDate"))
+}
+
+/// End to end, a JPEG whose GPS block holds only the time and satellites: no GPS, no copy needed. With only
+/// the altitude it is GPS, and the copy has none.
+@Test func gpsWithoutPositionIsNoGPS() throws {
+    let timeOnly = PhotoSamples.make(.jpeg, gpsFields: [kCGImagePropertyGPSTimeStamp: "03:04:05",
+                                                         kCGImagePropertyGPSDateStamp: "2026:01:02",
+                                                         kCGImagePropertyGPSSatellites: "5"])
+    #expect(PhotoCleaner.check(timeOnly, fileExtension: "jpg") == PhotoCheck(kind: .noGPS, supported: true))
+    #expect(try PhotoCleaner.clean(timeOnly, fileExtension: "jpg") == timeOnly)
+
+    let altitudeOnly = PhotoSamples.make(.jpeg, gpsFields: [kCGImagePropertyGPSAltitude: 150.0,
+                                                             kCGImagePropertyGPSAltitudeRef: 0])
+    #expect(PhotoCleaner.check(altitudeOnly, fileExtension: "jpg") == PhotoCheck(kind: .gps(nil), supported: true))
+    let out = try PhotoCleaner.clean(altitudeOnly, fileExtension: "jpg")
+    #expect(PhotoCleaner.check(out, fileExtension: "jpg").kind == .noGPS)
+    #expect(dateTimeOriginal(out) == sampleDate)
+}

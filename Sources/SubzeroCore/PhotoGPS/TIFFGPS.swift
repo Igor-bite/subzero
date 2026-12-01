@@ -12,12 +12,16 @@ enum TIFFGPS {
     static let maxIFDs = 4096
     /// Предел указателей в одной таблице SubIFDs: в реальных файлах их единицы.
     static let maxSubIFDs = 64
+    /// Теги GPS IFD с координатами: широта и долгота с Ref (1–4), высота с Ref (5, 6), точка назначения — широта,
+    /// долгота, азимут, расстояние с Ref (0x13–0x1A), название места (0x1C). GPS IFD без них (только версия, время,
+    /// спутники, скорость, направление…, как у камер без GPS-модуля) — не GPS: не затирается и не находка.
+    static let positionTags: Set<UInt16> = [1, 2, 3, 4, 5, 6, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1C]
 
     /// - Parameters:
     ///   - tiff: смещение TIFF-заголовка; все смещения внутри TIFF отсчитываются от него.
     ///   - end: граница данных (не включительно); ничего за ней не читается и не пишется.
     ///   - ifd0IsGPS: IFD0 сам является GPS IFD (CR3 `CMT4`).
-    /// - Returns: абсолютные смещения затёртых GPS IFD.
+    /// - Returns: абсолютные смещения затёртых GPS IFD (только с координатами, см. `positionTags`).
     /// - Important: двухфазно: сначала валидируется вся структура и собираются диапазоны,
     ///   затем они затираются. Если функция бросает, `bytes` не изменён.
     static func wipe(_ bytes: inout [UInt8], tiff start: Int, end: Int,
@@ -196,23 +200,29 @@ enum TIFFGPS {
             }
         }
 
-        /// Затирает GPS IFD. Возвращает `false`, если он уже пуст.
+        /// Затирает GPS IFD. Возвращает `false`, если он уже пуст или в нём нет координат (`positionTags`):
+        /// такой проверяется так же строго, но не трогается.
         @discardableResult
         mutating func wipeGPSIFD(_ b: inout [UInt8], at ifd: Int) throws -> Bool {
             let (count, entries) = try header(b, ifd: ifd)
             guard count > 0, gpsSeen.insert(ifd).inserted else { return false }
             try charge(entries: count)
+            var values: [Range<Int>] = []
+            var position = false
             for i in 0..<count {
                 let e = entries + 12 * i
+                if TIFFGPS.positionTags.contains(try b.u16(at: e, order)) { position = true }
                 let type = Int(try b.u16(at: e + 2, order))
                 let n = Int(try b.u32(at: e + 4, order))
                 let size = try typeSize(type) * n   // n < 2^32, размер < 2^35: не переполняется
                 if size > 4 {
                     let at = start + Int(try b.u32(at: e + 8, order))
                     try require(at, size)
-                    toZero.append(at..<at + size)
+                    values.append(at..<at + size)
                 }
             }
+            guard position else { return false }
+            toZero += values
             toZero.append(start + ifd..<entries + 12 * count + 4)
             wiped.append(start + ifd)
             return true
