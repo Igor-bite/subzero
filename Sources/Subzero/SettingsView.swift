@@ -6,71 +6,135 @@ import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Pages of the settings window, in sidebar order.
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case apps, allow, behavior, journal, stats, photos
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .apps: "Программы"
+        case .allow: "Разрешено"
+        case .behavior: "Поведение"
+        case .journal: "Журнал"
+        case .stats: "Статистика"
+        case .photos: "Фото"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .apps: "square.stack.3d.up.fill"
+        case .allow: "globe.europe.africa.fill"
+        case .behavior: "slider.horizontal.3"
+        case .journal: "list.bullet.rectangle.fill"
+        case .stats: "chart.bar.xaxis"
+        case .photos: "location.slash.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .apps: .blue
+        case .allow: .teal
+        case .behavior: .gray
+        case .journal: .orange
+        case .stats: .purple
+        case .photos: .pink
+        }
+    }
+}
+
+/// The selected settings page, shared so menus can open the window on a given page. Remembered across launches.
+@MainActor @Observable final class SettingsNavigation {
+    static let shared = SettingsNavigation()
+    static let key = "settingsPage"
+
+    @ObservationIgnored private let defaults: UserDefaults
+    var page: SettingsPage {
+        didSet { defaults.set(page.rawValue, forKey: Self.key) }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        page = defaults.string(forKey: Self.key).flatMap(SettingsPage.init(rawValue:)) ?? .apps
+    }
+}
+
 struct SettingsView: View {
     static let windowID = "settings"
     @Bindable var engine: GuardEngine
-    /// Owned by the app (`AppDelegate`), not the window: a running check or save survives switching tabs and
+    /// Owned by the app (`AppDelegate`), not the window: a running check or save survives switching pages and
     /// closing the window.
     let photos: PhotoCleanModel
+    var navigation: SettingsNavigation = .shared
 
     var body: some View {
-        VStack(spacing: 0) {
-            SettingsBanner(engine: engine)
-            tabs
+        NavigationSplitView {
+            VStack(spacing: 0) {
+                SidebarHeader(engine: engine)
+                List(selection: selection) {
+                    ForEach(SettingsPage.allCases) { page in
+                        Label { Text(page.title) } icon: { IconTile(symbol: page.symbol, color: page.color) }
+                            .tag(page)
+                    }
+                }
+                .listStyle(.sidebar)
+            }
+            .navigationSplitViewColumnWidth(210)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            detail(navigation.page)
+                .frame(minWidth: 540, minHeight: 560)
+                .scrollContentBackground(.hidden)
+                .background(Color(red: 0.06, green: 0.08, blue: 0.15))
+                .navigationTitle(navigation.page.title)
         }
-        .frame(width: 600, height: 620)
         .background(Arcade.night)
         .environment(\.colorScheme, .dark)
         .tint(Arcade.ice)
     }
 
-    private var tabs: some View {
-        TabView {
-            AppsTab(engine: engine)
-                .tabItem { Label("Программы", systemImage: "square.stack.3d.up.fill") }
-            AllowTab(engine: engine)
-                .tabItem { Label("Разрешено", systemImage: "globe.europe.africa.fill") }
-            BehaviorTab(engine: engine)
-                .tabItem { Label("Поведение", systemImage: "slider.horizontal.3") }
-            JournalTab(engine: engine)
-                .tabItem { Label("Журнал", systemImage: "list.bullet.rectangle.fill") }
-            StatsTab(engine: engine)
-                .tabItem { Label("Статистика", systemImage: "chart.bar.xaxis") }
-            PhotosTab(model: photos)
-                .tabItem { Label("Фото", systemImage: "location.slash.fill") }
+    private var selection: Binding<SettingsPage?> {
+        Binding(get: { navigation.page }, set: { if let page = $0 { navigation.page = page } })
+    }
+
+    @ViewBuilder
+    private func detail(_ page: SettingsPage) -> some View {
+        switch page {
+        case .apps: AppsTab(engine: engine)
+        case .allow: AllowTab(engine: engine)
+        case .behavior: BehaviorTab(engine: engine)
+        case .journal: JournalTab(engine: engine)
+        case .stats: StatsTab(engine: engine)
+        case .photos: PhotosTab(model: photos)
         }
-        .scrollContentBackground(.hidden)
-        .background(Color(red: 0.06, green: 0.08, blue: 0.15))
     }
 }
 
-/// Title strip: the fighter, the game name and the current state.
-private struct SettingsBanner: View {
+/// Top of the sidebar: the fighter, the game name and the current state.
+private struct SidebarHeader: View {
     let engine: GuardEngine
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            SpriteView(sprite: Frost.sprite(.stance), scale: 2, bob: true)
-                .padding(.bottom, 4)
-            VStack(alignment: .leading, spacing: 4) {
-                PixelText(text: "SUBZERO", scale: 5, colors: [Arcade.frost, Arcade.ice, Arcade.iceDeep])
-                Text("Заморозка программ при чужом IP или утечке DNS")
-                    .font(Arcade.font(11, weight: .bold))
-                    .foregroundStyle(Arcade.frost.opacity(0.85))
-                    .padding(.leading, 5)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 8) {
+                SpriteView(sprite: Frost.sprite(.stance), scale: 2, bob: true)
+                PixelText(text: "SUBZERO", scale: 3, colors: [Arcade.frost, Arcade.ice, Arcade.iceDeep])
+                    .padding(.bottom, 10)
             }
-            .padding(.bottom, 26)
-            Spacer()
             Text(engine.statusSummary.uppercased())
                 .font(Arcade.font(10, weight: .black))
                 .foregroundStyle(engine.phase.tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Chamfer(cut: 3).fill(Arcade.night.opacity(0.8)))
                 .overlay(Chamfer(cut: 3).strokeBorder(engine.phase.tint.opacity(0.7), lineWidth: 1))
-                .padding(.bottom, 30)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ArenaBackdrop(tint: engine.phase.tint))
         .overlay(alignment: .bottom) { Rectangle().fill(Arcade.gold.opacity(0.8)).frame(height: 1) }

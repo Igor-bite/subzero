@@ -196,7 +196,7 @@ enum SnapshotRenderer {
             save(AllowTab(engine: engine), width: 600, height: 540, appearance: appearance, to: dir.appendingPathComponent("settings-allow-\(suffix).png"))
             engine.config.dnsCountryRules = [DNSCountryRule(country: "RU", action: .kill), DNSCountryRule(country: "US", action: .off)]
             save(BehaviorTab(engine: engine), width: 600, height: 900, appearance: appearance, to: dir.appendingPathComponent("settings-behavior-\(suffix).png"))
-            save(SettingsView(engine: engine, photos: PhotoCleanModel()), width: 600, height: 620, appearance: appearance, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
+            save(SettingsView(engine: engine, photos: PhotoCleanModel(), navigation: SettingsNavigation(defaults: UserDefaults(suiteName: "subzero-snapshot")!)), width: 860, height: 640, appearance: appearance, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
         }
         // Journal and stats over a made-up week.
         let today = Calendar.current.startOfDay(for: Date())

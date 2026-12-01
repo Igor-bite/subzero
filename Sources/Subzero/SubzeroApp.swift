@@ -18,7 +18,8 @@ struct SubzeroApp: App {
         Window("Subzero — настройки", id: SettingsView.windowID) {
             SettingsView(engine: appDelegate.engine, photos: appDelegate.photos)
         }
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 860, height: 640)
         .defaultLaunchBehavior(.suppressed)
         .commands { SubzeroCommands() }
     }
@@ -51,7 +52,9 @@ final class WindowOpener {
 
     var isSettingsVisible: Bool { settingsWindow?.isVisible == true }
 
-    func openSettings() {
+    /// Opens (or brings forward) the settings window, on `page` if given.
+    func openSettings(page: SettingsPage? = nil) {
+        if let page { SettingsNavigation.shared.page = page }
         NSApp.activate()
         if let action {
             action(id: SettingsView.windowID)
