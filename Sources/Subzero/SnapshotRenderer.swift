@@ -167,16 +167,37 @@ enum SnapshotRenderer {
 
         for (name, make) in timed {
             for (suffix, appearance) in appearances {
-                save(MenuView(engine: make()), width: 350, height: nil, appearance: appearance,
+                save(MenuView(engine: make(), updates: makeUpdates()), width: 350, height: nil, appearance: appearance,
                      to: dir.appendingPathComponent("\(name)-\(suffix).png"))
             }
         }
 
         for (name, engine) in scenarios {
             for (suffix, appearance) in appearances {
-                save(MenuView(engine: engine), width: 350, height: nil, appearance: appearance,
+                save(MenuView(engine: engine, updates: makeUpdates()), width: 350, height: nil, appearance: appearance,
                      to: dir.appendingPathComponent("\(name)-\(suffix).png"))
             }
+        }
+
+        // Update card and page.
+        if let engine = scenarios.first?.1 {
+            let dark = appearances[1].1
+            let verified = VerifiedUpdate(appURL: URL(fileURLWithPath: "/tmp/Subzero.app"), version: snapshotOffer.version, stagingDirectory: URL(fileURLWithPath: "/tmp"))
+            let pauseEnd = Calendar.current.date(bySettingHour: 14, minute: 30, second: 0, of: Date()) ?? Date()
+            let cases: [(String, UpdateModel)] = [
+                ("menu-update-available", makeUpdates(state: .available(snapshotOffer))),
+                ("menu-update-downloading", makeUpdates(state: .downloading(snapshotOffer, progress: 0.42))),
+                ("menu-update-frozen", makeUpdates(state: .ready(snapshotOffer, verified), frozen: true)),
+                ("menu-update-paused", makeUpdates(state: .available(snapshotOffer), pausedUntil: pauseEnd)),
+            ]
+            for (name, updates) in cases {
+                save(MenuView(engine: engine, updates: updates), width: 350, height: nil, appearance: dark,
+                     to: dir.appendingPathComponent("\(name)-dark.png"))
+            }
+            save(UpdatesPage(updates: makeUpdates(state: .available(snapshotOffer))), width: 600, height: 560, appearance: dark,
+                 to: dir.appendingPathComponent("settings-updates-dark.png"))
+            save(UpdatesPage(updates: makeUpdates(state: .upToDate)), width: 600, height: 400, appearance: dark,
+                 to: dir.appendingPathComponent("settings-updates-uptodate-dark.png"))
         }
 
         // Current IP not yet in the allowed list, so "Добавить текущий" shows up.
@@ -196,7 +217,7 @@ enum SnapshotRenderer {
             save(AllowTab(engine: engine), width: 600, height: 540, appearance: appearance, to: dir.appendingPathComponent("settings-allow-\(suffix).png"))
             engine.config.dnsCountryRules = [DNSCountryRule(country: "RU", action: .kill), DNSCountryRule(country: "US", action: .off)]
             save(BehaviorTab(engine: engine), width: 600, height: 900, appearance: appearance, to: dir.appendingPathComponent("settings-behavior-\(suffix).png"))
-            save(SettingsView(engine: engine, photos: PhotoCleanModel(), navigation: SettingsNavigation(defaults: UserDefaults(suiteName: "subzero-snapshot")!)), width: 860, height: 640, appearance: appearance, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
+            save(SettingsView(engine: engine, photos: PhotoCleanModel(), updates: makeUpdates(state: .available(snapshotOffer)), navigation: SettingsNavigation(defaults: UserDefaults(suiteName: "subzero-snapshot")!)), width: 860, height: 640, appearance: appearance, to: dir.appendingPathComponent("settings-window-\(suffix).png"))
         }
         // Journal and stats over a made-up week.
         let today = Calendar.current.startOfDay(for: Date())
@@ -323,6 +344,47 @@ enum SnapshotRenderer {
             }
         }
         return entries.sorted { $0.at < $1.at }
+    }
+
+    // MARK: Updates
+
+    private static let snapshotOffer: UpdateOffer = {
+        let asset = GitHubRelease.Asset(name: "Subzero-0.6.0.zip", size: 3_200_000, digest: nil,
+                                        downloadURL: URL(string: "https://github.com/Igor-bite/subzero/releases/download/v0.6.0/Subzero-0.6.0.zip")!)
+        let release = GitHubRelease(
+            tag: "v0.6.0",
+            notes: "Обновление **прямо из приложения** и боковая панель в настройках.\n\n**Full Changelog**: https://github.com/Igor-bite/subzero/compare/v0.5.0...v0.6.0",
+            pageURL: URL(string: "https://github.com/Igor-bite/subzero/releases/tag/v0.6.0")!,
+            assets: [asset]
+        )
+        return UpdateOffer(release: release, version: AppVersion("0.6.0")!, asset: asset, sha256: nil)
+    }()
+
+    private struct NoNetwork: ReleaseFetching, UpdateDownloading, UpdateVerifying, BundleInstalling {
+        func latestRelease() async throws -> GitHubRelease { throw ReleaseFeedError.invalidResponse }
+        func download(_ asset: GitHubRelease.Asset, into directory: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+            throw UpdateDownloadError.http(0)
+        }
+        func verify(archive: URL, offer: UpdateOffer, installedApp: URL) throws -> VerifiedUpdate { throw UpdateVerifyError.appMissing }
+        func replace(installed: URL, with new: URL) throws {}
+        func relaunch(_ app: URL, afterExitOf pid: Int32) throws {}
+    }
+
+    private static func makeUpdates(state: UpdateModel.State = .idle, frozen: Bool = false, pausedUntil: Date? = nil) -> UpdateModel {
+        let none = NoNetwork()
+        let model = UpdateModel(
+            currentVersion: AppVersion("0.5.0"), appURL: URL(fileURLWithPath: "/Applications/Subzero.app"), appName: "Subzero",
+            feed: none, downloader: none, verifier: none, installer: none,
+            defaults: UserDefaults(suiteName: "subzero-snapshot-updates")!,
+            isFrozen: { frozen },
+            pausedUntil: { pausedUntil },
+            location: { app, frozen in
+                InstallConditions(hasTeamID: true, appPath: app.path, volumeIsReadOnly: false, folderIsWritable: true, somethingFrozen: frozen)
+            },
+            terminate: {}
+        )
+        model.debugSet(state)
+        return model
     }
 
     private static func save(_ view: some View, width: CGFloat, height: CGFloat?, appearance: NSAppearance, to url: URL) {

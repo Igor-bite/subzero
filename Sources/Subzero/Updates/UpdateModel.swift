@@ -210,6 +210,12 @@ import SubzeroSystem
         terminate()
     }
 
+    /// «Проверить обновления…» from the app or Dock menu: show the «Обновления» page and check now.
+    func checkFromMenu() {
+        WindowOpener.shared.openSettings(page: .updates)
+        Task { await check(userInitiated: true) }
+    }
+
     /// Hides the menu card until a newer version shows up.
     func dismiss() {
         guard let offer else { return }
@@ -231,6 +237,13 @@ import SubzeroSystem
             }
         }
     }
+
+    #if DEBUG
+    /// Snapshots only: show a given state without network or files.
+    func debugSet(_ state: State) {
+        self.state = state
+    }
+    #endif
 
     // MARK: Pause across the restart
 

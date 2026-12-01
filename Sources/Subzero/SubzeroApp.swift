@@ -1,6 +1,7 @@
 import AppKit
 import SubzeroCore
 import SubzeroEngine
+import SubzeroSystem
 import SwiftUI
 
 @main
@@ -9,26 +10,30 @@ struct SubzeroApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuView(engine: appDelegate.engine)
+            MenuView(engine: appDelegate.engine, updates: appDelegate.updates)
         } label: {
             MenuBarLabel(engine: appDelegate.engine)
         }
         .menuBarExtraStyle(.window)
 
         Window("Subzero — настройки", id: SettingsView.windowID) {
-            SettingsView(engine: appDelegate.engine, photos: appDelegate.photos)
+            SettingsView(engine: appDelegate.engine, photos: appDelegate.photos, updates: appDelegate.updates)
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 860, height: 640)
         .defaultLaunchBehavior(.suppressed)
-        .commands { SubzeroCommands() }
+        .commands { SubzeroCommands(updates: appDelegate.updates) }
     }
 }
 
 struct SubzeroCommands: Commands {
+    let updates: UpdateModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Проверить обновления…") { updates.checkFromMenu() }
+        }
         CommandGroup(replacing: .appSettings) {
             Button("Настройки…") {
                 openWindow(id: SettingsView.windowID)
@@ -87,6 +92,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The «Фото» tab's state lives as long as the app: closing the settings window must not orphan a running
     /// save (its summary lost) or forget the mirror folders already in use.
     let photos = PhotoCleanModel()
+    /// In-app updates from GitHub Releases; lives as long as the app, like the engine.
+    lazy var updates: UpdateModel = makeUpdates()
     private lazy var bridge = EngineBridge(engine: engine)
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -122,8 +129,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             source.resume()
             signalSources.append(source)
         }
+        // Leftovers of an earlier update, and the pause the previous version handed over before restarting.
+        UpdateFiles.removeStale()
+        if let until = UpdateModel.takePauseHandoff(from: .standard, now: Date()) {
+            engine.pause(until: until)
+        }
         bridge.start()
         engine.start()
+        updates.startSchedule()
 
         // Nothing configured yet: show settings right away.
         if engine.config.apps.isEmpty || engine.config.allowedCountries.isEmpty && engine.config.allowedNetworks.isEmpty {
@@ -131,6 +144,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 WindowOpener.shared.openSettings()
             }
         }
+    }
+
+    private func makeUpdates() -> UpdateModel {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let requirement = "(\(CodeIdentity.runningRequirement() ?? "never")) and notarized"
+        return UpdateModel(
+            currentVersion: AppVersion(version),
+            appURL: Bundle.main.bundleURL,
+            appName: "Subzero",
+            feed: ReleaseFeed(userAgent: "Subzero/\(version)"),
+            downloader: UpdateDownloader(),
+            verifier: UpdateVerifier(appName: "Subzero", bundleIdentifier: Bundle.main.bundleIdentifier ?? "com.klyuzhevigor.subzero", requirement: requirement),
+            installer: BundleInstaller(),
+            defaults: .standard,
+            isFrozen: { [engine] in
+                if case .blocked = engine.phase { return true }
+                return engine.frozenAppCount > 0
+            },
+            pausedUntil: { [engine] in
+                if case .paused(let until) = engine.phase { return until }
+                return nil
+            },
+            terminate: { NSApp.terminate(nil) }
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -170,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(ClosureMenuItem("Пауза на 1 час") { [engine] in engine.pause(for: 60 * 60) })
         }
         menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem("Проверить обновления…") { [updates] in updates.checkFromMenu() })
         menu.addItem(ClosureMenuItem("Настройки…") { WindowOpener.shared.openSettings() })
         return menu
     }

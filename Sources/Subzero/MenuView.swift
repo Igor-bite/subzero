@@ -6,6 +6,7 @@ import SwiftUI
 
 struct MenuView: View {
     let engine: GuardEngine
+    let updates: UpdateModel
     @Environment(\.openWindow) private var openWindow
     @State private var contentHeight: CGFloat = 0
 
@@ -43,6 +44,7 @@ struct MenuView: View {
                 PausedCard(engine: engine, until: until)
             }
             SetupHints(engine: engine, openSettings: openSettings)
+            UpdateCard(updates: updates)
             NetworkCard(engine: engine)
             AppsCard(engine: engine)
             SafariCard(engine: engine)

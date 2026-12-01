@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 /// Pages of the settings window, in sidebar order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case apps, allow, behavior, journal, stats, photos
+    case apps, allow, behavior, journal, stats, photos, updates
 
     var id: Self { self }
 
@@ -20,6 +20,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .journal: "Журнал"
         case .stats: "Статистика"
         case .photos: "Фото"
+        case .updates: "Обновления"
         }
     }
 
@@ -31,6 +32,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .journal: "list.bullet.rectangle.fill"
         case .stats: "chart.bar.xaxis"
         case .photos: "location.slash.fill"
+        case .updates: "arrow.down.circle.fill"
         }
     }
 
@@ -42,6 +44,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .journal: .orange
         case .stats: .purple
         case .photos: .pink
+        case .updates: .green
         }
     }
 }
@@ -68,6 +71,7 @@ struct SettingsView: View {
     /// Owned by the app (`AppDelegate`), not the window: a running check or save survives switching pages and
     /// closing the window.
     let photos: PhotoCleanModel
+    let updates: UpdateModel
     var navigation: SettingsNavigation = .shared
 
     var body: some View {
@@ -76,8 +80,15 @@ struct SettingsView: View {
                 SidebarHeader(engine: engine)
                 List(selection: selection) {
                     ForEach(SettingsPage.allCases) { page in
-                        Label { Text(page.title) } icon: { IconTile(symbol: page.symbol, color: page.color) }
-                            .tag(page)
+                        HStack {
+                            Label { Text(page.title) } icon: { IconTile(symbol: page.symbol, color: page.color) }
+                            if page == .updates, updates.offer != nil {
+                                Spacer()
+                                Circle().fill(Palette.running).frame(width: 8, height: 8)
+                                    .help("Доступна новая версия")
+                            }
+                        }
+                        .tag(page)
                     }
                 }
                 .listStyle(.sidebar)
@@ -109,6 +120,7 @@ struct SettingsView: View {
         case .journal: JournalTab(engine: engine)
         case .stats: StatsTab(engine: engine)
         case .photos: PhotosTab(model: photos)
+        case .updates: UpdatesPage(updates: updates)
         }
     }
 }
