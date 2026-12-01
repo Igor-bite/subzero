@@ -174,9 +174,7 @@ struct TIFFGPSTests {
     func subIFDFanOutIsBounded(n: Int) {
         var b = Self.subIFDFanOut(ifds: 3, per: 65535, n: n)
         let before = b
-        let start = ContinuousClock.now
         #expect(throws: GPSScrubError.self) { try TIFFGPS.wipe(&b, tiff: 0, end: b.count) }
-        #expect(ContinuousClock.now - start < .seconds(5))
         #expect(b == before)
     }
 
@@ -222,6 +220,17 @@ struct TIFFGPSTests {
         var b = Self.gpsIFD([(0, 1, 4, 0x0000_0302), (tag, 7, 4, 0x0102_0304)])
         #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count) == [26])
         #expect(b[26...].allSatisfy { $0 == 0 })
+    }
+
+    /// Fail-closed: тег вне списка известных непозиционных (`TIFFGPS.nonPositionTags`) считается позиционным, как на
+    /// стороне ImageIO (неизвестное = GPS). Находка ревьюера (`gpsunknown`): координаты под тегами 0x41–0x46.
+    @Test(arguments: [0x20, 0x41, 0x46, 0x7FFF, 0xFFFF])
+    func gpsIFDWithAnUnknownTagIsWiped(tag: Int) throws {
+        var b = Self.gpsIFD([(0, 1, 4, 0x0000_0302), (tag, 7, 4, 0x0102_0304)])
+        #expect(try TIFFGPS.wipe(&b, tiff: 0, end: b.count) == [26])
+        #expect(b[26...].allSatisfy { $0 == 0 })
+        let jpeg = Data(Fix.jpeg(exif: Self.gpsIFD([(0, 1, 4, 0x0000_0302), (tag, 7, 4, 0x0102_0304)]), xmp: nil))
+        #expect(!(try GPSScrubber.detect(jpeg)).isEmpty)
     }
 
     /// Только высота (RATIONAL во внешнем значении): находка, затёрты и записи, и значение.

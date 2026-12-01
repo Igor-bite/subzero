@@ -92,7 +92,7 @@ public enum PhotoInspector {
 
     /// `{GPS}` keys without a position: version, datum, time and date, satellites, status, measure mode, DOP,
     /// speed, track, image direction, processing method, differential correction, positioning error. The same fields
-    /// the own detector ignores in a GPS IFD (`TIFFGPS.positionTags`): a camera without a GPS module writes the
+    /// the own detector ignores in a GPS IFD (`TIFFGPS.nonPositionTags`): a camera without a GPS module writes the
     /// version alone (Canon CR3).
     private static let nonPositionKeys: Set<String> = Set([
         kCGImagePropertyGPSVersion, kCGImagePropertyGPSMapDatum, kCGImagePropertyGPSTimeStamp,
