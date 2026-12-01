@@ -4,7 +4,7 @@ public struct GPSFinding: Hashable, Sendable {
     public enum Kind: Hashable, Sendable {
         case exif, xmp
         /// QuickTime location text, blanked with spaces: the `ilst` value of a `keys` entry named `…location.ISO6709`
-        /// or of a `©xyz` item, or a classic `©xyz` string in `udta`.
+        /// a `udta/©xyz` key, or of a `©xyz` item, or a classic `©xyz` string in `udta`.
         case location
         /// GPS may be present, but the structure could not be parsed, so nothing there was wiped: an Exif block
         /// whose TIFF does not walk while its IFD0 may point at GPS, an XMP packet that does not parse while

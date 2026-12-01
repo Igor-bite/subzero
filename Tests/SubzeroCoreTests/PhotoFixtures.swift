@@ -285,9 +285,17 @@ enum Fix {
     /// Метаданные QuickTime: meta(hdlr `mdta`, keys, ilst). `values` — значение (UTF-8) для ключа с этим индексом
     /// (с 1). `versioned`: у meta есть version/flags (MP4), иначе нет (QuickTime).
     static func quickTimeMeta(keys: [String], values: [Int: String], versioned: Bool = false) -> [UInt8] {
+        quickTimeMeta(rawKeys: keys.map { ("mdta", Array($0.utf8)) }, values: values, versioned: versioned)
+    }
+
+    /// То же, но у ключей своё пространство имён (4 символа) и имя в байтах: `("udta", xyzType)` — идентификатор
+    /// AVFoundation `udta/©xyz`.
+    static func quickTimeMeta(rawKeys: [(namespace: String, name: [UInt8])], values: [Int: String],
+                              versioned: Bool = false) -> [UInt8] {
+        let keys = rawKeys
         let hdlr = fullBox("hdlr", version: 0, be32(0) + Array("mdta".utf8) + [UInt8](repeating: 0, count: 13))
         var entries: [UInt8] = []
-        for name in keys { entries += be32(8 + name.utf8.count) + Array("mdta".utf8) + Array(name.utf8) }
+        for key in keys { entries += be32(8 + key.name.count) + Array(key.namespace.utf8) + key.name }
         var items: [UInt8] = []
         for (index, value) in values.sorted(by: { $0.key < $1.key }) {
             items += box(be32(index), box("data", be32(1) + be32(0) + Array(value.utf8)))

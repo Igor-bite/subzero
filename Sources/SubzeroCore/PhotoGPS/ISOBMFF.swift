@@ -99,8 +99,10 @@ enum ISOBMFF {
         var overBudget: Bool { walk.visited > ISOBMFF.maxBoxes || exifItems > ISOBMFF.maxExifItems }
     }
 
+    private static let xyzName: [UInt8] = [0xA9, 0x78, 0x79, 0x7A]   // ©xyz
+
     /// Признаки GPS для вложенной структуры, которая не разобралась: тип Exif-элемента, ключ ISO 6709, `©xyz`.
-    private static let markers: [[UInt8]] = [Array("Exif".utf8), Array("location.ISO6709".utf8), [0xA9, 0x78, 0x79, 0x7A]]
+    private static let markers: [[UInt8]] = [Array("Exif".utf8), Array("location.ISO6709".utf8), xyzName]
 
     /// Разбирает вложенную структуру `box`; ошибка разбора — `.unparsed` на `box.start`, если в `box` есть признак GPS.
     private static func lenient(_ b: inout [UInt8], _ box: Box, _ scan: inout Scan,
@@ -181,7 +183,8 @@ enum ISOBMFF {
         return try fullBoxBody(meta)
     }
 
-    /// Индексы (с 1) записей `keys`, в имени которых есть `location.ISO6709`.
+    /// Индексы (с 1) записей `keys`, в имени которых есть `location.ISO6709`, и записей `udta/©xyz` (идентификатор
+    /// AVFoundation: пространство имён `udta`, имя `©xyz` = A9 78 79 7A).
     private static func locationKeys(_ b: [UInt8], keys: Box) throws -> Set<Int> {
         var c = Cursor(pos: keys.payload, end: keys.end)
         try c.skip(4)   // version/flags
@@ -191,9 +194,13 @@ enum ISOBMFF {
         for index in 0..<count {
             let size = try c.u32(b)
             guard size >= 8 else { throw GPSScrubError.malformed("QuickTime: ключ короче заголовка") }
-            try c.skip(4)   // key_namespace
+            let namespace = try c.take(4)
             let name = try c.take(size - 8)
-            if contains(b, Array("location.ISO6709".utf8), in: name..<(name + size - 8)) { result.insert(index + 1) }
+            let nameRange = name..<(name + size - 8)
+            if contains(b, Array("location.ISO6709".utf8), in: nameRange)
+                || (b[namespace..<(namespace + 4)].elementsEqual("udta".utf8) && b[nameRange].elementsEqual(xyzName)) {
+                result.insert(index + 1)
+            }
         }
         return result
     }

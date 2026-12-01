@@ -174,6 +174,24 @@ struct ISOBMFFTests {
         #expect(try GPSScrubber.detect(r.data).isEmpty)
     }
 
+    /// Идентификатор AVFoundation `udta/©xyz`: ключ с пространством имён `udta` и именем `©xyz` (A9 78 79 7A) — тоже
+    /// место съёмки. Такое же имя в другом пространстве имён (`mdta`) — нет.
+    @Test(arguments: [("udta", true), ("mdta", false)]) func blanksUdtaXYZKey(namespace: String, location: Bool) throws {
+        let meta = Fix.quickTimeMeta(rawKeys: [("mdta", Array("com.apple.quicktime.make".utf8)), (namespace, Fix.xyzType)],
+                                     values: [1: "Apple", 2: Fix.iso6709])
+        let src = Fix.sequence(moov: meta)
+        let value = Self.offset(of: Fix.iso6709, in: src)
+        let r = try GPSScrubber.scrub(Data(src))
+        #expect(r.findings == (location ? [GPSFinding(kind: .location, offset: value)] : []))
+        #expect(r.data.count == src.count)
+        if location {
+            #expect(r.data[value..<(value + Fix.iso6709.utf8.count)].allSatisfy { $0 == 0x20 })
+            #expect(try GPSScrubber.detect(r.data).isEmpty)
+        } else {
+            #expect(r.data == Data(src))
+        }
+    }
+
     /// Любой ключ, в имени которого есть `location.ISO6709`, и в `trak/meta` тоже.
     @Test func blanksAnyISO6709KeyInTrackMeta() throws {
         let meta = Fix.quickTimeMeta(keys: ["com.example.location.ISO6709.camera"], values: [1: Fix.iso6709])
