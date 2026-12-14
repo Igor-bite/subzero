@@ -75,3 +75,27 @@ private func clientHello(host: String?, extraExtensionFirst: Bool = false) -> [U
     let split = [0x16, 0x03, 0x01] + u16(a.count) + a + [0x16, 0x03, 0x01] + u16(b.count) + b
     #expect(TLSClientHello.serverName(in: split.map { $0 }) == "example.com")
 }
+
+@Test func sniFoundInTruncatedClientHello() {
+    // SNI first, then a large extension that is cut off by the peek window.
+    var ext: [UInt8] = []
+    let name = Array("example.com".utf8)
+    let entry: [UInt8] = [0] + u16(name.count) + name
+    let list = u16(entry.count) + entry
+    ext += u16(0) + u16(list.count) + list
+    ext += u16(51) + u16(1500) + [UInt8](repeating: 0x11, count: 1500)   // big key_share
+
+    var body: [UInt8] = [0x03, 0x03] + [UInt8](repeating: 0xAB, count: 32) + [0]
+    body += u16(2) + [0x13, 0x01] + [1, 0] + u16(ext.count) + ext
+    let handshake: [UInt8] = [0x01] + u24(body.count) + body
+    let full = [0x16, 0x03, 0x01] + u16(handshake.count) + handshake
+    let cut = Array(full.prefix(300))
+    #expect(cut.count < full.count)
+    #expect(TLSClientHello.serverName(in: cut) == "example.com")
+
+    // Cut inside the SNI extension -> nil.
+    let sniStart = 5 + 4 + 2 + 32 + 1 + 4 + 2 + 2
+    for n in 0..<(sniStart + 4 + list.count) {
+        #expect(TLSClientHello.serverName(in: Array(full.prefix(n))) == nil)
+    }
+}

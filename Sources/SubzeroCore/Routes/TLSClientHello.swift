@@ -6,26 +6,30 @@ public enum TLSClientHello {
     /// Only this many leading bytes of the stream are ever looked at.
     static let maxBytes = 2048
 
-    /// The lowercased `host_name` of the first ClientHello, or nil if the bytes are not a complete
-    /// ClientHello carrying one. The handshake may be split over several consecutive TLS records.
+    /// The lowercased `host_name` of the first ClientHello, or nil if the bytes do not contain a
+    /// fully read server_name extension. The handshake may be split over several consecutive TLS
+    /// records, and the stream may be a truncated prefix (large post-quantum hellos exceed the
+    /// peek window): declared lengths beyond the available bytes are tolerated as long as the
+    /// server_name extension itself is complete.
     public static func serverName(in bytes: [UInt8]) -> String? {
         let data = bytes.count > maxBytes ? Array(bytes.prefix(maxBytes)) : bytes
-        guard let hello = firstHandshakeMessage(in: data), hello.first == 0x01 else { return nil }
+        let hello = handshakeBytes(in: data)
+        guard hello.first == 0x01 else { return nil }
 
-        // Handshake header: type(1) length(3). Body follows.
         var r = Reader(hello)
-        guard r.skip(4),
+        guard r.skip(4),             // handshake header
               r.skip(2),             // legacy_version
               r.skip(32),            // random
               let sidLen = r.u8(), r.skip(Int(sidLen)),
               let csLen = r.u16(), r.skip(Int(csLen)),
               let cmLen = r.u8(), r.skip(Int(cmLen)),
-              let extLen = r.u16(),
-              var exts = r.sub(Int(extLen))
+              let extLen = r.u16()
         else { return nil }
 
+        // Extensions end at the declared length or where the bytes end, whichever is first.
+        guard var exts = r.sub(min(Int(extLen), r.remaining)) else { return nil }
         while let type = exts.u16(), let len = exts.u16() {
-            guard var body = exts.sub(Int(len)) else { return nil }
+            guard var body = exts.sub(Int(len)) else { return nil }   // cut off inside the extension
             guard type == 0 else { continue }
             guard let listLen = body.u16(), var list = body.sub(Int(listLen)) else { return nil }
             while let nameType = list.u8(), let nameLen = list.u16() {
@@ -37,23 +41,17 @@ public enum TLSClientHello {
         return nil
     }
 
-    /// Concatenates handshake-record payloads until one complete handshake message is available.
-    private static func firstHandshakeMessage(in data: [UInt8]) -> [UInt8]? {
+    /// Concatenated payloads of the leading handshake records; the last record may be cut short.
+    private static func handshakeBytes(in data: [UInt8]) -> [UInt8] {
         var r = Reader(data)
         var message: [UInt8] = []
         while let contentType = r.u8() {
-            guard contentType == 0x16,                    // handshake
-                  r.skip(2),                              // record version
-                  let len = r.u16(),
-                  let payload = r.take(Int(len))
-            else { return nil }
+            guard contentType == 0x16, r.skip(2), let len = r.u16() else { break }
+            guard let payload = r.take(min(Int(len), r.remaining)) else { break }
             message += payload
-            if message.count >= 4 {
-                let total = 4 + (Int(message[1]) << 16 | Int(message[2]) << 8 | Int(message[3]))
-                if message.count >= total { return Array(message.prefix(total)) }
-            }
+            if Int(len) > payload.count { break }
         }
-        return nil
+        return message
     }
 
     private static func normalized(_ raw: [UInt8]) -> String? {
