@@ -156,6 +156,8 @@ public struct ProbeResult: Codable, Equatable, Sendable {
 public enum FilterLinkState: Equatable, Sendable {
     /// The system cannot run the extension here.
     case unavailable
+    /// The app has not turned the filter on (or turned it off).
+    case off
     /// System extensions load only from an app in /Applications.
     case notInApplications
     /// Waiting for the user to allow the extension in System Settings.

@@ -4,7 +4,39 @@ import SubzeroEngine
 import SubzeroSystem
 import SwiftUI
 
+/// Entry point. `--deactivate-filter` (the Homebrew cask's uninstall step) removes the
+/// network filter and exits before anything else starts: no UI, no engine, nothing frozen or thawed.
 @main
+enum SubzeroMain {
+    static let deactivateFilterFlag = "--deactivate-filter"
+    /// Removal may wait for an administrator prompt; a stuck request must not hang the uninstall.
+    static let deactivateFilterTimeout: TimeInterval = 30
+
+    @MainActor
+    static func main() {
+        if CommandLine.arguments.dropFirst().contains(deactivateFilterFlag) {
+            deactivateFilterAndExit()
+        }
+        SubzeroApp.main()
+    }
+
+    /// Exits 0 when the filter configuration and the extension are gone (or never were), 1 otherwise.
+    @MainActor
+    private static func deactivateFilterAndExit() -> Never {
+        DispatchQueue.main.asyncAfter(deadline: .now() + deactivateFilterTimeout) {
+            FileHandle.standardError.write(Data("Subzero: filter deactivation timed out\n".utf8))
+            exit(1)
+        }
+        Task { @MainActor in
+            let removed = await FilterActivation.deactivateForUninstall()
+            if !removed { FileHandle.standardError.write(Data("Subzero: filter deactivation failed\n".utf8)) }
+            exit(removed ? 0 : 1)
+        }
+        // The delegate callbacks and the task run on the main queue.
+        dispatchMain()
+    }
+}
+
 struct SubzeroApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
