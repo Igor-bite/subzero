@@ -128,14 +128,31 @@ import Testing
     }
 
     @Test func probeFailureIsUndetermined() {
-        #expect(status(flow(to: "85.2.2.2"), on: en0, fingerprint: .failed, context: context()) == .undetermined)
+        // Not covered by the automatic rule: a tunnel connection, a physical reference, a label on the interface.
+        let target = flow(to: "85.2.2.2")
+        #expect(status(target, on: utun, fingerprint: .failed, context: context()) == .undetermined)
+        #expect(
+            status(target, on: en0, fingerprint: .failed,
+                context: context(references: [tunnelReference, physicalReference])) == .undetermined)
+        let labels = [PathKey(interface: en0.key, fingerprint: directPath): PathLabel.vpn]
+        #expect(status(target, on: en0, fingerprint: .failed, context: context(labels: labels)) == .undetermined)
+    }
+
+    @Test func probeFailureKeepsAutomaticLeak() {
+        // A failing probe must not switch the tunnel-reference rule off.
+        let target = flow(to: "85.2.2.2")
+        #expect(status(target, on: en0, fingerprint: .failed, context: context()) == .leak(auto: true))
+        let otherLabel = [PathKey(interface: "if:en5", fingerprint: directPath): PathLabel.vpn]
+        #expect(status(target, on: en0, fingerprint: .failed, context: context(labels: otherLabel)) == .leak(auto: true))
     }
 
     @Test func ipv6ProbeFailureIsUndetermined() {
         let en0v6 = NetInterface(
             name: "en0", kind: .physical, addresses: [ip("2001:db8:1::20")], networks: [IPNetwork("2001:db8:1::/64")!])
         let target = flow(to: "2a00:1450:4010::65")
-        #expect(status(target, on: en0v6, fingerprint: .failed, context: context()) == .undetermined)
+        let labels = [PathKey(interface: en0v6.key, fingerprint: directPath): PathLabel.vpn]
+        #expect(status(target, on: en0v6, fingerprint: .failed, context: context(labels: labels)) == .undetermined)
+        #expect(status(target, on: en0v6, fingerprint: .failed, context: context()) == .leak(auto: true))
         #expect(status(target, on: utun, fingerprint: .failed, context: context()) == .undetermined)
     }
 

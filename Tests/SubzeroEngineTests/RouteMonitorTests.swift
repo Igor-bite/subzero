@@ -39,6 +39,13 @@ private final class FakeProcesses: ProcessControlling {
         state.withLock { $0.signals.filter { $0.0 == signal }.count }
     }
 
+    /// How many signal sends so far: a mark for `pids(sent:since:)`.
+    var mark: Int { state.withLock { $0.signals.count } }
+
+    func pids(sent signal: Int32, since mark: Int) -> Set<Int32> {
+        state.withLock { $0.signals.dropFirst(mark).filter { $0.0 == signal }.reduce(into: Set()) { $0.formUnion($1.1) } }
+    }
+
     /// Processes whose last SIGSTOP/SIGCONT was SIGSTOP.
     var stopped: Set<Int32> {
         state.withLock { state in
@@ -591,5 +598,120 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(rig.status(9001, leakRemote)?.status == .referenceBlocked)
     #expect(rig.routeJournal.isEmpty)
     #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    rig.engine.shutdown()
+}
+
+// MARK: - Fix round 1
+
+private let telegramLeakRemote = IPAddress("93.184.216.34")!
+private let otherDirectPath = PathFingerprint(hops: [
+    .address(IPAddress("192.168.1.1")!), .silent, .address(IPAddress("10.11.12.200")!),
+])
+
+/// Cursor and Telegram both go around the tunnel through en0, on two different known paths.
+@MainActor
+private func twoLeakingApps() -> Rig {
+    Rig(
+        flows: [leakFlow(), flow(9200, to: telegramLeakRemote, via: en0)],
+        prober: FakeProber([leakRemote: .known(directPath), telegramLeakRemote: .known(otherDirectPath)]),
+        action: .block, withTelegram: true, routes: [leakRemote: "en0", telegramLeakRemote: "en0"]
+    )
+}
+
+@MainActor
+@Test func failedProbeKeepsAutomaticLeakFrozen() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .failed]), action: .block)
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.status(9001, leakRemote)?.status == .leak(auto: true))
+    #expect(rig.status(9001, leakRemote)?.key == nil)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func labellingOnePathThawsOnlyThatApp() async {
+    let rig = twoLeakingApps()
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002, 9200])
+    let telegram = rig.engine.config.apps[1].id
+    let mark = rig.processes.mark
+
+    rig.engine.label(PathKey(interface: en0.key, fingerprint: directPath), as: .vpn)
+
+    #expect(rig.engine.routeFrozenRuleIDs == [telegram])
+    #expect(rig.processes.stopped == [9200])
+    #expect(!rig.processes.pids(sent: SIGCONT, since: mark).contains(9200))
+    #expect(!rig.processes.pids(sent: SIGSTOP, since: mark).contains(9200))
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func manualUnfreezeSurvivesLabellingAnotherPath() async {
+    let rig = twoLeakingApps()
+    await rig.start()
+    rig.engine.unfreeze(rig.engine.controlledApps.first { $0.name == "Telegram" }!)
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.label(PathKey(interface: en0.key, fingerprint: directPath), as: .vpn)
+    await rig.tick()
+
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.engine.controlledApps.first { $0.name == "Telegram" }?.isOverridden == true)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func allowingTheDestinationThawsTheApp() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.allowDestination(RouteAllowEntry(parsing: "77.88.0.0/16")!, for: rig.cursor)
+
+    #expect(rig.status(9001, leakRemote)?.status == .allowed)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func noProxyClientEventWithoutAllowedReference() async {
+    let singBox = ProcessRecord(pid: 700, ppid: 1, name: "sing-box", path: "/opt/homebrew/bin/sing-box")
+    let rig = Rig(
+        flows: [flow(9001, to: IPAddress("140.82.112.21")!)], extraProcesses: [singBox],
+        ip: snapshot("95.165.10.20", country: "RU")
+    )
+    // Before the first check: no verdict yet.
+    rig.engine.start()
+    await rig.engine.scanRoutesNow()
+    await rig.engine.settleRoutes()
+    #expect(rig.routeEvents.isEmpty)
+
+    // The check blocks the IP.
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    await rig.tick()
+    #expect(rig.routeEvents.isEmpty)
+    #expect(rig.routeJournal.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func manyDirectConnectionsNotifyOnce() async {
+    let remotes = (1...5).map { IPAddress("77.88.55.\($0)")! }
+    let rig = Rig(
+        flows: remotes.enumerated().map { flow(9001, to: $1, via: en0, port: UInt16(50_000 + $0)) },
+        routes: Dictionary(uniqueKeysWithValues: remotes.map { ($0, "en0") })
+    )
+    await rig.start()
+    await rig.tick()
+
+    #expect(remotes.allSatisfy { rig.status(9001, $0)?.status == .leak(auto: true) })
+    #expect(rig.routeEvents.count == 1)
+    #expect(rig.routeJournal.count == 1)
     rig.engine.shutdown()
 }

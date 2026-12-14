@@ -103,13 +103,16 @@ final class RouteMonitor {
 
     private enum ReportKey: Hashable {
         case path(UUID, PathKey)
-        case address(UUID, IPAddress)
+        /// Automatic leaks: once per app, interface and network, whatever the destinations.
+        case autoLeak(UUID, interface: String, network: String)
         case proxy
         case split
     }
 
     static let scanInterval: TimeInterval = 1.9
     static let cachePeriod: TimeInterval = 600
+    /// A failed probe is retried sooner than a good fingerprint expires.
+    static let failedCachePeriod: TimeInterval = 60
     static let referencePeriod: TimeInterval = 600
     static let probeLimit = 4
     static let lookupLimit = 2
@@ -163,6 +166,8 @@ final class RouteMonitor {
     @ObservationIgnored private var reported: Set<ReportKey> = []
     /// Connections already answered with a kill.
     @ObservationIgnored private var killedFlows: Set<String> = []
+    /// Rules with at least one connection judged "around the VPN" in the last evaluation.
+    @ObservationIgnored private(set) var leakingRules: Set<UUID> = []
 
     init(dependencies: RouteDependencies) {
         self.dependencies = dependencies
@@ -239,6 +244,7 @@ final class RouteMonitor {
         fingerprints = [:]
         reported = []
         killedFlows = []
+        leakingRules = []
         if !appFlows.isEmpty { appFlows = [:] }
         if !knownPaths.isEmpty { knownPaths = [] }
         if proxyClient != nil { proxyClient = nil }
@@ -442,7 +448,11 @@ final class RouteMonitor {
     }
 
     private func pruneFingerprints(now: Date) {
-        fingerprints = fingerprints.filter { now.timeIntervalSince($0.value.at) < Self.cachePeriod }
+        fingerprints = fingerprints.filter { now.timeIntervalSince($0.value.at) < Self.lifetime($0.value.state) }
+    }
+
+    private static func lifetime(_ state: FingerprintState) -> TimeInterval {
+        state == .failed ? failedCachePeriod : cachePeriod
     }
 
     // MARK: Judging
@@ -479,6 +489,7 @@ final class RouteMonitor {
         var grouped: [UUID: [Int32: [FlowStatus]]] = [:]
         var paths: [PathKey: (apps: Set<String>, autoLeak: Bool)] = [:]
         var live = Set<String>()
+        var leaking = Set<UUID>()
 
         for flow in scan?.flows ?? [] {
             guard let ruleID = owners[flow.pid], let rule = rules[ruleID] else { continue }
@@ -509,18 +520,17 @@ final class RouteMonitor {
                 if status == .leak(auto: true) { paths[path]?.autoLeak = true }
             }
             if case .proxyClient(let name) = status, client == nil { client = name }
+            if case .leak = status { leaking.insert(ruleID) }
 
             let reaction = routeReaction(status, action: action, canDrop: false)
             guard !inputs.paused, reaction != .none else { continue }
             switch status {
-            case .leak:
-                // Once per app and path, or per address while the path is not known yet.
-                let byAddress = ReportKey.address(ruleID, flow.remote)
-                let byPath = path.map { ReportKey.path(ruleID, $0) }
-                let seen = reported.contains(byAddress) || byPath.map(reported.contains) == true
-                reported.insert(byAddress)
-                if let byPath { reported.insert(byPath) }
-                if !seen {
+            case .leak(let auto):
+                // A labelled path once per app and path; the automatic rule once per app and interface.
+                let key: ReportKey? = auto
+                    ? interface.map { .autoLeak(ruleID, interface: $0.key, network: network) }
+                    : path.map { .path(ruleID, $0) }
+                if let key, reported.insert(key).inserted {
                     outcome.reports.append(.leak(
                         app: rule.name, host: flow.host ?? ptr, remote: Self.remoteText(flow),
                         path: path.map(describe) ?? interface?.name ?? "?", action: Self.effectiveAction(reaction)
@@ -537,8 +547,9 @@ final class RouteMonitor {
             }
         }
         killedFlows.formIntersection(live)
+        leakingRules = leaking
 
-        if let client, !inputs.paused, action != .off, reported.insert(.proxy).inserted {
+        if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy).inserted {
             outcome.reports.append(.proxyClient(client))
         }
 
@@ -567,7 +578,7 @@ final class RouteMonitor {
     }
 
     private func fresh(_ key: ProbeKey, now: Date) -> FingerprintState? {
-        guard let entry = fingerprints[key], now.timeIntervalSince(entry.at) < Self.cachePeriod else { return nil }
+        guard let entry = fingerprints[key], now.timeIntervalSince(entry.at) < Self.lifetime(entry.state) else { return nil }
         return entry.state
     }
 

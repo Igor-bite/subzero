@@ -526,16 +526,16 @@ public final class GuardEngine {
 
     // MARK: User actions: routes
 
-    /// Labels a path of the current network (`nil` removes the label). Labelling it "through VPN"
-    /// releases apps frozen because of a route.
+    /// Labels a path of the current network (`nil` removes the label). Apps frozen because of a route
+    /// that no longer have a connection around the VPN run again.
     public func label(_ key: PathKey, as label: PathLabel?) {
         do {
             try routes.setLabel(key, label)
         } catch {
             lastError = error.localizedDescription
         }
-        if label == .vpn { releaseRouteFreezes() }
         routes.evaluate()
+        releaseResolvedRouteFreezes()
     }
 
     public func forgetLabelsOfCurrentNetwork() {
@@ -545,6 +545,7 @@ public final class GuardEngine {
             lastError = error.localizedDescription
         }
         routes.evaluate()
+        releaseResolvedRouteFreezes()
     }
 
     /// Lets a destination bypass the tunnel: for one app, or for all of them when `app` is nil.
@@ -557,6 +558,8 @@ public final class GuardEngine {
             guard !config.routeAllowed.contains(entry) else { return }
             config.routeAllowed.append(entry)
         }
+        // The config change has re-judged the connections already.
+        releaseResolvedRouteFreezes()
     }
 
     // MARK: Routes
@@ -616,7 +619,7 @@ public final class GuardEngine {
         reconcile(force: true)
     }
 
-    /// Network changed, path labelled "through VPN", action no longer "block", pause:
+    /// Network changed, action no longer "block", pause, monitor off:
     /// apps frozen because of a route run again, and hand-unfreezes of them are forgotten.
     private func releaseRouteFreezes() {
         let released = routeFrozenRuleIDs
@@ -625,6 +628,20 @@ public final class GuardEngine {
         routeOverrides = []
         if !released.isEmpty, !shouldBlock {
             let apps = config.apps.filter { released.contains($0.id) }
+            lastHit = EnforcementHit(names: apps.map(\.name), kinds: apps.map(\.kind), at: Date(), kind: .thaw)
+        }
+        reconcile(force: true)
+        recordTargets()
+    }
+
+    /// After a label or allow-list change: only apps without any connection around the VPN run again;
+    /// the others stay frozen without a blink, and hand-unfreezes are kept.
+    private func releaseResolvedRouteFreezes() {
+        let resolved = routeFrozenRuleIDs.subtracting(routes.leakingRules)
+        guard !resolved.isEmpty else { return }
+        routeFrozenRuleIDs.subtract(resolved)
+        if !shouldBlock {
+            let apps = config.apps.filter { resolved.contains($0.id) }
             lastHit = EnforcementHit(names: apps.map(\.name), kinds: apps.map(\.kind), at: Date(), kind: .thaw)
         }
         reconcile(force: true)

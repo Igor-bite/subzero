@@ -69,13 +69,14 @@ public func routeStatus(
     guard let interface, routeMatchesFlow else { return .undetermined }
     guard context.referenceAllowed, !context.references.isEmpty else { return .referenceBlocked }
 
+    // Without a fingerprint (not taken yet, or the probe failed) only the tunnel-reference rule
+    // can decide; a failed probe must not switch it off.
     let path: PathFingerprint
     switch fingerprint {
-    case .failed:
-        return .undetermined
-    case .unknown:
+    case .unknown, .failed:
         let unlabeled = !context.labels.keys.contains { $0.interface == interface.key }
-        return context.bypassesTunnelReference(interface) && unlabeled ? .leak(auto: true) : .checking
+        if context.bypassesTunnelReference(interface) && unlabeled { return .leak(auto: true) }
+        return fingerprint == .failed ? .undetermined : .checking
     case .known(let known):
         path = known
     }
