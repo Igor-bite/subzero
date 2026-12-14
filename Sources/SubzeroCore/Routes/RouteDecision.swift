@@ -1,7 +1,7 @@
 import Foundation
 
 /// Whether a connection goes through the VPN, as far as Subzero can tell.
-public enum RouteStatus: Equatable, Sendable {
+public enum RouteStatus: Codable, Equatable, Sendable {
     case local
     case allowed
     case proxyClient(String)
@@ -16,7 +16,7 @@ public enum RouteStatus: Equatable, Sendable {
 }
 
 /// What the current network knows about paths.
-public struct RouteContext: Sendable {
+public struct RouteContext: Codable, Equatable, Sendable {
     /// Paths the IP check went through.
     public let references: [PathKey]
     /// The IP check's verdict is "allowed".
@@ -37,6 +37,21 @@ public struct RouteContext: Sendable {
         self.labels = labels
         self.allowed = allowed
         self.proxyInterfaces = proxyInterfaces
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case references, referenceAllowed, labels, allowed, proxyInterfaces
+    }
+
+    // Crosses XPC to the filter extension: a peer of another build may leave out the optional
+    // parts, and an allow entry of a kind this build does not know is skipped, not fatal.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        references = try c.decode([PathKey].self, forKey: .references)
+        referenceAllowed = try c.decode(Bool.self, forKey: .referenceAllowed)
+        labels = try c.decodeIfPresent([PathKey: PathLabel].self, forKey: .labels) ?? [:]
+        allowed = RouteAllowEntry.lossyList(in: c, forKey: .allowed)
+        proxyInterfaces = try c.decodeIfPresent([String: String].self, forKey: .proxyInterfaces) ?? [:]
     }
 
     /// The reference goes through tunnels while this connection does not.

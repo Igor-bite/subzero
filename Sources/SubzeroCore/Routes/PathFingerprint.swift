@@ -92,7 +92,7 @@ public enum PathLabel: String, Codable, Sendable {
     case direct
 }
 
-public enum FingerprintState: Equatable, Sendable {
+public enum FingerprintState: Codable, Equatable, Sendable {
     case unknown
     case failed
     case known(PathFingerprint)

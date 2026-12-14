@@ -12,7 +12,7 @@ public enum InterfaceKind: String, Codable, Sendable {
     }
 }
 
-public struct NetInterface: Hashable, Sendable {
+public struct NetInterface: Codable, Hashable, Sendable {
     public let name: String
     public let kind: InterfaceKind
     public let addresses: [IPAddress]
@@ -81,7 +81,7 @@ public enum HostSource: String, Codable, Sendable {
     case ptr
 }
 
-public struct Flow: Hashable, Sendable {
+public struct Flow: Codable, Hashable, Sendable {
     public let pid: Int32
     public let proto: FlowProtocol
     public let local: IPAddress?

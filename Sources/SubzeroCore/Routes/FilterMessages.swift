@@ -1,0 +1,145 @@
+import Foundation
+
+// Messages between the app and the content-filter system extension. They cross XPC as JSON
+// (`FilterWire`), so both sides may run different builds: a message that does not read is
+// dropped, never trapped on.
+
+/// A fingerprint known for one destination address as seen from one interface (`NetInterface.key`).
+public struct FingerprintKey: Codable, Hashable, Sendable {
+    public let interface: String
+    public let address: IPAddress
+
+    public init(interface: String, address: IPAddress) {
+        self.interface = interface
+        self.address = address
+    }
+}
+
+/// App → extension: everything the filter needs to decide on its own. Sent on every change
+/// and as the heartbeat.
+public struct FilterSnapshot: Codable, Equatable, Sendable {
+    /// Protection is active (the monitor is on and not paused). A clean quit sends `false`.
+    public var enabled: Bool
+    public var action: RouteLeakAction
+    /// Pause a flow whose path is still being checked until its fingerprint arrives.
+    public var hold: Bool
+    /// The protected programs, as in the config.
+    public var rules: [AppRule]
+    /// Current pids of protected programs → their rule: the fast path for matching.
+    public var targets: [Int32: UUID]
+    public var context: RouteContext
+    public var fingerprints: [FingerprintKey: FingerprintState]
+    public var interfaces: [NetInterface]
+    /// `NetworkKey.id` of the network the snapshot describes.
+    public var networkID: String
+    /// Grows with every snapshot the app sends, so a stale one can be told apart.
+    public var sequence: UInt64
+
+    public init(
+        enabled: Bool, action: RouteLeakAction, hold: Bool, rules: [AppRule], targets: [Int32: UUID],
+        context: RouteContext, fingerprints: [FingerprintKey: FingerprintState], interfaces: [NetInterface],
+        networkID: String, sequence: UInt64
+    ) {
+        self.enabled = enabled
+        self.action = action
+        self.hold = hold
+        self.rules = rules
+        self.targets = targets
+        self.context = context
+        self.fingerprints = fingerprints
+        self.interfaces = interfaces
+        self.networkID = networkID
+        self.sequence = sequence
+    }
+}
+
+public enum FilterVerdict: String, Codable, Sendable {
+    case allow, drop
+}
+
+/// Extension → app: a decided flow of a protected program.
+public struct FilterFlowEvent: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let at: Date
+    /// The process that opened the flow (may be a child of the protected program).
+    public let pid: Int32
+    public let rule: UUID
+    public let flow: Flow
+    /// BSD name of the interface the flow goes out through.
+    public let interface: String?
+    public let status: RouteStatus
+    public let verdict: FilterVerdict
+    /// The flow was paused waiting for a fingerprint.
+    public let held: Bool
+
+    public init(
+        id: UUID, at: Date, pid: Int32, rule: UUID, flow: Flow, interface: String?, status: RouteStatus,
+        verdict: FilterVerdict, held: Bool
+    ) {
+        self.id = id
+        self.at = at
+        self.pid = pid
+        self.rule = rule
+        self.flow = flow
+        self.interface = interface
+        self.status = status
+        self.verdict = verdict
+        self.held = held
+    }
+}
+
+/// Extension → app: a flow's domain learned after the decision (SNI, a DNS answer).
+public struct FilterHostEvent: Codable, Equatable, Sendable {
+    public let pid: Int32
+    public let remote: IPAddress
+    public let remotePort: UInt16
+    public let host: String
+    public let source: HostSource
+
+    public init(pid: Int32, remote: IPAddress, remotePort: UInt16, host: String, source: HostSource) {
+        self.pid = pid
+        self.remote = remote
+        self.remotePort = remotePort
+        self.host = host
+        self.source = source
+    }
+}
+
+/// Extension → app: take a fingerprint of the path to `address` through `interface` (`NetInterface.key`).
+public struct ProbeRequest: Codable, Hashable, Sendable {
+    public let interface: String
+    public let address: IPAddress
+
+    public init(interface: String, address: IPAddress) {
+        self.interface = interface
+        self.address = address
+    }
+}
+
+/// The app's view of its link to the filter extension.
+public enum FilterLinkState: Equatable, Sendable {
+    /// The system cannot run the extension here.
+    case unavailable
+    /// System extensions load only from an app in /Applications.
+    case notInApplications
+    /// Waiting for the user to allow the extension in System Settings.
+    case needsApproval
+    /// Waiting for the user to allow the content filter.
+    case needsFilterPermission
+    case starting
+    case running
+    /// The extension runs but has no snapshot from the app.
+    case waitingForApp
+    case failed(String)
+}
+
+/// The JSON coding of filter messages. Failures come back as nil, never as a trap.
+public enum FilterWire {
+    public static func encode<Value: Encodable>(_ value: Value) -> Data? {
+        try? JSONEncoder().encode(value)
+    }
+
+    public static func decode<Value: Decodable>(_ type: Value.Type, from data: Data) -> Value? {
+        try? JSONDecoder().decode(type, from: data)
+    }
+}

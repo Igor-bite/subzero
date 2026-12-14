@@ -99,3 +99,19 @@ public struct IPNetwork: Hashable, Sendable, CustomStringConvertible {
         prefix == base.bytes.count * 8 ? base.description : "\(base)/\(prefix)"
     }
 }
+
+extension IPNetwork: Codable {
+    public init(from decoder: any Decoder) throws {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        guard let network = IPNetwork(text) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Invalid IP network: \(text)"))
+        }
+        self = network
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(description)
+    }
+}
