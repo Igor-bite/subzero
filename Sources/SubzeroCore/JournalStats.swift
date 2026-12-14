@@ -139,7 +139,7 @@ public struct JournalStats: Equatable, Sendable {
         }
         for entry in inside {
             switch entry.event {
-            case .frozen(let names, _):
+            case .frozen(let names, _, _):
                 for name in names { targets[name] = { var t = target(name); t.freezes += 1; return t }() }
             case .killed(let names, _):
                 kills += names.count

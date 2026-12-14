@@ -26,6 +26,18 @@ extension BlockReason {
     }
 }
 
+extension ControlledApp {
+    /// What «отпущено» means for this app: until the IP block ends, or until the network changes.
+    var overrideHint: String {
+        isRouteOverridden
+            ? "Разморожено вручную: работает, хотя соединение шло мимо VPN, пока не сменится сеть"
+            : "Разморожено вручную и работает при чужом IP до конца блокировки"
+    }
+
+    static let routeFrozenHint = "Заморожено: соединение программы шло мимо VPN. "
+        + "Разморозится вручную, при смене сети, пометке пути «через VPN», разрешении назначения или паузе."
+}
+
 extension GuardEvent {
     /// Title and body of the system notification for this event.
     var notification: (title: String, body: String) {

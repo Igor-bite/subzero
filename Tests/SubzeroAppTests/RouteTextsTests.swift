@@ -110,6 +110,25 @@ struct RouteTextsTests {
         #expect(JournalEvent.proxyClient(name: "Hiddify").detail?.isEmpty == false)
     }
 
+    @Test func routeFreezeJournalTexts() {
+        #expect(JournalEvent.frozen(targets: ["Cursor"], manual: false, reason: .route).detail == "Мимо VPN")
+        #expect(JournalEvent.thawed(targets: ["Cursor"], manual: false, reason: .route).detail == "Соединение больше не идёт мимо VPN")
+        #expect(JournalEvent.frozen(targets: ["Cursor"], manual: false).detail == "Из-за IP")
+        #expect(JournalEvent.thawed(targets: ["Cursor"], manual: false).detail == "IP снова в порядке")
+        #expect(JournalEvent.thawed(targets: ["Cursor"], manual: true, reason: .route).detail == "Вручную")
+    }
+
+    @Test func overrideHints() {
+        func app(route: Bool) -> ControlledApp {
+            ControlledApp(
+                id: UUID(), name: "Cursor", kind: .bundle(path: "/Applications/Cursor.app"), isProtected: true,
+                state: .running, isManuallyFrozen: false, isOverridden: true, isRouteOverridden: route
+            )
+        }
+        #expect(app(route: false).overrideHint == "Разморожено вручную и работает при чужом IP до конца блокировки")
+        #expect(app(route: true).overrideHint == "Разморожено вручную: работает, хотя соединение шло мимо VPN, пока не сменится сеть")
+    }
+
     @Test func routeNotifications() {
         let leak = GuardEvent.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .kill).notification
         #expect(leak.title.contains("Cursor"))

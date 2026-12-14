@@ -37,6 +37,17 @@ private let ru = JournalBlock(kind: .notAllowed, ip: "95.165.10.20", country: "R
     }
 }
 
+/// Entries written before freezes had a reason read back without one; route freezes keep theirs.
+@Test func freezeReasonDecodesTolerantly() throws {
+    let frozen = try JSONDecoder().decode(JournalEvent.self, from: Data(#"{"frozen":{"targets":["Cursor"],"manual":false}}"#.utf8))
+    #expect(frozen == .frozen(targets: ["Cursor"], manual: false, reason: nil))
+    let thawed = try JSONDecoder().decode(JournalEvent.self, from: Data(#"{"thawed":{"targets":["Cursor"],"manual":true}}"#.utf8))
+    #expect(thawed == .thawed(targets: ["Cursor"], manual: true, reason: nil))
+    for event in [JournalEvent.frozen(targets: ["Cursor"], manual: false, reason: .route), .thawed(targets: ["Cursor"], manual: false, reason: .route)] {
+        #expect(try JSONDecoder().decode(JournalEvent.self, from: JSONEncoder().encode(event)) == event)
+    }
+}
+
 @Test func blockReasonKeepsAddressAndCountry() {
     let block = JournalBlock(.notAllowed(IPAddress("95.165.10.20")!, country: "RU"))
     #expect(block == ru)

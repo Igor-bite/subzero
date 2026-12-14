@@ -228,9 +228,13 @@ struct AppStateBadge: View {
             if app.isManuallyFrozen {
                 Badge(text: "вручную", color: Palette.manual, symbol: "hand.raised.fill")
             }
+            if app.isRouteFrozen {
+                Badge(text: "мимо VPN", color: Palette.danger, symbol: "arrow.triangle.branch")
+                    .help(ControlledApp.routeFrozenHint)
+            }
             if app.isOverridden {
                 Badge(text: "отпущено", color: Palette.warning, symbol: "exclamationmark.triangle.fill")
-                    .help("Разморожено вручную и работает при чужом IP до конца блокировки")
+                    .help(app.overrideHint)
             }
         }
     }

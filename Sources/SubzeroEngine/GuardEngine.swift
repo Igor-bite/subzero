@@ -133,6 +133,8 @@ public final class GuardEngine {
     @ObservationIgnored private var journalIP: IPAddress?
     /// Apps and sites the journal considers frozen right now.
     @ObservationIgnored private var journalFrozen: Set<String> = []
+    /// Those of them held only by a route freeze (not the IP, not the user's hand).
+    @ObservationIgnored private var journalRouteFrozen: Set<String> = []
     /// Targets killed recently: their disappearance is not a separate journal entry.
     @ObservationIgnored private var journalKilled: [String: Date] = [:]
 
@@ -142,7 +144,7 @@ public final class GuardEngine {
     @ObservationIgnored private var sleepMonitor: SleepWakeMonitor?
     @ObservationIgnored let routes: RouteMonitor
     /// Route-frozen rules the user unfroze: they run until the network changes.
-    @ObservationIgnored private var routeOverrides: Set<UUID> = []
+    public private(set) var routeOverrides: Set<UUID> = []
 
     /// - Parameters:
     ///   - store: where the config is loaded from and saved to.
@@ -193,6 +195,7 @@ public final class GuardEngine {
         journalStatus = nil
         journalIP = nil
         journalFrozen = []
+        journalRouteFrozen = []
 
         if observesSystem {
             let monitor = NetworkChangeMonitor { [weak self] _ in
@@ -240,8 +243,12 @@ public final class GuardEngine {
         // Normal quit: Safari releases every tab (a crash leaves the heartbeat to go stale).
         try? safari?.publish(makeSafariCommand(active: false))
         if !journalFrozen.isEmpty {
-            journal.record(.thawed(targets: journalFrozen.sorted(), manual: false))
+            let route = journalFrozen.intersection(journalRouteFrozen)
+            let other = journalFrozen.subtracting(route)
+            if !other.isEmpty { journal.record(.thawed(targets: other.sorted(), manual: false)) }
+            if !route.isEmpty { journal.record(.thawed(targets: route.sorted(), manual: false, reason: .route)) }
             journalFrozen = []
+            journalRouteFrozen = []
         }
         journal.close(now: Date())
     }
@@ -319,7 +326,9 @@ public final class GuardEngine {
                 id: rule.id, name: rule.name, kind: rule.kind, isProtected: true,
                 state: appStates[rule.id] ?? .notRunning,
                 isManuallyFrozen: manualKinds.contains(rule.kind),
-                isOverridden: overrides.contains(rule.id) || routeOverrides.contains(rule.id)
+                isOverridden: overrides.contains(rule.id) || routeOverrides.contains(rule.id),
+                isRouteFrozen: routeFrozenRuleIDs.contains(rule.id) && !routeOverrides.contains(rule.id),
+                isRouteOverridden: routeOverrides.contains(rule.id)
             )
         }
         for entry in manualFreezes where !ruleKinds.contains(entry.kind) {
@@ -1002,22 +1011,32 @@ public final class GuardEngine {
         journalKilled = journalKilled.filter { at.timeIntervalSince($0.value) < 30 }
         let checking = if case .checking = phase { true } else { false }
 
-        var current: [String: (state: ControlledApp.State, manual: Bool)] = [:]
-        for app in controlledApps { current[app.name] = (app.state, app.isManuallyFrozen) }
-        for site in controlledSites { current[site.label] = (site.state, site.isManuallyFrozen) }
+        // `route`: held by a route freeze alone; while the IP blocks it, the IP is the reason.
+        var current: [String: (state: ControlledApp.State, manual: Bool, route: Bool)] = [:]
+        let ipBlocks = shouldBlock
+        for app in controlledApps {
+            let ipHolds = app.isProtected && ipBlocks && !overrides.contains(app.id)
+            current[app.name] = (app.state, app.isManuallyFrozen, app.isRouteFrozen && !ipHolds)
+        }
+        for site in controlledSites { current[site.label] = (site.state, site.isManuallyFrozen, false) }
 
-        var frozen = Set<String>()
-        var frozenAuto: [String] = [], frozenManual: [String] = [], thawed: [String] = [], exited: [String] = []
+        var frozen = Set<String>(), routeFrozen = Set<String>()
+        var frozenAuto: [String] = [], frozenRoute: [String] = [], frozenManual: [String] = []
+        var thawed: [String] = [], thawedRoute: [String] = [], exited: [String] = []
         for (name, info) in current {
             let was = journalFrozen.contains(name)
             var isFrozen = info.state == .frozen
             if isFrozen, !info.manual, checking { isFrozen = was }
-            if isFrozen { frozen.insert(name) }
+            if isFrozen {
+                frozen.insert(name)
+                // While the IP is re-checked an app keeps the reason the journal gave it.
+                if checking && was ? journalRouteFrozen.contains(name) : info.route { routeFrozen.insert(name) }
+            }
             if isFrozen, !was {
-                if info.manual { frozenManual.append(name) } else { frozenAuto.append(name) }
+                if info.manual { frozenManual.append(name) } else if info.route { frozenRoute.append(name) } else { frozenAuto.append(name) }
             } else if !isFrozen, was {
                 if info.state == .running {
-                    thawed.append(name)
+                    if journalRouteFrozen.contains(name) { thawedRoute.append(name) } else { thawed.append(name) }
                 } else if journalKilled[name] == nil {
                     exited.append(name)
                 }
@@ -1025,13 +1044,16 @@ public final class GuardEngine {
         }
         // Gone from the list while frozen (manual freeze lifted, rule removed): it runs again.
         for name in journalFrozen where current[name] == nil && journalKilled[name] == nil {
-            thawed.append(name)
+            if journalRouteFrozen.contains(name) { thawedRoute.append(name) } else { thawed.append(name) }
         }
         journalFrozen = frozen
+        journalRouteFrozen = routeFrozen
 
         if !frozenAuto.isEmpty { journal.record(.frozen(targets: frozenAuto.sorted(), manual: false), at: at) }
+        if !frozenRoute.isEmpty { journal.record(.frozen(targets: frozenRoute.sorted(), manual: false, reason: .route), at: at) }
         if !frozenManual.isEmpty { journal.record(.frozen(targets: frozenManual.sorted(), manual: true), at: at) }
         if !thawed.isEmpty { journal.record(.thawed(targets: thawed.sorted(), manual: byUser), at: at) }
+        if !thawedRoute.isEmpty { journal.record(.thawed(targets: thawedRoute.sorted(), manual: byUser, reason: .route), at: at) }
         if !exited.isEmpty { journal.record(.exited(targets: exited.sorted()), at: at) }
     }
 

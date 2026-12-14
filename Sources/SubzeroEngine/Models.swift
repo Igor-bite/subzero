@@ -17,12 +17,16 @@ public struct ControlledApp: Identifiable, Equatable, Sendable {
     public let state: State
     /// Frozen by the user, independent of the IP.
     public let isManuallyFrozen: Bool
-    /// Protected, but the user let it run during the current block.
+    /// Protected, but the user let it run: during the current block, or despite a connection around the VPN.
     public let isOverridden: Bool
+    /// Frozen because a connection went around the VPN (route action "block"), not because of the IP.
+    public let isRouteFrozen: Bool
+    /// The user let it run despite a connection around the VPN: until the network changes.
+    public let isRouteOverridden: Bool
 
     public init(
         id: UUID, name: String, kind: AppRuleKind, isProtected: Bool, state: State,
-        isManuallyFrozen: Bool, isOverridden: Bool
+        isManuallyFrozen: Bool, isOverridden: Bool, isRouteFrozen: Bool = false, isRouteOverridden: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -31,6 +35,8 @@ public struct ControlledApp: Identifiable, Equatable, Sendable {
         self.state = state
         self.isManuallyFrozen = isManuallyFrozen
         self.isOverridden = isOverridden
+        self.isRouteFrozen = isRouteFrozen
+        self.isRouteOverridden = isRouteOverridden
     }
 }
 

@@ -77,6 +77,12 @@ public enum JournalKillCause: String, Codable, Sendable {
     case routeLeak
 }
 
+/// Why apps stood frozen when it was not the IP (and not the user's hand).
+public enum JournalFreezeReason: String, Codable, Sendable {
+    /// A connection went around the VPN and the route rule says "block".
+    case route
+}
+
 public enum JournalEvent: Codable, Equatable, Sendable {
     /// Subzero started.
     case started
@@ -90,9 +96,10 @@ public enum JournalEvent: Codable, Equatable, Sendable {
     /// DNS goes through a resolver in another country; apps keep running.
     case dnsWarning(resolver: String, country: String)
     /// Apps or Safari sites froze. `manual`: frozen by hand, not because of the IP.
-    case frozen(targets: [String], manual: Bool)
-    /// Apps or Safari sites run again. `manual`: released by hand.
-    case thawed(targets: [String], manual: Bool)
+    /// `reason`: why, when not the IP; nil for the IP (and in entries written before reasons existed).
+    case frozen(targets: [String], manual: Bool, reason: JournalFreezeReason? = nil)
+    /// Apps or Safari sites run again. `manual`: released by hand. `reason`: what they had stood frozen for.
+    case thawed(targets: [String], manual: Bool, reason: JournalFreezeReason? = nil)
     /// Apps or Safari tabs were killed.
     case killed(targets: [String], cause: JournalKillCause)
     /// Frozen apps or tabs went away without Subzero killing them (quit, Safari closed).
@@ -109,7 +116,7 @@ public enum JournalEvent: Codable, Equatable, Sendable {
     /// Targets (apps, "X в Safari") the event is about.
     public var targets: [String] {
         switch self {
-        case .frozen(let targets, _), .thawed(let targets, _), .killed(let targets, _), .exited(let targets):
+        case .frozen(let targets, _, _), .thawed(let targets, _, _), .killed(let targets, _), .exited(let targets):
             return targets
         case .routeLeak(let target, _, _, _, _), .routeUnknown(let target, _):
             return [target]
@@ -205,11 +212,11 @@ public enum JournalTimeline {
         }
         for entry in entries {
             switch entry.event {
-            case .frozen(let targets, let manual):
+            case .frozen(let targets, let manual, _):
                 for target in targets where open[target] == nil {
                     open[target] = FrozenSpan(target: target, manual: manual, start: entry.at, end: entry.at)
                 }
-            case .thawed(let targets, _), .killed(let targets, _), .exited(let targets):
+            case .thawed(let targets, _, _), .killed(let targets, _), .exited(let targets):
                 for target in targets { close(target, at: entry.at) }
             case .started, .stopped:
                 for target in Array(open.keys) { close(target, at: entry.at) }

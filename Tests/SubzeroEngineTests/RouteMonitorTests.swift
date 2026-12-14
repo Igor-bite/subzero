@@ -1065,3 +1065,35 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     #expect(rig.engine.routes.probesInFlight == 0)
     rig.engine.shutdown()
 }
+
+/// I5. A route freeze shows as one: in the app list and in the journal, apart from IP freezes.
+@MainActor
+@Test func routeFreezeIsVisibleAsSuch() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), action: .block)
+    await rig.start()
+    let cursor = { rig.engine.controlledApps.first { $0.name == "Cursor" }! }
+    #expect(cursor().state == .frozen)
+    #expect(cursor().isRouteFrozen)
+    #expect(!cursor().isOverridden)
+    #expect(rig.engine.journal.entries.map(\.event).contains(.frozen(targets: ["Cursor"], manual: false, reason: .route)))
+
+    rig.engine.label(PathKey(interface: en0.key, fingerprint: directPath), as: .vpn)
+    #expect(!cursor().isRouteFrozen)
+    #expect(rig.engine.journal.entries.map(\.event).last == .thawed(targets: ["Cursor"], manual: false, reason: .route))
+    rig.engine.shutdown()
+}
+
+/// I5. Unfreezing a route-frozen app by hand lets it run until the network changes, and says so.
+@MainActor
+@Test func handUnfreezeOfRouteFreezeIsARouteOverride() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    let cursor = { rig.engine.controlledApps.first { $0.name == "Cursor" }! }
+    rig.engine.unfreeze(cursor())
+    #expect(cursor().isOverridden)
+    #expect(cursor().isRouteOverridden)
+    #expect(!cursor().isRouteFrozen)
+    #expect(rig.engine.routeOverrides == [rig.cursor])
+    #expect(rig.engine.journal.entries.map(\.event).last == .thawed(targets: ["Cursor"], manual: true, reason: .route))
+    rig.engine.shutdown()
+}

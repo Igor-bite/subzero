@@ -132,8 +132,8 @@ extension JournalEvent {
             }
         case .ipChanged(let ip, _): return "Внешний IP: \(ip)"
         case .dnsWarning: return "Возможна утечка DNS"
-        case .frozen(let targets, _): return "Заморожено: \(targets.joined(separator: ", "))"
-        case .thawed(let targets, _): return "Разморожено: \(targets.joined(separator: ", "))"
+        case .frozen(let targets, _, _): return "Заморожено: \(targets.joined(separator: ", "))"
+        case .thawed(let targets, _, _): return "Разморожено: \(targets.joined(separator: ", "))"
         case .killed(let targets, _): return "K.O.: \(targets.joined(separator: ", "))"
         case .exited(let targets): return "Закрылось, пока было заморожено: \(targets.joined(separator: ", "))"
         case .routeLeak(let target, _, _, _, _): return "Мимо VPN: \(target)"
@@ -159,8 +159,12 @@ extension JournalEvent {
             return country.map { CountryInfo.label($0) } ?? "Страна не определена"
         case .dnsWarning(let resolver, let country):
             return "Резолвер \(resolver) в \(CountryInfo.label(country)); программы работают."
-        case .frozen(_, let manual): return manual ? "Вручную" : "Из-за IP"
-        case .thawed(_, let manual): return manual ? "Вручную" : "IP снова в порядке"
+        case .frozen(_, let manual, let reason):
+            if manual { return "Вручную" }
+            return reason == .route ? "Мимо VPN" : "Из-за IP"
+        case .thawed(_, let manual, let reason):
+            if manual { return "Вручную" }
+            return reason == .route ? "Соединение больше не идёт мимо VPN" : "IP снова в порядке"
         case .killed(_, let cause): return cause.text
         case .exited: return "Программа завершилась или вкладки закрыты в Safari."
         case .routeLeak(_, let host, let remote, let path, let action):
@@ -199,7 +203,7 @@ extension JournalEvent {
         case .status(let status, _, _): status.color
         case .ipChanged: Color.teal
         case .dnsWarning: Palette.warning
-        case .frozen(_, let manual): manual ? Palette.manual : Palette.frozen
+        case .frozen(_, let manual, _): manual ? Palette.manual : Palette.frozen
         case .thawed: Palette.running
         case .killed: Palette.danger
         case .exited: .secondary
