@@ -4,17 +4,14 @@ import SubzeroCore
 
 /// PTR lookups through the system resolver.
 public enum ReverseDNS {
-    /// The name `ip` resolves back to, or nil when there is none within `timeout`.
-    /// getnameinfo cannot be cancelled, so a stuck lookup is abandoned, not awaited.
-    public static func name(for ip: IPAddress, timeout: TimeInterval) async -> String? {
+    /// The name `ip` resolves back to, or nil when there is none.
+    ///
+    /// Returns only when getnameinfo does (it cannot be cancelled; the resolver gives up on its own),
+    /// so a caller that limits how many run at once also limits the threads they block.
+    public static func name(for ip: IPAddress) async -> String? {
         await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-            let once = OnceFlag()
             DispatchQueue.global(qos: .utility).async {
-                let result = blockingName(for: ip)
-                if once.claim() { continuation.resume(returning: result) }
-            }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                if once.claim() { continuation.resume(returning: nil) }
+                continuation.resume(returning: blockingName(for: ip))
             }
         }
     }

@@ -106,7 +106,10 @@ final class RouteMonitor {
 
     /// What was reported, per network: coming back to a network does not repeat its findings.
     private enum ReportKey: Hashable {
+        /// Another path, not labelled yet.
         case path(UUID, PathKey, network: String)
+        /// A path labelled «напрямую»: news even after its «другой путь» report.
+        case leak(UUID, PathKey, network: String)
         /// Automatic leaks: once per app, interface and network, whatever the destinations.
         case autoLeak(UUID, interface: String, network: String)
         case proxy(network: String)
@@ -404,11 +407,13 @@ final class RouteMonitor {
         }
     }
 
-    /// PTR name from the cache; starts a lookup (at most `lookupLimit` at once) when missing or old.
+    /// PTR name from the cache; when missing or old and `lookUp` allows, starts a lookup.
+    /// At most `lookupLimit` run at once, and a slot is held until the system call really
+    /// returns, so a stuck resolver never piles up blocked threads.
     /// Misses are cached too, so an address without a name is not asked again every scan.
-    private func lookupName(_ ip: IPAddress, now: Date) -> String? {
+    private func name(of ip: IPAddress, now: Date, lookUp: Bool) -> String? {
         if let cached = names[ip], now.timeIntervalSince(cached.at) < Self.cachePeriod { return cached.name }
-        if naming.insert(ip).inserted {
+        if lookUp, naming.insert(ip).inserted {
             let environment = dependencies.environment
             let limiter = lookupLimiter
             launch { [weak self] in
@@ -590,7 +595,9 @@ final class RouteMonitor {
             if fingerprint == .unknown, routeMatches, let probeKey, status == .checking || status == .leak(auto: true) {
                 requestProbe(probeKey, depth: config.routeProbeDepth)
             }
-            let ptr = flow.host == nil && status != .local ? lookupName(flow.remote, now: now) : nil
+            // A PTR query goes out through the system resolver: only while the IP check passes and protection is on.
+            let ptr = flow.host == nil && status != .local
+                ? name(of: flow.remote, now: now, lookUp: inputs.referenceAllowed && !inputs.paused) : nil
 
             grouped[ruleID, default: [:]][flow.pid, default: []].append(
                 FlowStatus(id: id, flow: flow, interface: interface?.name, key: path, status: status, ptrName: ptr)
@@ -609,10 +616,10 @@ final class RouteMonitor {
                 // A labelled path once per app and path; the automatic rule once per app and interface.
                 let key: ReportKey? = auto
                     ? interface.map { .autoLeak(ruleID, interface: $0.key, network: network) }
-                    : path.map { .path(ruleID, $0, network: network) }
+                    : path.map { .leak(ruleID, $0, network: network) }
                 if let key, reported.insert(key).inserted {
                     outcome.reports.append(.leak(
-                        app: rule.name, host: flow.host ?? ptr, remote: Self.remoteText(flow),
+                        app: rule.name, host: Self.hostText(flow, ptr: ptr), remote: Self.remoteText(flow),
                         path: path.map(describe) ?? interface?.name ?? "?", action: Self.effectiveAction(reaction)
                     ))
                 }
@@ -669,6 +676,12 @@ final class RouteMonitor {
 
     private static func flowID(_ flow: Flow) -> String {
         "\(flow.pid)/\(flow.proto.rawValue)/\(flow.local?.description ?? "*"):\(flow.localPort)>\(flow.remote):\(flow.remotePort)"
+    }
+
+    /// The connection's name for a report; a reverse DNS name is marked, the address owner picks it.
+    private static func hostText(_ flow: Flow, ptr: String?) -> String? {
+        if let host = flow.host { return flow.hostSource == .ptr ? "\(host) (PTR)" : host }
+        return ptr.map { "\($0) (PTR)" }
     }
 
     /// `1.2.3.4:443`, `[2001:db8::1]:443`

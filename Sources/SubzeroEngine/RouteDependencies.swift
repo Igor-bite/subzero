@@ -26,14 +26,14 @@ public protocol RouteEnvironment: Sendable {
     func networkKey() -> NetworkKey
     /// IPv4 addresses of `host`; empty when it does not resolve in time.
     func resolve(_ host: String) async -> [IPAddress]
-    /// PTR name of `ip`; nil when there is none in time.
+    /// PTR name of `ip`; nil when there is none. Returns only when the lookup has really ended:
+    /// the monitor holds one of its few lookup slots until then.
     func reverseName(_ ip: IPAddress) async -> String?
 }
 
 /// The real environment: interface table, routing table, gateway, system resolver.
 public struct SystemRouteEnvironment: RouteEnvironment {
     static let resolveTimeout: TimeInterval = 5
-    static let reverseTimeout: TimeInterval = 2
 
     public init() {}
 
@@ -60,7 +60,7 @@ public struct SystemRouteEnvironment: RouteEnvironment {
     }
 
     public func reverseName(_ ip: IPAddress) async -> String? {
-        await ReverseDNS.name(for: ip, timeout: Self.reverseTimeout)
+        await ReverseDNS.name(for: ip)
     }
 
     static func blockingResolve(_ host: String) -> [IPAddress] {

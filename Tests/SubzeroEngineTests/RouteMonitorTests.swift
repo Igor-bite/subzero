@@ -149,6 +149,7 @@ private final class FakeEnvironment: RouteEnvironment {
     private struct State {
         var network: NetworkKey
         var routes: [IPAddress: String]
+        var names: [IPAddress: String] = [:]
         var interfaces: [NetInterface] = [utun10, en0]
         /// Where addresses without their own route go: the tunnel holds the default route.
         var defaultRoute = "utun10"
@@ -159,8 +160,8 @@ private final class FakeEnvironment: RouteEnvironment {
 
     private let state: Mutex<State>
 
-    init(routes: [IPAddress: String] = [:]) {
-        state = Mutex(State(network: networkA, routes: routes))
+    init(routes: [IPAddress: String] = [:], names: [IPAddress: String] = [:]) {
+        state = Mutex(State(network: networkA, routes: routes, names: names))
     }
 
     func interfaces() -> [NetInterface] { state.withLock { $0.interfaces } }
@@ -182,8 +183,10 @@ private final class FakeEnvironment: RouteEnvironment {
     }
 
     func reverseName(_ ip: IPAddress) async -> String? {
-        state.withLock { $0.lookups += 1 }
-        return nil
+        state.withLock { state in
+            state.lookups += 1
+            return state.names[ip]
+        }
     }
 
     func setNetwork(_ key: NetworkKey) { state.withLock { $0.network = key } }
@@ -261,11 +264,11 @@ private final class Rig {
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
         withTelegram: Bool = false, extraProcesses: [ProcessRecord] = [], ip: NetworkSnapshot = allowedIP,
-        routes: [IPAddress: String] = [leakRemote: "en0"]
+        routes: [IPAddress: String] = [leakRemote: "en0"], names: [IPAddress: String] = [:]
     ) {
         processes = FakeProcesses(cursorProcesses + (withTelegram ? telegramProcesses : []) + extraProcesses)
         self.flows = FakeFlows(flows)
-        environment = FakeEnvironment(routes: routes)
+        environment = FakeEnvironment(routes: routes, names: names)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-routes-\(UUID())")
         engine = GuardEngine(
             store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: nil,
@@ -959,5 +962,49 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     await rig.tick()
     await rig.tick()
     #expect(rig.environment.keyReads == reads + 1)
+    rig.engine.shutdown()
+}
+
+/// I7. No reverse DNS while the IP is not allowed: the lookup itself would go out around the VPN.
+@MainActor
+@Test func noPTRLookupsWhileIPBlocked() async {
+    let rig = Rig(flows: [leakFlow(), flow(9002, to: telegramRemote)], ip: snapshot("95.165.10.20", country: "RU"))
+    await rig.start()
+    await rig.tick()
+    await rig.tick()
+    #expect(rig.status(9001, leakRemote)?.status == .referenceBlocked)
+    #expect(rig.environment.lookups == 0)
+    rig.engine.shutdown()
+}
+
+/// I7. Nor while protection is paused.
+@MainActor
+@Test func noPTRLookupsWhilePaused() async {
+    let rig = Rig(flows: [leakFlow(), flow(9002, to: telegramRemote)])
+    rig.engine.pause(for: nil)
+    await rig.start()
+    await rig.tick()
+    #expect(rig.engine.appFlows.isEmpty == false)
+    #expect(rig.environment.lookups == 0)
+    rig.engine.shutdown()
+}
+
+/// M3. A reverse DNS name in a leak report is marked as such: the address owner picks it.
+@MainActor
+@Test func ptrNameInLeakReportIsMarked() async {
+    let remote = IPAddress("140.82.112.21")!
+    let rig = Rig(flows: [flow(9001, to: remote)], prober: FakeProber([remote: .known(directPath)]), names: [remote: "edge.example.net"])
+    await rig.start()
+    await rig.tick()
+    #expect(rig.status(9001, remote)?.status == .otherPath)
+    #expect(rig.status(9001, remote)?.ptrName == "edge.example.net")
+
+    rig.engine.label(PathKey(interface: utun10.key, fingerprint: directPath), as: .direct)
+    #expect(rig.routeEvents.last == .routeLeak(app: "Cursor", host: "edge.example.net (PTR)", remote: "140.82.112.21:443", action: .warn))
+    if case .routeLeak(_, let host, _, _, _) = rig.routeJournal.last {
+        #expect(host == "edge.example.net (PTR)")
+    } else {
+        Issue.record("no routeLeak in the journal")
+    }
     rig.engine.shutdown()
 }
