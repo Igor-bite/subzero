@@ -138,7 +138,7 @@ extension JournalEvent {
         case .exited(let targets): return "Закрылось, пока было заморожено: \(targets.joined(separator: ", "))"
         case .routeLeak(let target, _, _, _, _): return "Мимо VPN: \(target)"
         case .routeUnknown(let target, _): return "Новый путь: \(target)"
-        case .proxyClient(let name): return "VPN-клиент: \(name)"
+        case .proxyClient(let name): return RouteTexts.proxyClientTitle(name, separator: ": ")
         case .referenceSplit: return "Разные пути у сервисов проверки IP"
         }
     }

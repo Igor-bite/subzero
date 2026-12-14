@@ -7,6 +7,9 @@ public enum ProxyClients {
     /// The fake-IP range these clients hand out for DNS answers.
     public static let fakeIP = IPNetwork("198.18.0.0/15")!
 
+    /// Name for a client recognised by its signs only (fake IPs, a userspace stack), not by its process.
+    public static let unnamed = "VPN-клиент"
+
     public static let knownNames: [String] = [
         "sing-box", "mihomo", "clash", "clash-meta", "verge-mihomo", "ClashX", "Clash Verge", "Hiddify",
         "HiddifyCli", "V2Box", "V2rayU", "FoXray", "Stash", "Surge", "Shadowrocket", "Karing", "Streisand",

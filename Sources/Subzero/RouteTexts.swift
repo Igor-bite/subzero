@@ -99,7 +99,13 @@ enum RouteTexts {
     static let dropWithoutExtension = "Без расширения работает как «Предупреждать»: соединение не сбрасывается, приходит уведомление."
 
     static func proxyClient(_ name: String) -> String {
-        "Subzero не может проверить пути внутри VPN-клиента \(name). Проверка IP продолжает работать."
+        let client = name == ProxyClients.unnamed ? "VPN-клиента" : "VPN-клиента \(name)"
+        return "Subzero не может проверить пути внутри \(client). Проверка IP продолжает работать."
+    }
+
+    /// `VPN-клиент Hiddify`; just `VPN-клиент` for one known by its signs only.
+    static func proxyClientTitle(_ name: String, separator: String = " ") -> String {
+        name == ProxyClients.unnamed ? name : "VPN-клиент\(separator)\(name)"
     }
 
     /// What was done about a leak, for the journal and notifications. Nil when nothing was.
@@ -108,7 +114,7 @@ enum RouteTexts {
         case .off: nil
         case .warn: "Программа работает — разметьте путь в «Маршрутах» или разрешите назначение."
         case .drop: "Соединение сброшено."
-        case .block: "Программа заморожена, пока соединение идёт мимо VPN."
+        case .block: "Программа заморожена. Разморозится вручную, при смене сети, пометке пути «через VPN», разрешении назначения или паузе."
         case .kill: "Программа закрыта."
         }
     }

@@ -64,7 +64,7 @@ public func routeStatus(
         return .proxyClient(client)
     }
     if ProxyClients.fakeIP.contains(flow.remote) {
-        return .proxyClient("VPN-клиент")
+        return .proxyClient(ProxyClients.unnamed)
     }
     guard let interface, routeMatchesFlow else { return .undetermined }
     guard context.referenceAllowed else { return .referenceBlocked }

@@ -127,7 +127,7 @@ final class RouteMonitor {
     static let lookupLimit = 2
     static let cacheLimit = 4096
     /// Name for a proxy client seen by its signs only (same as `routeStatus` uses for fake IPs).
-    static let unnamedClient = "VPN-клиент"
+    static let unnamedClient = ProxyClients.unnamed
 
     // MARK: Published (GuardEngine forwards these)
 

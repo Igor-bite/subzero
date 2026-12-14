@@ -110,6 +110,25 @@ struct RouteTextsTests {
         #expect(JournalEvent.proxyClient(name: "Hiddify").detail?.isEmpty == false)
     }
 
+    /// A client seen by its signs only has no name of its own: no «VPN-клиент VPN-клиент».
+    @Test func unnamedProxyClientTexts() {
+        let unnamed = ProxyClients.unnamed
+        #expect(RouteTexts.proxyClient(unnamed) == "Subzero не может проверить пути внутри VPN-клиента. Проверка IP продолжает работать.")
+        #expect(GuardEvent.proxyClient(name: unnamed).notification.title == "VPN-клиент")
+        #expect(JournalEvent.proxyClient(name: unnamed).title == "VPN-клиент")
+        #expect(GuardEvent.proxyClient(name: "Hiddify").notification.title == "VPN-клиент Hiddify")
+        #expect(JournalEvent.proxyClient(name: "Hiddify").title == "VPN-клиент: Hiddify")
+    }
+
+    /// «Заморозить» holds until one of the real release conditions, not «while the connection goes around».
+    @Test func blockOutcomeNamesReleaseConditions() {
+        let text = RouteTexts.outcome(.block)
+        #expect(text?.contains("пока соединение идёт мимо VPN") == false)
+        for condition in ["вручную", "смен", "через VPN", "разреш", "пауз"] {
+            #expect(text?.contains(condition) == true, "\(condition)")
+        }
+    }
+
     @Test func routeFreezeJournalTexts() {
         #expect(JournalEvent.frozen(targets: ["Cursor"], manual: false, reason: .route).detail == "Мимо VPN")
         #expect(JournalEvent.thawed(targets: ["Cursor"], manual: false, reason: .route).detail == "Соединение больше не идёт мимо VPN")

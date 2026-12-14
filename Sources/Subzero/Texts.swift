@@ -69,7 +69,7 @@ extension GuardEvent {
         case .routeUnknownPath(let app, let path):
             return ("Новый путь: \(app)", "\(path) — не как у проверки IP и не размечен. Разметьте его в «Маршрутах».")
         case .proxyClient(let name):
-            return ("VPN-клиент \(name)", RouteTexts.proxyClient(name))
+            return (RouteTexts.proxyClientTitle(name), RouteTexts.proxyClient(name))
         }
     }
 }
