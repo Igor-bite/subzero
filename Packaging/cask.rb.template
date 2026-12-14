@@ -16,20 +16,22 @@ cask "@TOKEN@" do
 
   app "@APP_NAME@.app"
 
-  # `@APP_NAME@ --deactivate-filter` removes the network filter (system extension and its
-  # configuration) and exits; it may ask for an administrator password. Homebrew runs it
-  # after `quit`, so the running app cannot turn the filter back on. Not fatal: a build
-  # without the filter has nothing to remove.
-  uninstall script: {
-              executable:   "#{appdir}/@APP_NAME@.app/Contents/MacOS/@APP_NAME@",
-              args:         ["--deactivate-filter"],
-              must_succeed: false,
-            },
-            quit:   "@BUNDLE_ID@"
+  uninstall quit: "@BUNDLE_ID@"
 
-  zap trash: [
-    "~/Library/Application Support/@APP_NAME@",
-    "~/Library/Containers/@BUNDLE_ID@.safari",
-    "~/Library/Preferences/@BUNDLE_ID@.plist",
-  ]
+  # Not in `uninstall`: Homebrew runs those directives on upgrade too, and the network filter
+  # would need approving again after every `brew upgrade`. Plain uninstall leaves the extension
+  # registered but inactive: with no Subzero it lets all traffic through.
+  # `@APP_NAME@ --deactivate-filter` removes the extension and the filter configuration and
+  # exits; it may ask for an administrator password. Homebrew runs it after `quit` and before
+  # the app is removed. Not fatal: a build without the filter has nothing to remove.
+  zap script: {
+        executable:   "#{appdir}/@APP_NAME@.app/Contents/MacOS/@APP_NAME@",
+        args:         ["--deactivate-filter"],
+        must_succeed: false,
+      },
+      trash:  [
+        "~/Library/Application Support/@APP_NAME@",
+        "~/Library/Containers/@BUNDLE_ID@.safari",
+        "~/Library/Preferences/@BUNDLE_ID@.plist",
+      ]
 end
