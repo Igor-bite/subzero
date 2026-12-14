@@ -11,22 +11,26 @@ import SubzeroCore
 ///   (`.needsApproval` while the user decides) → filter configuration saved
 ///   (`.needsFilterPermission` if the user refuses) → XPC connection → `.waitingForApp`
 ///   (connected, the engine has no snapshot yet) or `.running`;
-/// - a dropped connection → `.starting` and a new one 2 s later, while the filter is on;
-///   after `failingAfter` attempts in a row without a settled connection → `.failed`,
-///   still retrying;
+/// - a dropped connection → `.starting` and a new one after `reconnectDelay`, while the filter
+///   is on; `failingAfter` drops in a row (reset by a message from the extension or a
+///   connection that lasts `stableDelay`) → `.failed`, still retrying;
+/// - the filter turned off or removed outside the app (System Settings) →
+///   `.disabledInSettings`, no connection; back on → connects again;
 /// - `disable()` / `uninstall()` → `.off`; any system error → `.failed(message)`.
+///
+/// Every NetworkExtension configuration change (enable, disable, remove, re-read after an
+/// outside change) runs in one chain, in call order, so the latest intent is applied last
+/// even when saving waits for the user's answer.
 ///
 /// The extension ignores a connection until its first message, so every new connection
 /// opens with the latest snapshot (a disabled placeholder before the engine sends one).
 @MainActor
 public final class FilterLink {
-    /// Pause before connecting again after the connection went away.
-    static let reconnectDelay: Duration = .seconds(2)
-    /// A connection that lasts this long after its first message counts as up: one-way XPC
-    /// gives no other sign that the extension is there.
-    static let settleDelay: Duration = .seconds(1)
-    /// Connection attempts in a row that never settle before the link reports a failure.
+    /// A connection that lasts this long without dropping resets the failure count.
+    static let stableDelay: Duration = .seconds(30)
+    /// Connection drops in a row before the link reports a failure.
     static let failingAfter = 5
+    static let uninstallTimeout: Duration = .seconds(30)
 
     /// Sent on a (re)connect before the engine's first snapshot: protection off, so the
     /// filter passes everything, but the extension accepts the connection.
@@ -51,30 +55,45 @@ public final class FilterLink {
     public let configuration: FilterConfiguration?
     private let inApplications: Bool
     private let system: any FilterSystemControl
+    /// A connection that lasts this long after its first message counts as up: one-way XPC
+    /// gives no other sign that the extension is there.
+    private let settleDelay: Duration
+    /// Pause before connecting again after the connection went away.
+    private let reconnectDelay: Duration
 
     /// The app wants the filter on.
     private var wanted = false
-    /// The filter configuration is saved and enabled: the link keeps a connection.
+    /// Our filter configuration is saved and enabled: the link keeps a connection.
     private var filterOn = false
+    /// Our filter was turned off or removed outside the app while wanted.
+    private var offInSettings = false
     /// Bumped by every enable/disable/uninstall: answers to an older request are dropped.
     private var generation = 0
-    private var connection: FilterConnection?
+    private var connection: (any FilterConnectionHandle)?
     private var connectionSerial: UInt64 = 0
     private var settled = false
-    private var unsettledAttempts = 0
+    /// Connection drops since the extension last proved itself.
+    private var drops = 0
     private var reconnectTask: Task<Void, Never>?
     private var settleTask: Task<Void, Never>?
+    /// The tail of the NetworkExtension configuration chain.
+    private var configTask: Task<Void, Never>?
+    private var observing = false
     /// The engine's latest snapshot, sent again on every new connection.
     private var latest: FilterSnapshot?
 
     public init(
         configuration: FilterConfiguration? = FilterConfiguration.fromMainBundle(),
         bundleURL: URL = Bundle.main.bundleURL,
-        system: (any FilterSystemControl)? = nil
+        system: (any FilterSystemControl)? = nil,
+        settleDelay: Duration = .seconds(1),
+        reconnectDelay: Duration = .seconds(2)
     ) {
         self.configuration = configuration
         self.inApplications = FilterActivation.isInApplications(bundleURL)
         self.system = system ?? SystemFilterControl()
+        self.settleDelay = settleDelay
+        self.reconnectDelay = reconnectDelay
         if configuration == nil {
             state = .unavailable
         } else {
@@ -100,9 +119,9 @@ public final class FilterLink {
         if wanted, [.starting, .waitingForApp, .running].contains(state) { return }
         stopLink()
         wanted = true
-        generation += 1
         let current = generation
         state = .starting
+        observeChanges()
         system.activate(extensionID: configuration.filterBundleID) { [weak self] event in
             self?.activation(event, generation: current)
         }
@@ -112,34 +131,45 @@ public final class FilterLink {
     public func disable() {
         guard configuration != nil else { return }
         stopLink()
+        latest = nil
         state = idleState
         let current = generation
-        Task { [weak self, system] in
+        configure { link, system in
             do {
                 try await system.disableFilter()
             } catch {
-                guard let self, self.generation == current else { return }
-                filterLog.error("disabling the filter failed: \(error.localizedDescription, privacy: .public)")
-                self.state = FilterActivation.state(for: error)
+                filterLog.error("disabling the filter failed: \(error as NSError, privacy: .public)")
+                guard link.generation == current else { return }
+                link.state = .failed(FilterActivation.message(for: error as NSError))
             }
         }
     }
 
-    /// Removes the filter configuration and deactivates the extension.
+    /// Removes the filter configuration and deactivates the extension; `.failed` after 30 s.
     public func uninstall() async {
         guard let configuration else { return }
         stopLink()
+        latest = nil
         state = idleState
         let current = generation
-        do {
-            try await FilterActivation.uninstall(extensionID: configuration.filterBundleID, system: system)
-            guard generation == current else { return }
-            state = idleState
-        } catch {
-            guard generation == current else { return }
-            filterLog.error("removing the filter failed: \(error.localizedDescription, privacy: .public)")
-            state = FilterActivation.state(for: error)
-        }
+        let extensionID = configuration.filterBundleID
+        let deactivate = inApplications
+        await configure { link, system in
+            let outcome = await FilterActivation.withTimeout(Self.uninstallTimeout) { () -> FilterLinkState? in
+                do {
+                    try await FilterActivation.uninstall(extensionID: extensionID, deactivate: deactivate, system: system)
+                    return nil
+                } catch {
+                    return FilterActivation.state(for: error)
+                }
+            }
+            guard link.generation == current else { return }
+            switch outcome {
+            case .none: link.state = .failed("удаление расширения не закончилось за 30 секунд")
+            case .some(.none): link.state = link.idleState
+            case .some(.some(let failure)): link.state = failure
+            }
+        }.value
     }
 
     private func activation(_ event: ExtensionRequestEvent, generation current: Int) {
@@ -148,33 +178,105 @@ public final class FilterLink {
         case .needsApproval:
             state = .needsApproval
         case .completedAfterReboot:
-            state = .failed("Restart the Mac to finish installing the filter extension")
+            state = .failed("перезагрузите Mac, чтобы закончить установку расширения")
         case .failed(let error):
             filterLog.error("activation failed: \(error, privacy: .public)")
             state = FilterActivation.state(for: error)
         case .completed:
             state = .starting
-            Task { [weak self, system] in
+            configure { link, system in
                 do {
                     try await system.enableFilter()
-                    guard let self, self.wanted, self.generation == current else { return }
-                    self.filterOn = true
-                    self.connect()
+                    guard link.wanted, link.generation == current else {
+                        // The intent changed while the system asked the user. The disable or
+                        // uninstall queued behind this applies it too; this closes the gap.
+                        if !link.wanted { try? await system.disableFilter() }
+                        return
+                    }
+                    link.filterOn = true
+                    link.connect()
                 } catch {
-                    guard let self, self.wanted, self.generation == current else { return }
                     filterLog.error("saving the filter failed: \(error as NSError, privacy: .public)")
-                    self.state = FilterActivation.state(for: error)
+                    guard link.wanted, link.generation == current else { return }
+                    link.state = FilterActivation.state(for: error)
                 }
             }
         }
     }
 
-    /// Drops the connection (telling the extension that protection is off first) and any
-    /// request in flight.
+    /// Appends a NetworkExtension configuration step to the chain: it starts when every step
+    /// called before it has finished.
+    @discardableResult
+    private func configure(
+        _ operation: @escaping @MainActor (FilterLink, any FilterSystemControl) async -> Void
+    ) -> Task<Void, Never> {
+        let previous = configTask
+        let system = self.system
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await operation(self, system)
+        }
+        configTask = task
+        return task
+    }
+
+    /// Waits until the configuration chain is idle. For tests.
+    func configurationIdle() async {
+        while let task = configTask {
+            await task.value
+            if configTask == task { return }
+        }
+    }
+
+    // MARK: Changes outside the app
+
+    private func observeChanges() {
+        guard !observing else { return }
+        observing = true
+        system.observeFilterChanges { [weak self] in self?.filterConfigurationChanged() }
+    }
+
+    /// The system's filter configuration changed (ours, or by the user in System Settings).
+    private func filterConfigurationChanged() {
+        guard wanted, filterOn || offInSettings else { return }
+        let current = generation
+        configure { link, system in
+            guard link.wanted, link.generation == current, link.filterOn || link.offInSettings,
+                  let status = try? await system.filterStatus(),
+                  link.wanted, link.generation == current
+            else { return }
+            switch status {
+            case .enabled:
+                guard link.offInSettings else { return }
+                filterLog.info("the filter is on again")
+                link.offInSettings = false
+                link.filterOn = true
+                link.connect()
+            case .disabled, .missing:
+                guard link.filterOn else { return }
+                filterLog.info("the filter was turned off outside the app")
+                link.dropConnection()
+                link.filterOn = false
+                link.offInSettings = true
+                link.state = .disabledInSettings
+            }
+        }
+    }
+
+    // MARK: Connection
+
+    /// Forgets the intent and the connection; answers to anything in flight are dropped.
     private func stopLink() {
         wanted = false
         filterOn = false
+        offInSettings = false
         generation += 1
+        dropConnection()
+    }
+
+    /// Closes the connection, telling the extension that protection is off first (best effort).
+    private func dropConnection() {
         reconnectTask?.cancel()
         reconnectTask = nil
         settleTask?.cancel()
@@ -187,7 +289,102 @@ public final class FilterLink {
         }
         connection = nil
         settled = false
-        unsettledAttempts = 0
+        drops = 0
+    }
+
+    private func connect() {
+        guard wanted, filterOn, connection == nil, let configuration else { return }
+        connectionSerial += 1
+        let id = connectionSerial
+        let connection = system.connect(configuration) { [weak self] event in
+            self?.connectionEvent(event, id: id)
+        }
+        self.connection = connection
+        settled = false
+        connection.send(snapshot: latest ?? Self.placeholderSnapshot)
+        scheduleSettle(id)
+        refreshLinkState()
+    }
+
+    private func connectionEvent(_ event: FilterConnectionEvent, id: UInt64) {
+        guard let connection, connectionSerial == id else { return }
+        switch event {
+        case .flows(let events):
+            proven(id)
+            onFlowEvents?(events)
+        case .hosts(let events):
+            proven(id)
+            onHostEvents?(events)
+        case .probe(let request):
+            proven(id)
+            onProbeRequest?(request)
+        case .interrupted:
+            // The extension restarted: to the new one this is a fresh candidate.
+            filterLog.info("filter connection interrupted, sending the snapshot again")
+            drops += 1
+            settled = false
+            connection.send(snapshot: latest ?? Self.placeholderSnapshot)
+            scheduleSettle(id)
+            refreshLinkState()
+        case .invalidated:
+            filterLog.info("filter connection invalidated")
+            self.connection = nil
+            settleTask?.cancel()
+            settleTask = nil
+            drops += 1
+            settled = false
+            refreshLinkState()
+            scheduleReconnect()
+        }
+    }
+
+    /// The extension talked to us: the connection is certainly up.
+    private func proven(_ id: UInt64) {
+        drops = 0
+        markSettled(id)
+        refreshLinkState()
+    }
+
+    private func scheduleSettle(_ id: UInt64) {
+        settleTask?.cancel()
+        settleTask = Task { [weak self, settleDelay] in
+            try? await Task.sleep(for: settleDelay)
+            guard !Task.isCancelled else { return }
+            self?.markSettled(id)
+            try? await Task.sleep(for: Self.stableDelay)
+            guard !Task.isCancelled, let self, self.connectionSerial == id, self.connection != nil else { return }
+            self.drops = 0
+            self.refreshLinkState()
+        }
+    }
+
+    private func markSettled(_ id: UInt64) {
+        guard connection != nil, connectionSerial == id, !settled else { return }
+        settled = true
+        refreshLinkState()
+    }
+
+    private func scheduleReconnect() {
+        guard wanted, filterOn else { return }
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self, reconnectDelay] in
+            try? await Task.sleep(for: reconnectDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.reconnectTask = nil
+            self.connect()
+        }
+    }
+
+    /// The state while the filter is on: it follows the connection.
+    private func refreshLinkState() {
+        guard wanted, filterOn else { return }
+        if drops >= Self.failingAfter {
+            state = .failed("нет связи с расширением")
+        } else if connection != nil, settled {
+            state = latest == nil ? .waitingForApp : .running
+        } else {
+            state = .starting
+        }
     }
 
     // MARK: Messages
@@ -210,191 +407,5 @@ public final class FilterLink {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         return try? encoder.encode(snapshot)
-    }
-
-    // MARK: Connection
-
-    private func connect() {
-        guard wanted, filterOn, connection == nil, let configuration else { return }
-        connectionSerial += 1
-        let id = connectionSerial
-        let connection = FilterConnection(configuration: configuration, id: id) { [weak self] event in
-            self?.connectionEvent(event, id: id)
-        }
-        self.connection = connection
-        settled = false
-        connection.send(snapshot: latest ?? Self.placeholderSnapshot)
-        scheduleSettle(id)
-        refreshLinkState()
-    }
-
-    fileprivate func connectionEvent(_ event: FilterConnection.Event, id: UInt64) {
-        guard let connection, connection.id == id else { return }
-        switch event {
-        case .received(let message):
-            // The extension talks to us: the connection is certainly up.
-            markSettled(id)
-            deliver(message)
-        case .interrupted:
-            // The extension restarted: to the new one this is a fresh candidate.
-            filterLog.info("filter connection interrupted, sending the snapshot again")
-            settled = false
-            connection.send(snapshot: latest ?? Self.placeholderSnapshot)
-            scheduleSettle(id)
-            refreshLinkState()
-        case .invalidated:
-            filterLog.info("filter connection invalidated")
-            self.connection = nil
-            settleTask?.cancel()
-            settleTask = nil
-            if !settled { unsettledAttempts += 1 }
-            settled = false
-            refreshLinkState()
-            scheduleReconnect()
-        }
-    }
-
-    private func deliver(_ message: FilterConnection.Message) {
-        switch message {
-        case .flows(let events): onFlowEvents?(events)
-        case .hosts(let events): onHostEvents?(events)
-        case .probe(let request): onProbeRequest?(request)
-        }
-    }
-
-    private func scheduleSettle(_ id: UInt64) {
-        settleTask?.cancel()
-        settleTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.settleDelay)
-            guard !Task.isCancelled else { return }
-            self?.markSettled(id)
-        }
-    }
-
-    private func markSettled(_ id: UInt64) {
-        guard connection?.id == id, !settled else { return }
-        settled = true
-        unsettledAttempts = 0
-        refreshLinkState()
-    }
-
-    private func scheduleReconnect() {
-        guard wanted, filterOn else { return }
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.reconnectDelay)
-            guard !Task.isCancelled, let self else { return }
-            self.reconnectTask = nil
-            self.connect()
-        }
-    }
-
-    /// The state while the filter is on: it follows the connection.
-    private func refreshLinkState() {
-        guard wanted, filterOn else { return }
-        if connection != nil, settled {
-            state = latest == nil ? .waitingForApp : .running
-        } else if unsettledAttempts >= Self.failingAfter {
-            state = .failed("No connection to the filter extension")
-        } else {
-            state = .starting
-        }
-    }
-}
-
-/// One XPC connection to the extension's Mach service. Outgoing messages are encoded and
-/// sent in order on a serial queue, off the main thread; incoming ones are decoded on the
-/// XPC queue and handed to the link on the main queue, in order.
-private final class FilterConnection: @unchecked Sendable {
-    enum Message: Sendable {
-        case flows([FilterFlowEvent])
-        case hosts([FilterHostEvent])
-        case probe(ProbeRequest)
-    }
-
-    enum Event: Sendable {
-        case received(Message)
-        case interrupted
-        case invalidated
-    }
-
-    let id: UInt64
-    private let connection: NSXPCConnection
-    private let proxy: (any SubzeroFilterXPC)?
-    private let outbox = DispatchQueue(label: "subzero.filter.link", qos: .utility)
-
-    init(configuration: FilterConfiguration, id: UInt64, events: @escaping @MainActor @Sendable (Event) -> Void) {
-        self.id = id
-        let post: @Sendable (Event) -> Void = { event in
-            DispatchQueue.main.async { MainActor.assumeIsolated { events(event) } }
-        }
-        let connection = NSXPCConnection(machServiceName: configuration.machService, options: [])
-        // Only an extension signed by our own team may receive the snapshot or talk back.
-        connection.setCodeSigningRequirement(configuration.peerRequirement)
-        connection.remoteObjectInterface = NSXPCInterface(with: SubzeroFilterXPC.self)
-        connection.exportedInterface = NSXPCInterface(with: SubzeroFilterClientXPC.self)
-        connection.exportedObject = FilterClientInbox(post: post)
-        connection.interruptionHandler = { post(.interrupted) }
-        connection.invalidationHandler = { post(.invalidated) }
-        self.connection = connection
-        self.proxy = connection.remoteObjectProxyWithErrorHandler { error in
-            filterLog.error("filter XPC send failed: \(error.localizedDescription, privacy: .public)")
-        } as? any SubzeroFilterXPC
-        if proxy == nil { filterLog.error("filter XPC proxy has the wrong type") }
-        connection.resume()
-    }
-
-    func send(snapshot: FilterSnapshot) {
-        outbox.async { [self] in
-            guard let data = FilterLink.encode(snapshot) else {
-                filterLog.error("snapshot \(snapshot.sequence) did not encode")
-                return
-            }
-            proxy?.update(data)
-        }
-    }
-
-    func send(probeResult: ProbeResult) {
-        outbox.async { [self] in
-            FilterWire.encode(probeResult).map { proxy?.probeResult($0) }
-        }
-    }
-
-    /// After everything already queued has gone out.
-    func invalidate() {
-        outbox.async { [self] in connection.invalidate() }
-    }
-}
-
-/// What the extension calls. Runs on the XPC queue; a message that does not decode is dropped.
-private final class FilterClientInbox: NSObject, SubzeroFilterClientXPC, @unchecked Sendable {
-    private let post: @Sendable (FilterConnection.Event) -> Void
-
-    init(post: @escaping @Sendable (FilterConnection.Event) -> Void) {
-        self.post = post
-    }
-
-    func flowEvents(_ events: Data) {
-        guard let decoded = FilterWire.decode([FilterFlowEvent].self, from: events) else {
-            filterLog.error("flow events unreadable (\(events.count) bytes)")
-            return
-        }
-        post(.received(.flows(decoded)))
-    }
-
-    func hostEvents(_ events: Data) {
-        guard let decoded = FilterWire.decode([FilterHostEvent].self, from: events) else {
-            filterLog.error("host events unreadable (\(events.count) bytes)")
-            return
-        }
-        post(.received(.hosts(decoded)))
-    }
-
-    func probeRequest(_ request: Data) {
-        guard let decoded = FilterWire.decode(ProbeRequest.self, from: request) else {
-            filterLog.error("probe request unreadable (\(request.count) bytes)")
-            return
-        }
-        post(.received(.probe(decoded)))
     }
 }

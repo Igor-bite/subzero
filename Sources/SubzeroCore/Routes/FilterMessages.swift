@@ -164,6 +164,8 @@ public enum FilterLinkState: Equatable, Sendable {
     case needsApproval
     /// Waiting for the user to allow the content filter.
     case needsFilterPermission
+    /// The filter was turned off or removed outside the app (System Settings → Network → Filters).
+    case disabledInSettings
     case starting
     case running
     /// The extension runs but has no snapshot from the app.

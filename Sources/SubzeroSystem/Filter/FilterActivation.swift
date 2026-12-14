@@ -5,8 +5,8 @@ import SubzeroCore
 import SystemExtensions
 
 // Installing, configuring and removing the content-filter system extension. Every call into
-// SystemExtensions and NetworkExtension sits behind `FilterSystemControl`, so the rest (the
-// link's state machine, the configuration, the error mapping) is testable without them.
+// SystemExtensions, NetworkExtension and XPC sits behind `FilterSystemControl`, so the rest
+// (the link's state machine, the configuration, the error mapping) is testable without them.
 
 let filterLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Subzero", category: "filter")
 
@@ -40,7 +40,7 @@ public struct FilterConfiguration: Equatable, Sendable {
     static func resolve(
         info: [String: Any], bundleURL: URL, teamID: String?, fileExists: (String) -> Bool
     ) -> FilterConfiguration? {
-        guard let id = info[bundleIDKey] as? String, !id.isEmpty, !id.contains("/"),
+        guard let id = info[bundleIDKey] as? String, isBundleID(id),
               let service = info[machServiceKey] as? String, !service.isEmpty,
               let teamID, isTeamID(teamID)
         else { return nil }
@@ -50,12 +50,18 @@ public struct FilterConfiguration: Equatable, Sendable {
         return FilterConfiguration(filterBundleID: id, machService: service, teamID: teamID)
     }
 
-    /// What the extension's signature must satisfy before the app trusts the connection.
+    /// What the extension's signature must satisfy before the app trusts the connection:
+    /// the extension itself, signed by our team.
     public var peerRequirement: String {
-        "anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
+        "identifier \"\(filterBundleID)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
     }
 
-    /// A team identifier goes into a code requirement: letters and digits only.
+    /// Both identifiers go into a code requirement and a path: no quotes, slashes or spaces.
+    private static func isBundleID(_ value: String) -> Bool {
+        !value.isEmpty && !value.hasPrefix(".") && !value.contains("..")
+            && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }
+    }
+
     private static func isTeamID(_ value: String) -> Bool {
         !value.isEmpty && value.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
@@ -72,18 +78,52 @@ public enum ExtensionRequestEvent: @unchecked Sendable {
     case failed(NSError)
 }
 
+/// The saved content-filter configuration as the system has it.
+public enum FilterStatus: Sendable {
+    case missing
+    case disabled
+    case enabled
+}
+
+/// What comes over one XPC connection to the extension, delivered on the main actor in order.
+public enum FilterConnectionEvent: Sendable {
+    case flows([FilterFlowEvent])
+    case hosts([FilterHostEvent])
+    case probe(ProbeRequest)
+    /// The extension went away; the connection still works and reaches its next instance.
+    case interrupted
+    /// The connection is dead.
+    case invalidated
+}
+
+/// One XPC connection to the extension's Mach service.
+@MainActor
+public protocol FilterConnectionHandle: AnyObject {
+    func send(snapshot: FilterSnapshot)
+    func send(probeResult: ProbeResult)
+    /// After everything already sent.
+    func invalidate()
+}
+
 /// The system calls behind `FilterLink`.
 @MainActor
 public protocol FilterSystemControl: AnyObject {
     /// Submits an activation request for the embedded extension. `events` gets each step.
     func activate(extensionID: String, events: @escaping @MainActor (ExtensionRequestEvent) -> Void)
     func deactivate(extensionID: String, events: @escaping @MainActor (ExtensionRequestEvent) -> Void)
-    /// Saves the content-filter configuration, enabled.
+    /// Saves the content-filter configuration, enabled. May wait while the system asks the user.
     func enableFilter() async throws
     /// Turns the saved filter off; nothing when there is none.
     func disableFilter() async throws
     /// Removes the saved filter; nothing when there is none.
     func removeFilter() async throws
+    /// Reloads the saved configuration.
+    func filterStatus() async throws -> FilterStatus
+    /// `handler` runs whenever the filter configuration changes, ours or not (System Settings).
+    func observeFilterChanges(_ handler: @escaping @MainActor @Sendable () -> Void)
+    func connect(
+        _ configuration: FilterConfiguration, events: @escaping @MainActor @Sendable (FilterConnectionEvent) -> Void
+    ) -> any FilterConnectionHandle
 }
 
 public enum FilterActivation {
@@ -108,45 +148,62 @@ public enum FilterActivation {
         return .failed(message(for: error))
     }
 
-    /// Short English text for the UI (localized there later) and the log.
+    /// Short Russian text for «ошибка: …» in the UI; the system's own text for codes not listed.
     static func message(for error: NSError) -> String {
         if error.domain == OSSystemExtensionError.errorDomain {
             switch OSSystemExtensionError.Code(rawValue: error.code) {
-            case .missingEntitlement: return "The app lacks the system extension entitlement"
-            case .unsupportedParentBundleLocation: return "The app is not in /Applications"
-            case .extensionNotFound: return "The filter extension is missing from the app"
-            case .extensionMissingIdentifier: return "The filter extension has no identifier"
-            case .duplicateExtensionIdentifer: return "Two extensions share the filter's identifier"
-            case .unknownExtensionCategory: return "Unknown system extension category"
-            case .codeSignatureInvalid: return "The filter extension's signature is invalid"
-            case .validationFailed: return "The filter extension failed validation"
-            case .forbiddenBySystemPolicy: return "System policy forbids the filter extension"
-            case .requestCanceled: return "The request was canceled"
-            case .requestSuperseded: return "The request was superseded"
-            case .authorizationRequired: return "Authorization is required"
-            default: return "System extension error \(error.code)"
+            case .missingEntitlement: return "у приложения нет права ставить системные расширения"
+            case .unsupportedParentBundleLocation: return "Subzero не в папке «Программы»"
+            case .extensionNotFound: return "расширение не найдено внутри приложения"
+            case .extensionMissingIdentifier: return "у расширения нет идентификатора"
+            case .duplicateExtensionIdentifer: return "два расширения с одним идентификатором"
+            case .unknownExtensionCategory: return "неизвестный тип системного расширения"
+            case .codeSignatureInvalid: return "подпись расширения недействительна"
+            case .validationFailed: return "расширение не прошло проверку системы"
+            case .forbiddenBySystemPolicy: return "расширение запрещено политикой системы"
+            case .requestCanceled: return "запрос отменён"
+            case .requestSuperseded: return "запрос заменён новым"
+            case .authorizationRequired: return "нужно разрешение администратора"
+            default: return error.localizedDescription
             }
         }
         if error.domain == NEFilterErrorDomain {
             switch NEFilterManagerError(rawValue: error.code) {
-            case .configurationInvalid: return "The filter configuration is invalid"
-            case .configurationDisabled: return "The filter configuration is disabled"
-            case .configurationStale: return "The filter configuration is out of date"
-            case .configurationCannotBeRemoved: return "The filter configuration cannot be removed"
-            case .configurationPermissionDenied: return "Content filtering was not allowed"
-            case .configurationInternalError: return "Internal filter configuration error"
-            default: return "Filter configuration error \(error.code)"
+            case .configurationInvalid: return "настройки фильтра неверны"
+            case .configurationDisabled: return "фильтр выключен"
+            case .configurationStale: return "настройки фильтра устарели"
+            case .configurationCannotBeRemoved: return "настройки фильтра нельзя удалить"
+            case .configurationPermissionDenied: return "фильтрация контента не разрешена"
+            case .configurationInternalError: return "внутренняя ошибка настроек фильтра"
+            default: return error.localizedDescription
             }
         }
-        return "\(error.domain) error \(error.code)"
+        return error.localizedDescription
     }
 
-    /// Removes the filter configuration, then deactivates the extension. An extension that is
-    /// not installed counts as removed. Throws the first error.
+    /// Removes the filter configuration and (if `deactivate`) deactivates the extension. Both
+    /// steps run even if the first fails; the first error is thrown. An extension that is not
+    /// installed, or cannot be managed from this location, counts as removed.
     @MainActor
-    public static func uninstall(extensionID: String, system: any FilterSystemControl) async throws {
-        try await system.removeFilter()
-        let failure: NSError? = await withCheckedContinuation { continuation in
+    public static func uninstall(extensionID: String, deactivate: Bool, system: any FilterSystemControl) async throws {
+        var first: NSError?
+        do {
+            try await system.removeFilter()
+        } catch {
+            filterLog.error("removing the filter configuration failed: \(error as NSError, privacy: .public)")
+            first = error as NSError
+        }
+        if deactivate, let failure = await deactivation(extensionID: extensionID, system: system) {
+            filterLog.error("deactivating the extension failed: \(failure, privacy: .public)")
+            first = first ?? failure
+        }
+        if let first { throw first }
+    }
+
+    /// nil on success.
+    @MainActor
+    private static func deactivation(extensionID: String, system: any FilterSystemControl) async -> NSError? {
+        await withCheckedContinuation { continuation in
             var finished = false
             system.deactivate(extensionID: extensionID) { event in
                 guard !finished else { return }
@@ -158,17 +215,33 @@ public enum FilterActivation {
                     continuation.resume(returning: nil)
                 case .failed(let error):
                     finished = true
-                    let absent = error.domain == OSSystemExtensionError.errorDomain
-                        && error.code == OSSystemExtensionError.Code.extensionNotFound.rawValue
-                    continuation.resume(returning: absent ? nil : error)
+                    let harmless = error.domain == OSSystemExtensionError.errorDomain
+                        && [OSSystemExtensionError.Code.extensionNotFound.rawValue,
+                            OSSystemExtensionError.Code.unsupportedParentBundleLocation.rawValue].contains(error.code)
+                    continuation.resume(returning: harmless ? nil : error)
                 }
             }
         }
-        if let failure { throw failure }
+    }
+
+    /// `operation`'s result, or nil if it takes longer than `limit` (it is left running).
+    @MainActor
+    static func withTimeout<T: Sendable>(_ limit: Duration, _ operation: @escaping @MainActor () async -> T) async -> T? {
+        let once = Once<T>()
+        return await withCheckedContinuation { continuation in
+            once.continuation = continuation
+            once.timer = Task { @MainActor in
+                try? await Task.sleep(for: limit)
+                guard !Task.isCancelled else { return }
+                once.finish(nil)
+            }
+            Task { @MainActor in once.finish(await operation()) }
+        }
     }
 
     /// `Subzero --deactivate-filter` (the cask's uninstall step): no UI, no engine. A build
-    /// without the extension has nothing to remove and succeeds.
+    /// without the extension has nothing to remove and succeeds; outside /Applications only
+    /// the configuration is removed (the system would refuse the deactivation request).
     @MainActor
     public static func deactivateForUninstall() async -> Bool {
         guard let configuration = FilterConfiguration.fromMainBundle() else {
@@ -176,21 +249,36 @@ public enum FilterActivation {
             return true
         }
         do {
-            try await uninstall(extensionID: configuration.filterBundleID, system: SystemFilterControl())
+            try await uninstall(
+                extensionID: configuration.filterBundleID, deactivate: isInApplications(Bundle.main.bundleURL),
+                system: SystemFilterControl())
             filterLog.info("--deactivate-filter: filter removed")
             return true
         } catch {
-            filterLog.error("--deactivate-filter failed: \(error.localizedDescription, privacy: .public)")
+            filterLog.error("--deactivate-filter failed: \(error as NSError, privacy: .public)")
             return false
         }
     }
 }
 
-/// The real system: `OSSystemExtensionManager` and `NEFilterManager.shared()`.
+@MainActor
+private final class Once<T: Sendable> {
+    var continuation: CheckedContinuation<T?, Never>?
+    var timer: Task<Void, Never>?
+
+    func finish(_ value: T?) {
+        timer?.cancel()
+        continuation?.resume(returning: value)
+        continuation = nil
+    }
+}
+
+/// The real system: `OSSystemExtensionManager`, `NEFilterManager.shared()` and NSXPCConnection.
 @MainActor
 public final class SystemFilterControl: FilterSystemControl {
     /// Request delegates are weak in `OSSystemExtensionRequest`: kept here until the request ends.
     private var delegates: [ObjectIdentifier: ExtensionRequestDelegate] = [:]
+    private var observers: [any NSObjectProtocol] = []
 
     public init() {}
 
@@ -243,6 +331,27 @@ public final class SystemFilterControl: FilterSystemControl {
         guard manager.providerConfiguration != nil else { return }
         try await manager.removeFromPreferences()
     }
+
+    public func filterStatus() async throws -> FilterStatus {
+        let manager = NEFilterManager.shared()
+        try await manager.loadFromPreferences()
+        guard manager.providerConfiguration != nil else { return .missing }
+        return manager.isEnabled ? .enabled : .disabled
+    }
+
+    public func observeFilterChanges(_ handler: @escaping @MainActor @Sendable () -> Void) {
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .NEFilterConfigurationDidChange, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { handler() }
+        })
+    }
+
+    public func connect(
+        _ configuration: FilterConfiguration, events: @escaping @MainActor @Sendable (FilterConnectionEvent) -> Void
+    ) -> any FilterConnectionHandle {
+        XPCConnectionHandle(FilterConnection(configuration: configuration, events: events))
+    }
 }
 
 /// Called on the main queue (the queue the requests were created with); `handler` is set
@@ -273,5 +382,102 @@ private final class ExtensionRequestDelegate: NSObject, OSSystemExtensionRequest
 
     private func deliver(_ event: ExtensionRequestEvent) {
         MainActor.assumeIsolated { handler?(event) }
+    }
+}
+
+@MainActor
+private final class XPCConnectionHandle: FilterConnectionHandle {
+    private let connection: FilterConnection
+
+    init(_ connection: FilterConnection) {
+        self.connection = connection
+    }
+
+    func send(snapshot: FilterSnapshot) { connection.send(snapshot: snapshot) }
+    func send(probeResult: ProbeResult) { connection.send(probeResult: probeResult) }
+    func invalidate() { connection.invalidate() }
+}
+
+/// One XPC connection to the extension. Outgoing messages are encoded and sent in order on a
+/// serial queue, off the main thread; incoming ones are decoded on the XPC queue and handed
+/// over on the main queue, in order.
+private final class FilterConnection: @unchecked Sendable {
+    private let connection: NSXPCConnection
+    private let proxy: (any SubzeroFilterXPC)?
+    private let outbox = DispatchQueue(label: "subzero.filter.link", qos: .utility)
+
+    init(
+        configuration: FilterConfiguration, events: @escaping @MainActor @Sendable (FilterConnectionEvent) -> Void
+    ) {
+        let post: @Sendable (FilterConnectionEvent) -> Void = { event in
+            DispatchQueue.main.async { MainActor.assumeIsolated { events(event) } }
+        }
+        let connection = NSXPCConnection(machServiceName: configuration.machService, options: [])
+        // Only our own extension, signed by our team, may receive the snapshot or talk back.
+        connection.setCodeSigningRequirement(configuration.peerRequirement)
+        connection.remoteObjectInterface = NSXPCInterface(with: SubzeroFilterXPC.self)
+        connection.exportedInterface = NSXPCInterface(with: SubzeroFilterClientXPC.self)
+        connection.exportedObject = FilterClientInbox(post: post)
+        connection.interruptionHandler = { post(.interrupted) }
+        connection.invalidationHandler = { post(.invalidated) }
+        self.connection = connection
+        self.proxy = connection.remoteObjectProxyWithErrorHandler { error in
+            filterLog.error("filter XPC send failed: \(error.localizedDescription, privacy: .public)")
+        } as? any SubzeroFilterXPC
+        if proxy == nil { filterLog.error("filter XPC proxy has the wrong type") }
+        connection.resume()
+    }
+
+    func send(snapshot: FilterSnapshot) {
+        outbox.async { [self] in
+            guard let data = FilterLink.encode(snapshot) else {
+                filterLog.error("snapshot \(snapshot.sequence) did not encode")
+                return
+            }
+            proxy?.update(data)
+        }
+    }
+
+    func send(probeResult: ProbeResult) {
+        outbox.async { [self] in
+            FilterWire.encode(probeResult).map { proxy?.probeResult($0) }
+        }
+    }
+
+    func invalidate() {
+        outbox.async { [self] in connection.invalidate() }
+    }
+}
+
+/// What the extension calls. Runs on the XPC queue; a message that does not decode is dropped.
+private final class FilterClientInbox: NSObject, SubzeroFilterClientXPC, @unchecked Sendable {
+    private let post: @Sendable (FilterConnectionEvent) -> Void
+
+    init(post: @escaping @Sendable (FilterConnectionEvent) -> Void) {
+        self.post = post
+    }
+
+    func flowEvents(_ events: Data) {
+        guard let decoded = FilterWire.decode([FilterFlowEvent].self, from: events) else {
+            filterLog.error("flow events unreadable (\(events.count) bytes)")
+            return
+        }
+        post(.flows(decoded))
+    }
+
+    func hostEvents(_ events: Data) {
+        guard let decoded = FilterWire.decode([FilterHostEvent].self, from: events) else {
+            filterLog.error("host events unreadable (\(events.count) bytes)")
+            return
+        }
+        post(.hosts(decoded))
+    }
+
+    func probeRequest(_ request: Data) {
+        guard let decoded = FilterWire.decode(ProbeRequest.self, from: request) else {
+            filterLog.error("probe request unreadable (\(request.count) bytes)")
+            return
+        }
+        post(.probe(decoded))
     }
 }

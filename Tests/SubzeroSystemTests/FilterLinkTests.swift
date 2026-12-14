@@ -30,7 +30,7 @@ import Testing
     /// The test runner has no filter keys and no embedded extension, like an ad-hoc build.
     @Test func filterUnavailableWithoutEmbeddedExtension() {
         #expect(FilterConfiguration.fromMainBundle() == nil)
-        let system = RecordingFilterSystem()
+        let system = FakeFilterSystem()
         let link = FilterLink(configuration: FilterConfiguration.fromMainBundle(), bundleURL: appURL, system: system)
         #expect(link.state == .unavailable)
         link.enable()
@@ -44,12 +44,13 @@ import Testing
         let configuration = try #require(resolve())
         #expect(configuration.filterBundleID == "com.example.subzero.filter")
         #expect(configuration.machService == "ABCDE12345.com.example.subzero.filter.xpc")
-        #expect(configuration.peerRequirement == #"anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345""#)
+        #expect(configuration.peerRequirement == #"identifier "com.example.subzero.filter" and anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345""#)
 
         #expect(resolve(info: [FilterConfiguration.bundleIDKey: "com.example.subzero.filter"]) == nil)
         #expect(resolve(info: [FilterConfiguration.machServiceKey: "ABCDE12345.x.xpc"]) == nil)
         #expect(resolve(info: [FilterConfiguration.bundleIDKey: "", FilterConfiguration.machServiceKey: "x"]) == nil)
         #expect(resolve(info: [FilterConfiguration.bundleIDKey: "../x", FilterConfiguration.machServiceKey: "x"]) == nil)
+        #expect(resolve(info: [FilterConfiguration.bundleIDKey: #"a" or "b"#, FilterConfiguration.machServiceKey: "x"]) == nil)
         // Keys written, extension not embedded.
         #expect(resolve(existing: []) == nil)
         // Ad-hoc signature: no team to check the extension against.
@@ -74,7 +75,7 @@ import Testing
         #expect(!inApplications("/private/var/folders/xy/T/AppTranslocation/1234/d/Subzero.app"))
 
         // The link says so up front and never asks the system.
-        let system = RecordingFilterSystem()
+        let system = FakeFilterSystem()
         let configuration = resolve()
         let link = FilterLink(
             configuration: configuration, bundleURL: URL(filePath: "/Users/me/Downloads/Subzero.app"), system: system)
@@ -148,22 +149,272 @@ import Testing
         #expect(!message.isEmpty)
         #expect(state("SomeDomain", 99) != .running)
     }
+
+    // MARK: - State machine (fake system)
+
+    private func makeLink(_ system: FakeFilterSystem) -> FilterLink {
+        FilterLink(
+            configuration: resolve(), bundleURL: appURL, system: system,
+            settleDelay: .milliseconds(20), reconnectDelay: .milliseconds(20))
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
+        for _ in 0..<400 {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
+
+    /// Enabled, saved, connected and settled.
+    private func connectedLink(_ system: FakeFilterSystem) async throws -> FilterLink {
+        let link = makeLink(system)
+        link.enable()
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        let settled = await waitUntil { link.state == .waitingForApp }
+        try #require(settled)
+        return link
+    }
+
+    private var sampleSnapshot: FilterSnapshot {
+        var snapshot = FilterLink.placeholderSnapshot
+        snapshot.enabled = true
+        snapshot.action = .drop
+        snapshot.sequence = 5
+        return snapshot
+    }
+
+    @Test func activationWaitsForApprovalThenConnects() async throws {
+        let system = FakeFilterSystem()
+        let link = makeLink(system)
+        var seen: [FilterLinkState] = []
+        link.onStateChange = { seen.append($0) }
+        #expect(link.state == .off)
+
+        link.enable()
+        #expect(link.state == .starting)
+        #expect(system.calls == ["activate com.example.subzero.filter"])
+        system.finishActivation(.needsApproval)
+        #expect(link.state == .needsApproval)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(system.calls.contains("enableFilter"))
+        let connection = try #require(system.connections.first)
+        // The extension ignores a silent connection: it opens with a snapshot.
+        #expect(connection.snapshots == [FilterLink.placeholderSnapshot])
+
+        let settled = await waitUntil { link.state == .waitingForApp }
+        #expect(settled)
+        link.send(sampleSnapshot)
+        #expect(link.state == .running)
+        #expect(connection.snapshots.last == sampleSnapshot)
+        #expect(seen == [.starting, .needsApproval, .starting, .waitingForApp, .running])
+    }
+
+    @Test func activationOutsideApplicationsFolderIsReported() {
+        let system = FakeFilterSystem()
+        let link = makeLink(system)
+        link.enable()
+        system.finishActivation(.failed(NSError(
+            domain: OSSystemExtensionError.errorDomain,
+            code: OSSystemExtensionError.Code.unsupportedParentBundleLocation.rawValue)))
+        #expect(link.state == .notInApplications)
+    }
+
+    @Test func refusedContentFilterNeedsPermission() async {
+        let system = FakeFilterSystem()
+        system.enableError = NSError(
+            domain: NEFilterErrorDomain, code: NEFilterManagerError.configurationPermissionDenied.rawValue)
+        let link = makeLink(system)
+        link.enable()
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(link.state == .needsFilterPermission)
+        #expect(system.connections.isEmpty)
+    }
+
+    @Test func answersAfterDisableAreIgnored() async {
+        let system = FakeFilterSystem()
+        let link = makeLink(system)
+        link.enable()
+        link.disable()
+        #expect(link.state == .off)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(link.state == .off)
+        #expect(!system.calls.contains("enableFilter"))
+        #expect(system.calls.last == "disableFilter")
+        #expect(system.connections.isEmpty)
+    }
+
+    @Test func enableWhileStartingIsNoOp() {
+        let system = FakeFilterSystem()
+        let link = makeLink(system)
+        link.enable()
+        link.enable()
+        #expect(system.activations.count == 1)
+        #expect(link.state == .starting)
+    }
+
+    /// The system asks "allow filtering?" while the user turns the monitor off: the off wins.
+    @Test func disableWhileSystemAsksIsAppliedLast() async throws {
+        let system = FakeFilterSystem()
+        system.holdEnable = true
+        let link = makeLink(system)
+        link.enable()
+        system.finishActivation(.completed)
+        let holding = await waitUntil { system.isHoldingEnable }
+        try #require(holding)
+        link.disable()
+        #expect(link.state == .off)
+        // The user allows filtering only now.
+        system.releaseEnable()
+        await link.configurationIdle()
+        #expect(system.saved == .disabled)
+        // The queued disable ran after the save, not while the system was still asking.
+        #expect(!system.disableSaw.contains(.missing))
+        #expect(system.calls.last == "disableFilter")
+        #expect(link.state == .off)
+        #expect(system.connections.isEmpty)
+    }
+
+    @Test func filterTurnedOffInSettingsStopsTheLink() async throws {
+        let system = FakeFilterSystem()
+        let link = try await connectedLink(system)
+        let first = try #require(system.connections.first)
+
+        system.saved = .disabled
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(link.state == .disabledInSettings)
+        #expect(first.invalidated)
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(system.connections.count == 1)
+
+        // Back on in System Settings: connects again.
+        system.saved = .enabled
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.connections.count == 2)
+        let settled = await waitUntil { link.state == .waitingForApp }
+        #expect(settled)
+
+        // Our own disable is not "off in settings".
+        link.disable()
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(link.state == .off)
+    }
+
+    @Test func dropsInARowReportFailureUntilTheExtensionTalks() async throws {
+        let system = FakeFilterSystem()
+        let link = try await connectedLink(system)
+        for attempt in 1...FilterLink.failingAfter {
+            system.connections.last?.events(.invalidated)
+            if attempt < FilterLink.failingAfter { #expect(link.state == .starting) }
+            let reconnected = await waitUntil { system.connections.count == attempt + 1 }
+            try #require(reconnected)
+        }
+        // Settling alone does not clear the failure: no flapping between failed and running.
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(link.state == .failed("нет связи с расширением"))
+        // A message from the extension proves the connection.
+        system.connections.last?.events(.probe(ProbeRequest(interface: "tunnel:utun4", address: ip("1.1.1.1"))))
+        #expect(link.state == .waitingForApp)
+    }
+
+    @Test func uninstallRemovesConfigurationAndExtension() async throws {
+        let system = FakeFilterSystem()
+        let link = try await connectedLink(system)
+        await link.uninstall()
+        #expect(link.state == .off)
+        #expect(system.saved == .missing)
+        #expect(Array(system.calls.suffix(2)) == ["removeFilter", "deactivate com.example.subzero.filter"])
+        #expect(system.connections.first?.invalidated == true)
+    }
 }
 
-/// Stands in for the system: records what the link asked for and never answers.
+/// Stands in for the system: records calls, lets the test answer requests, never touches
+/// SystemExtensions, NetworkExtension or XPC.
 @MainActor
-private final class RecordingFilterSystem: FilterSystemControl {
+private final class FakeFilterSystem: FilterSystemControl {
     private(set) var calls: [String] = []
+    private(set) var activations: [@MainActor (ExtensionRequestEvent) -> Void] = []
+    private(set) var connections: [FakeConnection] = []
+    /// The saved state each `disableFilter` found.
+    private(set) var disableSaw: [FilterStatus] = []
+    var saved: FilterStatus = .missing
+    var enableError: NSError?
+    var holdEnable = false
+    private var enableGate: CheckedContinuation<Void, Never>?
+    private var changeHandler: (@MainActor @Sendable () -> Void)?
+
+    var isHoldingEnable: Bool { enableGate != nil }
+
+    func finishActivation(_ event: ExtensionRequestEvent) { activations.last?(event) }
+
+    func releaseEnable() {
+        enableGate?.resume()
+        enableGate = nil
+    }
+
+    func configurationChanged() { changeHandler?() }
 
     func activate(extensionID: String, events: @escaping @MainActor (ExtensionRequestEvent) -> Void) {
         calls.append("activate \(extensionID)")
+        activations.append(events)
     }
 
     func deactivate(extensionID: String, events: @escaping @MainActor (ExtensionRequestEvent) -> Void) {
         calls.append("deactivate \(extensionID)")
+        events(.completed)
     }
 
-    func enableFilter() async throws { calls.append("enableFilter") }
-    func disableFilter() async throws { calls.append("disableFilter") }
-    func removeFilter() async throws { calls.append("removeFilter") }
+    func enableFilter() async throws {
+        calls.append("enableFilter")
+        if holdEnable { await withCheckedContinuation { enableGate = $0 } }
+        if let enableError { throw enableError }
+        saved = .enabled
+    }
+
+    func disableFilter() async throws {
+        calls.append("disableFilter")
+        disableSaw.append(saved)
+        if saved == .enabled { saved = .disabled }
+    }
+
+    func removeFilter() async throws {
+        calls.append("removeFilter")
+        saved = .missing
+    }
+
+    func filterStatus() async throws -> FilterStatus { saved }
+
+    func observeFilterChanges(_ handler: @escaping @MainActor @Sendable () -> Void) {
+        changeHandler = handler
+    }
+
+    func connect(
+        _ configuration: FilterConfiguration, events: @escaping @MainActor @Sendable (FilterConnectionEvent) -> Void
+    ) -> any FilterConnectionHandle {
+        let connection = FakeConnection(events: events)
+        connections.append(connection)
+        return connection
+    }
+}
+
+@MainActor
+private final class FakeConnection: FilterConnectionHandle {
+    let events: @MainActor @Sendable (FilterConnectionEvent) -> Void
+    private(set) var snapshots: [FilterSnapshot] = []
+    private(set) var invalidated = false
+
+    init(events: @escaping @MainActor @Sendable (FilterConnectionEvent) -> Void) {
+        self.events = events
+    }
+
+    func send(snapshot: FilterSnapshot) { snapshots.append(snapshot) }
+    func send(probeResult: ProbeResult) {}
+    func invalidate() { invalidated = true }
 }
