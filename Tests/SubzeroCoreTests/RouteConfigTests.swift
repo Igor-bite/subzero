@@ -37,3 +37,28 @@ import SubzeroCore
     #expect(try depth(9) == 6)
     #expect(try depth(4) == 4)
 }
+
+/// One unreadable allow-list entry (a newer kind, a hand edit) never costs the rest of the config.
+@Test func badRouteAllowEntriesAreSkipped() throws {
+    let json = #"""
+    {"allowedCountries":["NL"],"routeMonitor":true,
+     "routeAllowed":[{"kind":"domainSuffix","value":"example.com"},{"kind":"regex","value":".*"},42],
+     "apps":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Cursor","kind":{"bundle":{"path":"/Applications/Cursor.app"}},
+              "enabled":true,"routeAllowed":[{"kind":"network"},{"kind":"network","value":"10.0.0.0/8"}]}]}
+    """#
+    let config = try JSONDecoder().decode(GuardConfig.self, from: Data(json.utf8))
+    #expect(config.allowedCountries == ["NL"])
+    #expect(config.routeMonitor)
+    #expect(config.routeAllowed == [RouteAllowEntry(kind: .domainSuffix, value: "example.com")])
+    #expect(config.apps.count == 1)
+    #expect(config.apps[0].routeAllowed == [RouteAllowEntry(kind: .network, value: "10.0.0.0/8")])
+}
+
+@Test func malformedRouteAllowListFallsBackToEmpty() throws {
+    let json = #"{"allowedCountries":["NL"],"routeAllowed":"nope","apps":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Cursor","kind":{"bundle":{"path":"/Applications/Cursor.app"}},"enabled":true,"routeAllowed":{}}]}"#
+    let config = try JSONDecoder().decode(GuardConfig.self, from: Data(json.utf8))
+    #expect(config.allowedCountries == ["NL"])
+    #expect(config.routeAllowed.isEmpty)
+    #expect(config.apps.count == 1)
+    #expect(config.apps[0].routeAllowed.isEmpty)
+}

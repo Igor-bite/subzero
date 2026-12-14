@@ -23,7 +23,25 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
         name = try c.decode(String.self, forKey: .name)
         kind = try c.decode(AppRuleKind.self, forKey: .kind)
         enabled = try c.decode(Bool.self, forKey: .enabled)
-        routeAllowed = try c.decodeIfPresent([RouteAllowEntry].self, forKey: .routeAllowed) ?? []
+        routeAllowed = RouteAllowEntry.lossyList(in: c, forKey: .routeAllowed)
+    }
+}
+
+extension RouteAllowEntry {
+    /// The entries under `key` that read; unreadable ones (a newer kind, a hand edit) are skipped,
+    /// and a list that is not a list counts as empty, so one bad entry never costs the whole config.
+    static func lossyList<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> [RouteAllowEntry] {
+        guard let items = try? container.decodeIfPresent([Lossy<RouteAllowEntry>].self, forKey: key) else { return [] }
+        return items.compactMap(\.value)
+    }
+}
+
+/// A value that may fail to decode without failing the list around it.
+private struct Lossy<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) throws {
+        value = try? Value(from: decoder)
     }
 }
 
@@ -116,7 +134,7 @@ extension GuardConfig {
         routeLeakAction = (try? c.decodeIfPresent(RouteLeakAction.self, forKey: .routeLeakAction)) ?? d.routeLeakAction
         routeHoldUntilKnown = try c.decodeIfPresent(Bool.self, forKey: .routeHoldUntilKnown) ?? d.routeHoldUntilKnown
         routeProbeDepth = min(6, max(2, try c.decodeIfPresent(Int.self, forKey: .routeProbeDepth) ?? d.routeProbeDepth))
-        routeAllowed = try c.decodeIfPresent([RouteAllowEntry].self, forKey: .routeAllowed) ?? d.routeAllowed
+        routeAllowed = RouteAllowEntry.lossyList(in: c, forKey: .routeAllowed)
         routeProxyClients = try c.decodeIfPresent([String].self, forKey: .routeProxyClients) ?? d.routeProxyClients
     }
 }
