@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import SubzeroCore
@@ -53,6 +54,99 @@ import SubzeroCore
             let mac = NetworkIdentity.parseARP(Array(buffer.prefix(length)), gateway: ip("192.0.2.1"))
             #expect(mac == nil || mac == "aa:bb:cc:dd:ee:ff")
         }
+    }
+
+    // MARK: - Default gateway from a synthetic NET_RT_DUMP
+
+    private static let interfaceNames: [UInt16: String] = [4: "en0", 20: "utun10"]
+
+    private func isPhysical(_ index: UInt16) -> Bool {
+        Self.interfaceNames[index].map { InterfaceKind.of(name: $0) == .physical } ?? false
+    }
+
+    private func sockaddrIn(_ address: String) -> [UInt8] {
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        withUnsafeMutableBytes(of: &sin.sin_addr) { $0.copyBytes(from: ip(address).bytes) }
+        return withUnsafeBytes(of: &sin) { Array($0) }
+    }
+
+    private enum Mask {
+        case absent
+        case empty            // sa_len 0, as the kernel reports a default route's mask
+        case address(String)
+    }
+
+    /// One `rt_msghdr` with DST, GATEWAY and optionally NETMASK, laid out as the kernel does.
+    private func route(
+        dst: String, gateway: String, mask: Mask = .empty, interface: UInt16, scoped: Bool = false
+    ) -> [UInt8] {
+        var addrs = RTA_DST | RTA_GATEWAY
+        var body = sockaddrIn(dst) + sockaddrIn(gateway)
+        switch mask {
+        case .absent:
+            break
+        case .empty:
+            addrs |= RTA_NETMASK
+            body += [0, 0, 0, 0]
+        case .address(let m):
+            addrs |= RTA_NETMASK
+            body += sockaddrIn(m)
+        }
+        var header = rt_msghdr()
+        header.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size + body.count)
+        header.rtm_version = UInt8(RTM_VERSION)
+        header.rtm_type = UInt8(RTM_GET)
+        header.rtm_index = interface
+        header.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC | (scoped ? RTF_IFSCOPE : 0)
+        header.rtm_addrs = addrs
+        return withUnsafeBytes(of: &header) { Array($0) } + body
+    }
+
+    private func gateway(_ routes: [[UInt8]]) -> IPAddress? {
+        NetworkIdentity.parseDefaultGateway(routes.flatMap { $0 }, isPhysical: isPhysical)
+    }
+
+    @Test func defaultGatewayPlain() {
+        let routes = [
+            route(dst: "192.0.2.0", gateway: "192.0.2.20", mask: .address("255.255.255.0"), interface: 4),
+            route(dst: "0.0.0.0", gateway: "192.0.2.1", interface: 4),
+        ]
+        #expect(gateway(routes) == ip("192.0.2.1"))
+    }
+
+    @Test func defaultGatewayWithSplitTunnelRoutes() {
+        let routes = [
+            route(dst: "0.0.0.0", gateway: "203.0.113.1", mask: .address("128.0.0.0"), interface: 20),
+            route(dst: "128.0.0.0", gateway: "203.0.113.1", mask: .address("128.0.0.0"), interface: 20),
+            route(dst: "0.0.0.0", gateway: "192.0.2.1", mask: .absent, interface: 4),
+        ]
+        #expect(gateway(routes) == ip("192.0.2.1"))
+    }
+
+    @Test func defaultGatewayScopedWhenTunnelOwnsDefault() {
+        let routes = [
+            route(dst: "0.0.0.0", gateway: "203.0.113.1", interface: 20),
+            route(dst: "0.0.0.0", gateway: "192.0.2.1", interface: 4, scoped: true),
+        ]
+        #expect(gateway(routes) == ip("192.0.2.1"))
+        // An unscoped physical default wins over a scoped one, in any order.
+        let both = routes + [route(dst: "0.0.0.0", gateway: "192.0.2.254", interface: 4)]
+        #expect(gateway(both) == ip("192.0.2.254"))
+    }
+
+    @Test func zeroDestinationWithNonZeroMaskIsNotDefault() {
+        let routes = [route(dst: "0.0.0.0", gateway: "192.0.2.1", mask: .address("128.0.0.0"), interface: 4)]
+        #expect(gateway(routes) == nil)
+    }
+
+    @Test func onlyTunnelRoutesGiveNoGateway() {
+        let routes = [
+            route(dst: "0.0.0.0", gateway: "203.0.113.1", interface: 20),
+            route(dst: "0.0.0.0", gateway: "203.0.113.1", mask: .address("128.0.0.0"), interface: 20),
+        ]
+        #expect(gateway(routes) == nil)
     }
 
     @Test func networkKeyIDIsStable() throws {
