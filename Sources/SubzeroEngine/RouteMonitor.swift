@@ -104,12 +104,13 @@ final class RouteMonitor {
         let state: FingerprintState
     }
 
+    /// What was reported, per network: coming back to a network does not repeat its findings.
     private enum ReportKey: Hashable {
-        case path(UUID, PathKey)
+        case path(UUID, PathKey, network: String)
         /// Automatic leaks: once per app, interface and network, whatever the destinations.
         case autoLeak(UUID, interface: String, network: String)
-        case proxy
-        case split
+        case proxy(network: String)
+        case split(network: String)
     }
 
     static let scanInterval: TimeInterval = 1.9
@@ -176,7 +177,7 @@ final class RouteMonitor {
     @ObservationIgnored private var naming: Set<IPAddress> = []
 
     @ObservationIgnored private var book: PathLabelBook?
-    /// What was reported in the current network.
+    /// What was reported, in every network seen during this run.
     @ObservationIgnored private var reported: Set<ReportKey> = []
     /// Connections already answered with a kill.
     @ObservationIgnored private var killedFlows: Set<String> = []
@@ -421,6 +422,8 @@ final class RouteMonitor {
 
     private func finishReference(_ key: NetworkKey, _ probes: [ReferenceProbe], sequence number: Int, generation: Int) {
         referenceTask = nil
+        // Built without a gateway (Wi-Fi drop, wake): it says nothing about the network that comes back.
+        if key.isNone, let current = networkKey, !current.isNone { return }
         guard !Task.isCancelled, isEnabled, adopt(key, sequence: number) else { return }
         // A change during the build leaves the reference stale: the next allowed check builds it again.
         if generation == staleGeneration { referenceStale = false }
@@ -439,7 +442,7 @@ final class RouteMonitor {
         // Without a single reference the next allowed check tries again.
         referenceAt = paths.isEmpty ? nil : now
         var outcome = Outcome()
-        if paths.count > 1, reported.insert(.split).inserted {
+        if paths.count > 1, reported.insert(.split(network: key.id)).inserted {
             outcome.reports.append(.referenceSplit(paths.map(describe)))
         }
         evaluate(adding: outcome)
@@ -465,22 +468,25 @@ final class RouteMonitor {
     }
 
     /// Takes the network a background read saw. A different network than the current one
-    /// resets everything tied to it (reference, fingerprints, reports) and tells the engine.
+    /// resets everything tied to it (reference, fingerprints) and tells the engine.
+    /// No gateway (a Wi-Fi drop, a wake) is not a network of its own: the last one stays, and the
+    /// next gateway is compared with it, so A → none → A changes nothing.
     /// Returns false for a read older than the one that set the current network.
     private func adopt(_ key: NetworkKey, sequence number: Int) -> Bool {
+        if key.isNone, networkKey != nil { return true }
         if let current = networkKey, current.id == key.id {
             adoptedSequence = max(adoptedSequence, number)
             return true
         }
         guard number > adoptedSequence else { return false }
-        let changed = networkKey != nil
+        // The first gateway after a start without one is where we are, not a change.
+        let changed = networkKey.map { !$0.isNone } ?? false
         networkKey = key
         adoptedSequence = number
         if changed {
             references = []
             referenceAt = nil
             fingerprints = [:]
-            reported = []
             killedFlows = []
             onNetworkChange?()
         }
@@ -587,7 +593,7 @@ final class RouteMonitor {
                 // A labelled path once per app and path; the automatic rule once per app and interface.
                 let key: ReportKey? = auto
                     ? interface.map { .autoLeak(ruleID, interface: $0.key, network: network) }
-                    : path.map { .path(ruleID, $0) }
+                    : path.map { .path(ruleID, $0, network: network) }
                 if let key, reported.insert(key).inserted {
                     outcome.reports.append(.leak(
                         app: rule.name, host: flow.host ?? ptr, remote: Self.remoteText(flow),
@@ -597,7 +603,7 @@ final class RouteMonitor {
                 if reaction == .freeze { outcome.freeze.insert(ruleID) }
                 if reaction == .kill, killedFlows.insert(id).inserted { outcome.kill.insert(ruleID) }
             case .otherPath:
-                if let path, reported.insert(.path(ruleID, path)).inserted {
+                if let path, reported.insert(.path(ruleID, path, network: network)).inserted {
                     outcome.reports.append(.otherPath(app: rule.name, path: describe(path)))
                 }
             default:
@@ -607,7 +613,7 @@ final class RouteMonitor {
         killedFlows.formIntersection(liveFlows)
         leakingRules = leaking
 
-        if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy).inserted {
+        if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy(network: network)).inserted {
             outcome.reports.append(.proxyClient(client))
         }
 

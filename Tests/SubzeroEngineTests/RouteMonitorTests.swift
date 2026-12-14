@@ -884,3 +884,61 @@ func tunnelGoneOnSameNetworkNeitherFreezesNorKills(action: RouteLeakAction) asyn
     #expect(rig.processes.stopped.isEmpty)
     rig.engine.shutdown()
 }
+
+private let noNetwork = NetworkKey(gateway: nil, gatewayMAC: nil)
+
+/// The system reports a network change and the Mac sees `key` from now on.
+@MainActor
+private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
+    rig.environment.setNetwork(key)
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    await rig.tick()
+}
+
+/// I4. Wi-Fi drops for a moment (no gateway) and comes back: the same network, so nothing is
+/// reported again, and neither a route freeze nor a hand-unfreeze is let go. Another network is a change.
+@MainActor
+@Test func briefLossOfGatewayIsNotANetworkChange() async {
+    let rig = twoLeakingApps()
+    await rig.start()
+    let telegram = rig.engine.config.apps[1].id
+    rig.engine.unfreeze(rig.engine.controlledApps.first { $0.name == "Telegram" }!)
+    #expect(rig.routeEvents.count == 2)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    await moveTo(noNetwork, rig)
+    #expect(rig.engine.networkKey == networkA)
+    await moveTo(networkA, rig)
+
+    #expect(rig.engine.networkKey == networkA)
+    #expect(rig.routeEvents.count == 2)
+    #expect(rig.routeJournal.count == 2)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.engine.controlledApps.first { $0.name == "Telegram" }?.isOverridden == true)
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    // Another network: freezes and hand-unfreezes go; the leaks there are news and are reported.
+    await moveTo(networkB, rig)
+    #expect(rig.engine.networkKey == networkB)
+    #expect(rig.routeEvents.count == 4)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor, telegram])
+    #expect(rig.engine.controlledApps.first { $0.name == "Telegram" }?.isOverridden == false)
+    rig.engine.shutdown()
+}
+
+/// I4. Coming back to a network seen before does not repeat what was reported there.
+@MainActor
+@Test func reportsAreOncePerNetwork() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    #expect(rig.routeEvents.count == 1)
+
+    await moveTo(networkB, rig)
+    #expect(rig.routeEvents.count == 2)
+    await moveTo(networkA, rig)
+    #expect(rig.routeEvents.count == 2)
+    rig.engine.shutdown()
+}
