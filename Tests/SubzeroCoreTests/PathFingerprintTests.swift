@@ -23,6 +23,11 @@ import Testing
         #expect(PathFingerprint.stabilized(a, b) == nil)
     }
 
+    @Test func stabilizedComparesNormalizedPasses() {
+        let g = ip("192.168.88.1")
+        #expect(PathFingerprint.stabilized([g, .destination, .silent], [g, .destination]) == PathFingerprint(hops: [g, .destination]))
+    }
+
     @Test func majorityPerPosition() {
         let g = ip("192.168.88.1"), x = ip("10.0.0.1"), y = ip("10.0.0.2")
         #expect(PathFingerprint.majority([[g, x, y], [g, .silent, y], [g, x, y]]).hops == [g, x, y])

@@ -7,22 +7,6 @@ public enum Hop: Hashable, Codable, Sendable {
     case destination
 }
 
-extension IPAddress: Codable {
-    public init(from decoder: any Decoder) throws {
-        let text = try decoder.singleValueContainer().decode(String.self)
-        guard let ip = IPAddress(text) else {
-            throw DecodingError.dataCorrupted(
-                .init(codingPath: decoder.codingPath, debugDescription: "Invalid IP address: \(text)"))
-        }
-        self = ip
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.singleValueContainer()
-        try container.encode(description)
-    }
-}
-
 /// The sequence of hops a path takes. Silence is a value, not a gap: a hop that
 /// does not answer is part of the path's identity.
 public struct PathFingerprint: Hashable, Codable, Sendable {
@@ -51,7 +35,8 @@ public struct PathFingerprint: Hashable, Codable, Sendable {
 
     /// Two consecutive passes that agree make a stable fingerprint; otherwise nil.
     public static func stabilized(_ a: [Hop], _ b: [Hop]) -> PathFingerprint? {
-        a == b ? PathFingerprint(hops: a) : nil
+        let first = PathFingerprint(hops: a)
+        return first == PathFingerprint(hops: b) ? first : nil
     }
 
     /// Per position, the value held by a strict majority of passes, else silence.

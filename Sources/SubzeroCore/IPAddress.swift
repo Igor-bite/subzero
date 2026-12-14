@@ -47,6 +47,22 @@ public struct IPAddress: Hashable, Sendable, Comparable, CustomStringConvertible
     }
 }
 
+extension IPAddress: Codable {
+    public init(from decoder: any Decoder) throws {
+        let text = try decoder.singleValueContainer().decode(String.self)
+        guard let ip = IPAddress(text) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Invalid IP address: \(text)"))
+        }
+        self = ip
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(description)
+    }
+}
+
 /// A single address or a CIDR block, e.g. `203.0.113.7` or `10.0.0.0/8`.
 public struct IPNetwork: Hashable, Sendable, CustomStringConvertible {
     public let base: IPAddress
