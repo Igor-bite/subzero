@@ -6,7 +6,7 @@ import SubzeroCore
 /// Darwin hands ICMPv4 replies over with the IPv4 header in front (its total length
 /// field already rewritten to host order, so it is not used here) and ICMPv6 replies
 /// without one. The echo identifier is passed through unchanged. Checksums of replies
-/// are not checked: the kernel has verified them, and matching is by identifier and sequence.
+/// are not checked: the kernel has verified them, and matching is by identifier, sequence and target.
 public enum ICMPPacket {
     static let payload: [UInt8] = Array("SZPROBE!".utf8)
 
@@ -30,11 +30,14 @@ public enum ICMPPacket {
         return packet
     }
 
-    /// The hop a reply to our echo `id`/`sequence` reveals: `.address` of the router for
-    /// Time Exceeded, `.destination` for Echo Reply, `nil` for anything else.
+    /// The hop a reply to our echo `id`/`sequence` towards `target` reveals: `.address` of the
+    /// router for Time Exceeded, `.destination` for Echo Reply, `nil` for anything else.
+    /// An Echo Reply counts only when it comes from `target`, a Time Exceeded only when the
+    /// datagram it quotes went to `target`: another probe that happens to share the identifier
+    /// (another prober on the Mac, a reused id) never lands in this fingerprint.
     /// `sender` is the address `recvfrom` reported; an IPv4 header, when present, wins over it.
     public static func parseReply(
-        _ bytes: [UInt8], v6: Bool, id: UInt16, sequence: UInt16, from sender: IPAddress? = nil
+        _ bytes: [UInt8], v6: Bool, id: UInt16, sequence: UInt16, target: IPAddress, from sender: IPAddress? = nil
     ) -> Hop? {
         var icmp = bytes[...]
         var source = sender
@@ -50,15 +53,15 @@ public enum ICMPPacket {
 
         switch (v6, type, code) {
         case (false, Kind.echoReply4, 0), (true, Kind.echoReply6, 0):
-            return matches(icmp, id: id, sequence: sequence) ? .destination : nil
+            return matches(icmp, id: id, sequence: sequence) && source == target ? .destination : nil
         case (false, Kind.timeExceeded4, 0):
-            guard let original = embeddedICMPv4(body), original.first == Kind.echoRequest4,
-                  matches(original, id: id, sequence: sequence), let source
+            guard let original = embeddedICMPv4(body), original.destination == target,
+                  original.icmp.first == Kind.echoRequest4, matches(original.icmp, id: id, sequence: sequence), let source
             else { return nil }
             return .address(source)
         case (true, Kind.timeExceeded6, 0):
-            guard let original = embeddedICMPv6(body), original.first == Kind.echoRequest6,
-                  matches(original, id: id, sequence: sequence), let source
+            guard let original = embeddedICMPv6(body), original.destination == target,
+                  original.icmp.first == Kind.echoRequest6, matches(original.icmp, id: id, sequence: sequence), let source
             else { return nil }
             return .address(source)
         default:
@@ -79,23 +82,25 @@ public enum ICMPPacket {
         return ~UInt16(sum)
     }
 
-    /// The ICMP header of the datagram an ICMPv4 error quotes: its IPv4 header, then 8+ bytes.
-    private static func embeddedICMPv4(_ quoted: ArraySlice<UInt8>) -> ArraySlice<UInt8>? {
+    /// The datagram an ICMPv4 error quotes: the destination in its IPv4 header and its ICMP header (8+ bytes).
+    private static func embeddedICMPv4(_ quoted: ArraySlice<UInt8>) -> (destination: IPAddress?, icmp: ArraySlice<UInt8>)? {
         guard let first = quoted.first, first >> 4 == 4 else { return nil }
         let headerLength = Int(first & 0x0F) * 4
+        let s = quoted.startIndex
         guard headerLength >= 20, quoted.count >= headerLength + 8,
-              quoted[quoted.startIndex + 9] == UInt8(IPPROTO_ICMP)
+              quoted[s + 9] == UInt8(IPPROTO_ICMP)
         else { return nil }
-        return quoted.dropFirst(headerLength)
+        return (IPAddress(bytes: Array(quoted[s + 16..<s + 20])), quoted.dropFirst(headerLength))
     }
 
     /// The same for ICMPv6: a fixed 40-byte header whose next header is ICMPv6.
     /// Extension headers are not walked; echo requests are sent without them.
-    private static func embeddedICMPv6(_ quoted: ArraySlice<UInt8>) -> ArraySlice<UInt8>? {
+    private static func embeddedICMPv6(_ quoted: ArraySlice<UInt8>) -> (destination: IPAddress?, icmp: ArraySlice<UInt8>)? {
+        let s = quoted.startIndex
         guard let first = quoted.first, first >> 4 == 6, quoted.count >= 40 + 8,
-              quoted[quoted.startIndex + 6] == UInt8(IPPROTO_ICMPV6)
+              quoted[s + 6] == UInt8(IPPROTO_ICMPV6)
         else { return nil }
-        return quoted.dropFirst(40)
+        return (IPAddress(bytes: Array(quoted[s + 24..<s + 40])), quoted.dropFirst(40))
     }
 
     /// Identifier and sequence of an ICMP echo header (at least 8 bytes).

@@ -1,5 +1,6 @@
 import Darwin
 import Dispatch
+import Synchronization
 import SubzeroCore
 
 /// Takes the path fingerprint towards an address with TTL-limited ICMP echoes,
@@ -11,13 +12,26 @@ public struct HopProber: Sendable {
 
     public init() {}
 
+    /// Echo identifiers for this process: a counter, so two probes running at once never share one.
+    /// It starts at a random point, away from whatever another prober on the Mac counts from.
+    private static let identifiers = Atomic<UInt16>(UInt16.random(in: 1...UInt16.max))
+
+    /// The next echo identifier; never 0.
+    static func nextIdentifier() -> UInt16 {
+        while true {
+            let id = identifiers.wrappingAdd(1, ordering: .relaxed).newValue
+            if id != 0 { return id }
+        }
+    }
+
     /// Two passes that agree give the fingerprint; otherwise a third pass decides by
     /// majority. `.failed` when the socket cannot be opened or a probe cannot be sent,
     /// `.unknown` when the task is cancelled between passes.
     public func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState {
         let depth = min(max(depth, 1), Self.maxDepth)
-        // Every ICMP socket sees every reply, so the identifier tells our probes apart.
-        let id = UInt16.random(in: 1...UInt16.max)
+        // Every ICMP socket sees every reply: the identifier tells our probes apart, the target
+        // (checked in `ICMPPacket.parseReply`) anyone else's that happen to share it.
+        let id = Self.nextIdentifier()
         var passes: [[Hop]] = []
         for pass in 0..<3 {
             if pass > 0 {
@@ -71,7 +85,7 @@ public struct HopProber: Sendable {
             }
             guard sent == packet.count else { return nil }
 
-            let hop = awaitReply(fd, v6: v6, id: id, sequence: sequence) ?? .silent
+            let hop = awaitReply(fd, v6: v6, id: id, sequence: sequence, target: target) ?? .silent
             hops.append(hop)
             if hop == .destination { break }
         }
@@ -80,7 +94,7 @@ public struct HopProber: Sendable {
 
     /// Reads until a reply to this probe arrives or the hop timeout runs out;
     /// replies to other probes are skipped.
-    private static func awaitReply(_ fd: Int32, v6: Bool, id: UInt16, sequence: UInt16) -> Hop? {
+    private static func awaitReply(_ fd: Int32, v6: Bool, id: UInt16, sequence: UInt16, target: IPAddress) -> Hop? {
         let clock = ContinuousClock()
         let deadline = clock.now + hopTimeout
         var buffer = [UInt8](repeating: 0, count: 2048)
@@ -109,7 +123,7 @@ public struct HopProber: Sendable {
                 SocketAddress.ip(UnsafeRawBufferPointer(rebasing: raw.prefix(Int(fromLength))))
             }
             if let hop = ICMPPacket.parseReply(
-                Array(buffer[..<count]), v6: v6, id: id, sequence: sequence, from: sender)
+                Array(buffer[..<count]), v6: v6, id: id, sequence: sequence, target: target, from: sender)
             {
                 return hop
             }
