@@ -145,6 +145,37 @@ private final class GatedProber: PathProbing {
     var calls: Int { state.withLock { $0.calls } }
 }
 
+/// Holds every probe but the reference's until `open()`; counts what it was asked.
+private final class HoldingProber: PathProbing {
+    private let state = Mutex<(calls: [IPAddress], open: Bool, waiting: [CheckedContinuation<Void, Never>])>(([], false, []))
+
+    func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState {
+        guard target != referenceAddress else { return .known(silentPath) }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = state.withLock { state -> Bool in
+                state.calls.append(target)
+                if state.open { return true }
+                state.waiting.append(continuation)
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+        return .known(silentPath)
+    }
+
+    func open() {
+        let waiting = state.withLock { state in
+            state.open = true
+            defer { state.waiting = [] }
+            return state.waiting
+        }
+        for continuation in waiting { continuation.resume() }
+    }
+
+    var calls: [IPAddress] { state.withLock { $0.calls } }
+    var held: Int { state.withLock { $0.waiting.count } }
+}
+
 private final class FakeEnvironment: RouteEnvironment {
     private struct State {
         var network: NetworkKey
@@ -1006,5 +1037,31 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     } else {
         Issue.record("no routeLeak in the journal")
     }
+    rig.engine.shutdown()
+}
+
+/// M7. Probes waiting their turn for destinations the app no longer talks to are dropped.
+@MainActor
+@Test func queuedProbesForGoneDestinationsAreDropped() async {
+    let remotes = (0..<10).map { IPAddress("151.101.7.\($0 + 1)")! }
+    let prober = HoldingProber()
+    let rig = Rig(flows: remotes.enumerated().map { flow(9001, to: $1, port: UInt16(50_000 + $0)) }, prober: prober)
+    rig.engine.start()
+    await rig.engine.checkNow()
+    await until { prober.held == 4 }
+    #expect(prober.held == 4)
+
+    // Only the four being probed stay; the six still queued are gone from the next scan.
+    let probing = prober.calls
+    let kept = remotes.enumerated().filter { probing.contains($0.element) }
+    rig.flows.set(kept.map { flow(9001, to: $0.element, port: UInt16(50_000 + $0.offset)) })
+    await rig.engine.scanRoutesNow()
+    prober.open()
+    await rig.engine.settleRoutes()
+
+    #expect(Set(prober.calls) == Set(probing))
+    #expect(prober.calls.count == 4)
+    #expect(kept.allSatisfy { rig.status(9001, $0.element)?.status == .asReference })
+    #expect(rig.engine.routes.probesInFlight == 0)
     rig.engine.shutdown()
 }

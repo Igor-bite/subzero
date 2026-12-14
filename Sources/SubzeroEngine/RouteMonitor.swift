@@ -397,14 +397,23 @@ final class RouteMonitor {
         return state
     }
 
+    /// A probe for a connection's destination. When its turn comes it runs only if the latest scan
+    /// still has a connection there: a queue left over from a burst of connections drains for free.
     private func requestProbe(_ key: ProbeKey, depth: Int) {
         guard probing.insert(key).inserted else { return }
         let prober = dependencies.prober
         let limiter = probeLimiter
         launch { [weak self] in
-            let state = await Self.probe(prober, limiter, key.address, depth)
+            await limiter.acquire()
+            let wanted = await self?.stillWanted(key) ?? false
+            let state = wanted && !Task.isCancelled ? await prober.fingerprint(to: key.address, depth: depth) : .unknown
+            await limiter.release()
             await self?.finishProbe(key, state)
         }
+    }
+
+    private func stillWanted(_ key: ProbeKey) -> Bool {
+        key.network == networkKey?.id && scan?.flows.contains { $0.remote == key.address } == true
     }
 
     /// PTR name from the cache; when missing or old and `lookUp` allows, starts a lookup.
