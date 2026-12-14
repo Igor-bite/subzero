@@ -46,6 +46,76 @@ struct RouteTextsTests {
         #expect(RouteTexts.host(status()) == "")
     }
 
+    @Test func filterStateTexts() {
+        #expect(RouteTexts.filterState(.unavailable) == "нет в этой сборке (домены и сброс недоступны)")
+        #expect(RouteTexts.filterState(.off) == "выключено")
+        #expect(RouteTexts.filterState(.notInApplications) == "перенесите Subzero в Программы")
+        #expect(RouteTexts.filterState(.needsApproval) == "одобрите в Системных настройках → Основные → Объекты входа и расширения")
+        #expect(RouteTexts.filterState(.needsFilterPermission) == "разрешите фильтрацию контента")
+        #expect(RouteTexts.filterState(.disabledInSettings) == "выключено в Системных настройках → Сеть → Фильтры")
+        #expect(RouteTexts.filterState(.starting) == "запускается…")
+        #expect(RouteTexts.filterState(.running) == "работает ✓")
+        #expect(RouteTexts.filterState(.waitingForApp) == "ждёт Subzero")
+        // The reason already reads as an instruction («перезагрузите Mac…»): shown as is.
+        #expect(RouteTexts.filterState(.failed("перезагрузите Mac и включите снова")) == "перезагрузите Mac и включите снова")
+
+        #expect(RouteTexts.filterSettingsURL(.needsApproval)?.absoluteString
+            == "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        #expect(RouteTexts.filterSettingsURL(.disabledInSettings)?.absoluteString
+            == "x-apple.systempreferences:com.apple.Network-Settings.extension")
+        for state: FilterLinkState in [.unavailable, .off, .notInApplications, .needsFilterPermission, .starting, .running, .waitingForApp, .failed("x")] {
+            #expect(RouteTexts.filterSettingsURL(state) == nil, "\(state)")
+        }
+
+        #expect(!RouteTexts.canEnableFilter(.running))
+        #expect(!RouteTexts.canEnableFilter(.unavailable))
+        #expect(RouteTexts.canEnableFilter(.off))
+        #expect(RouteTexts.canEnableFilter(.failed("x")))
+        #expect(!RouteTexts.canUninstallFilter(.unavailable))
+        #expect(RouteTexts.canUninstallFilter(.running))
+        #expect(RouteTexts.canUninstallFilter(.off))
+    }
+
+    @Test func hostSourceMarks() {
+        #expect(RouteTexts.host(status(host: "api2.cursor.sh", source: .system)) == "api2.cursor.sh")
+        #expect(RouteTexts.host(status(host: "github.com", source: .sni)) == "github.com (SNI)")
+        #expect(RouteTexts.host(status(host: "mc.yandex.ru", source: .dns)) == "mc.yandex.ru (DNS)")
+        #expect(RouteTexts.host(status(host: "x.example.net", source: .ptr)) == "x.example.net (PTR)")
+
+        let flow = status().flow
+        func row(dropped: Bool, recent: Bool) -> FlowStatus {
+            FlowStatus(id: "f", flow: flow, interface: "en0", key: nil, status: .leak(auto: false), ptrName: nil, dropped: dropped, recent: recent)
+        }
+        #expect(RouteTexts.mark(row(dropped: false, recent: false)) == nil)
+        #expect(RouteTexts.mark(row(dropped: false, recent: true)) == "недавнее")
+        #expect(RouteTexts.mark(row(dropped: true, recent: true)) == "сброшено")
+        #expect(RouteTexts.statusLine(row(dropped: true, recent: true)) == "мимо · сброшено")
+        #expect(RouteTexts.statusLine(row(dropped: false, recent: true)) == "мимо · недавнее")
+        #expect(RouteTexts.statusLine(row(dropped: false, recent: false)) == "мимо")
+    }
+
+    @Test func routeDroppedJournalText() {
+        let event = JournalEvent.routeDropped(target: "Cursor", host: "mc.yandex.ru", count: 7)
+        #expect(event.title == "Сброшено соединений мимо VPN: 7")
+        #expect(event.detail == "Cursor → mc.yandex.ru")
+    }
+
+    @Test func holdCaption() {
+        #expect(RouteTexts.holdCaption(.running) == nil)
+        for state: FilterLinkState in [.unavailable, .off, .needsApproval, .starting, .waitingForApp, .failed("x")] {
+            #expect(RouteTexts.holdCaption(state) == "появится, когда расширение работает", "\(state)")
+        }
+
+        // «Сбросить соединение» falls back to a warning only without a running extension.
+        #expect(RouteTexts.actionCaption(.drop, filter: .off) == "Без расширения работает как «Предупреждать»: соединение не сбрасывается, приходит уведомление.")
+        #expect(RouteTexts.actionCaption(.drop, filter: .running) == nil)
+        // A freeze that rests on dropped connections ends a minute after the last try.
+        #expect(RouteTexts.actionCaption(.block, filter: .running) == "Если фильтр сбросил соединение мимо VPN, заморозка снимается через минуту после последней попытки.")
+        #expect(RouteTexts.actionCaption(.block, filter: .off) == nil)
+        #expect(RouteTexts.actionCaption(.warn, filter: .running) == nil)
+        #expect(RouteTexts.actionCaption(.kill, filter: .off) == nil)
+    }
+
     @Test func remoteAndNetworkTexts() {
         #expect(RouteTexts.remote(status().flow) == "104.18.32.47:443")
         let v6 = Flow(pid: 1, proto: .udp, local: nil, localPort: 1, remote: IPAddress("2001:db8::1")!, remotePort: 443, host: nil, hostSource: nil)

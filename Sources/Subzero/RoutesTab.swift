@@ -12,22 +12,24 @@ struct RoutesTab: View {
                 Toggle(isOn: $engine.config.routeMonitor) {
                     row("Монитор маршрутов", "point.3.connected.trianglepath.dotted", .indigo)
                 }
+                FilterStatusRow(engine: engine)
                 Picker(selection: $engine.config.routeLeakAction) {
                     ForEach(RouteLeakAction.allCases, id: \.self) { Text(RouteTexts.action($0)).tag($0) }
                 } label: {
                     row("Если соединение идёт мимо VPN", "exclamationmark.triangle.fill", .orange)
                 }
-                if engine.config.routeLeakAction == .drop {
-                    caption(RouteTexts.dropWithoutExtension)
+                if let text = RouteTexts.actionCaption(engine.config.routeLeakAction, filter: engine.filterState) {
+                    caption(text)
                 }
-                // Holding a connection needs the network extension, which this build does not have.
-                Toggle(isOn: .constant(false)) {
+                // Holding a connection is the filter's job: off (and greyed) until it runs.
+                let holdCaption = RouteTexts.holdCaption(engine.filterState)
+                Toggle(isOn: holdCaption == nil ? $engine.config.routeHoldUntilKnown : .constant(false)) {
                     VStack(alignment: .leading, spacing: 2) {
                         row("Придерживать соединение до проверки пути", "hand.raised.fill", .blue)
-                        caption("нужно расширение").padding(.leading, 30)
+                        if let holdCaption { caption(holdCaption).padding(.leading, 30) }
                     }
                 }
-                .disabled(true)
+                .disabled(holdCaption != nil)
                 Picker(selection: $engine.config.routeProbeDepth) {
                     ForEach(2...6, id: \.self) { Text("\($0)").tag($0) }
                 } label: {
@@ -65,6 +67,61 @@ struct RoutesTab: View {
 
     private func caption(_ text: String) -> some View {
         Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// «Расширение: …»: the network extension's state, what the user should do about it, and its buttons.
+private struct FilterStatusRow: View {
+    let engine: GuardEngine
+    @State private var uninstalling = false
+
+    var body: some View {
+        let state = engine.filterState
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Label {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if case .failed = state {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.warning)
+                        }
+                        Text("Расширение: \(RouteTexts.filterState(state))")
+                            .foregroundStyle(color(state))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let url = RouteTexts.filterSettingsURL(state) {
+                        Button("Открыть настройки") { NSWorkspace.shared.open(url) }
+                            .controlSize(.small)
+                    }
+                }
+            } icon: {
+                IconTile(symbol: "puzzlepiece.extension.fill", color: .purple)
+            }
+            Spacer()
+            if RouteTexts.canEnableFilter(state) {
+                Button("Включить расширение") { engine.enableFilter() }
+                    .disabled(!engine.config.routeMonitor || state == .starting || uninstalling)
+                    .help(engine.config.routeMonitor ? "Активировать расширение и включить фильтр" : "Сначала включите монитор маршрутов")
+            }
+            if RouteTexts.canUninstallFilter(state) {
+                if uninstalling { ProgressView().controlSize(.small) }
+                Button("Удалить расширение") {
+                    uninstalling = true
+                    Task {
+                        await engine.uninstallFilter()
+                        uninstalling = false
+                    }
+                }
+                .disabled(uninstalling)
+            }
+        }
+    }
+
+    private func color(_ state: FilterLinkState) -> Color {
+        switch state {
+        case .running: Palette.running
+        case .notInApplications, .needsApproval, .needsFilterPermission, .disabledInSettings, .failed: Palette.warning
+        case .unavailable, .off, .starting, .waitingForApp: .secondary
+        }
     }
 }
 

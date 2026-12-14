@@ -1,3 +1,4 @@
+import Foundation
 import SubzeroCore
 import SubzeroEngine
 
@@ -41,6 +42,17 @@ enum RouteTexts {
             }
         }
         return f.ptrName.map { "\($0) (PTR)" } ?? ""
+    }
+
+    /// What the filter did with the connection: dropped it, or only saw it (it is not in the socket scan).
+    static func mark(_ f: FlowStatus) -> String? {
+        if f.dropped { return "сброшено" }
+        return f.recent ? "недавнее" : nil
+    }
+
+    /// `мимо · сброшено`: the status with the filter's mark.
+    static func statusLine(_ f: FlowStatus) -> String {
+        [status(f.status), mark(f)].compactMap { $0 }.joined(separator: " · ")
     }
 
     /// The name is only a reverse DNS hint (shown in gray): the owner of the address picks it.
@@ -97,6 +109,55 @@ enum RouteTexts {
 
     /// Without the network extension nothing can drop a connection.
     static let dropWithoutExtension = "Без расширения работает как «Предупреждать»: соединение не сбрасывается, приходит уведомление."
+
+    /// What the chosen reaction does that its name does not say, given the extension's state.
+    static func actionCaption(_ a: RouteLeakAction, filter: FilterLinkState) -> String? {
+        switch a {
+        case .drop: filter == .running ? nil : dropWithoutExtension
+        case .block: filter == .running ? "Если фильтр сбросил соединение мимо VPN, заморозка снимается через минуту после последней попытки." : nil
+        case .off, .warn, .kill: nil
+        }
+    }
+
+    /// Holding a connection until its path is known needs the running extension.
+    static func holdCaption(_ filter: FilterLinkState) -> String? {
+        filter == .running ? nil : "появится, когда расширение работает"
+    }
+
+    /// The «Расширение» row. A failure's reason is shown as is: it already says what to do.
+    static func filterState(_ s: FilterLinkState) -> String {
+        switch s {
+        case .unavailable: "нет в этой сборке (домены и сброс недоступны)"
+        case .off: "выключено"
+        case .notInApplications: "перенесите Subzero в Программы"
+        case .needsApproval: "одобрите в Системных настройках → Основные → Объекты входа и расширения"
+        case .needsFilterPermission: "разрешите фильтрацию контента"
+        case .disabledInSettings: "выключено в Системных настройках → Сеть → Фильтры"
+        case .starting: "запускается…"
+        case .running: "работает ✓"
+        case .waitingForApp: "ждёт Subzero"
+        case .failed(let message): message
+        }
+    }
+
+    /// The System Settings pane where the user fixes the state, for «Открыть настройки».
+    static func filterSettingsURL(_ s: FilterLinkState) -> URL? {
+        switch s {
+        case .needsApproval: URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        case .disabledInSettings: URL(string: "x-apple.systempreferences:com.apple.Network-Settings.extension")
+        default: nil
+        }
+    }
+
+    /// «Включить расширение»: whenever it is not already running and the build has it.
+    static func canEnableFilter(_ s: FilterLinkState) -> Bool {
+        s != .running && s != .unavailable
+    }
+
+    /// «Удалить расширение»: whenever the build has it.
+    static func canUninstallFilter(_ s: FilterLinkState) -> Bool {
+        s != .unavailable
+    }
 
     static func proxyClient(_ name: String) -> String {
         let client = name == ProxyClients.unnamed ? "VPN-клиента" : "VPN-клиента \(name)"

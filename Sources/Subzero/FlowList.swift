@@ -95,7 +95,7 @@ private struct FlowRow: View {
                         .truncationMode(.middle)
                         .textSelection(.enabled)
                     Spacer(minLength: 4)
-                    Text(RouteTexts.status(flow.status))
+                    Text(RouteTexts.statusLine(flow))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(flow.status.color)
                         .lineLimit(1)
