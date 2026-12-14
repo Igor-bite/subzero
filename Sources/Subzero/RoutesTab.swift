@@ -94,10 +94,12 @@ private struct NetworkPathsSection: View {
                         }
                     }
                     Spacer()
+                    // The IP check's own path takes its verdict: a label on it would mean nothing.
                     if path.isReference {
                         Badge(text: "эталон проверки IP", color: Palette.running, symbol: "checkmark")
+                    } else {
+                        PathLabelMenu(key: path.id, label: path.label, engine: engine, title: RouteTexts.label(path))
                     }
-                    PathLabelMenu(key: path.id, label: path.label, engine: engine, title: RouteTexts.label(path))
                 }
             }
             if engine.config.routeMonitor {
