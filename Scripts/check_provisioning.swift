@@ -17,21 +17,33 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
-@discardableResult
-func run(_ tool: String, _ arguments: [String]) -> Data {
+/// The tool's output, or why it failed.
+func attempt(_ tool: String, _ arguments: [String]) -> Result<Data, ToolError> {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: tool)
     process.arguments = arguments
     let out = Pipe()
     process.standardOutput = out
     process.standardError = FileHandle.nullDevice
-    do { try process.run() } catch { fail("cannot run \(tool): \(error)") }
+    do { try process.run() } catch { return .failure(ToolError(message: "cannot run \(tool): \(error)")) }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
     guard process.terminationStatus == 0 else {
-        fail("\(tool) \(arguments.joined(separator: " ")) exited with \(process.terminationStatus)")
+        return .failure(ToolError(
+            message: "\(tool) \(arguments.joined(separator: " ")) exited with \(process.terminationStatus)"))
     }
-    return data
+    return .success(data)
+}
+
+struct ToolError: Error {
+    let message: String
+}
+
+func run(_ tool: String, _ arguments: [String]) -> Data {
+    switch attempt(tool, arguments) {
+    case .success(let data): return data
+    case .failure(let error): fail(error.message)
+    }
 }
 
 func plist(_ data: Data, _ what: String) -> [String: Any] {
@@ -74,12 +86,18 @@ if let expires = profile["ExpirationDate"] as? Date, expires < Date() {
     problems.append("profile expired on \(expires)")
 }
 
-// The signing certificate must be one of the profile's.
-let certificates = FileManager.default.temporaryDirectory.appending(path: "check-provisioning-\(UUID().uuidString)")
-try? FileManager.default.createDirectory(at: certificates, withIntermediateDirectories: true)
-defer { try? FileManager.default.removeItem(at: certificates) }
-run("/usr/bin/codesign", ["-d", "--extract-certificates=\(certificates.path)/cert", bundle.path])
-let leaf = try? Data(contentsOf: certificates.appending(path: "cert0"))
+// The signing certificate must be one of the profile's. The temporary folder is gone before
+// anything can exit (`fail` calls exit, which skips `defer`).
+func signingCertificate() -> Data? {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "check-provisioning-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let extracted = attempt("/usr/bin/codesign", ["-d", "--extract-certificates=\(folder.path)/cert", bundle.path])
+    let leaf = try? Data(contentsOf: folder.appending(path: "cert0"))
+    try? FileManager.default.removeItem(at: folder)
+    if case .failure(let error) = extracted { fail(error.message) }
+    return leaf
+}
+let leaf = signingCertificate()
 let listed = profile["DeveloperCertificates"] as? [Data] ?? []
 if leaf == nil || !listed.contains(leaf!) {
     problems.append("the signing certificate is not in the profile")

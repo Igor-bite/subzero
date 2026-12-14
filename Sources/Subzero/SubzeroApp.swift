@@ -4,7 +4,7 @@ import SubzeroEngine
 import SubzeroSystem
 import SwiftUI
 
-/// Entry point. `--deactivate-filter` (the Homebrew cask's uninstall step) removes the
+/// Entry point. `--deactivate-filter` (the Homebrew cask's zap step) removes the
 /// network filter and exits before anything else starts: no UI, no engine, nothing frozen or thawed.
 @main
 enum SubzeroMain {

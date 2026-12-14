@@ -23,8 +23,8 @@ APP_PRODUCT=Subzero
 FILTER_PRODUCT=SubzeroFilter
 # Network Extension (content filter), a system extension in
 # Contents/Library/SystemExtensions. Embedded only in a signed build with both
-# provisioning profiles (Developer ID profiles for BUNDLE_ID and FILTER_BUNDLE_ID with
-# the System Extension and Network Extension capabilities and an app group TEAM_ID.*).
+# provisioning profiles (Developer ID): BUNDLE_ID with System Extension, Network
+# Extensions and App Groups (TEAM_ID.*); FILTER_BUNDLE_ID with Network Extensions and App Groups.
 APP_PROFILE=${APP_PROFILE:-}
 FILTER_PROFILE=${FILTER_PROFILE:-}
 FILTER_BUNDLE_ID=${FILTER_BUNDLE_ID:-${BUNDLE_ID}.filter}

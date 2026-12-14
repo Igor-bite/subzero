@@ -239,7 +239,7 @@ public enum FilterActivation {
         }
     }
 
-    /// `Subzero --deactivate-filter` (the cask's uninstall step): no UI, no engine. A build
+    /// `Subzero --deactivate-filter` (the cask's zap step): no UI, no engine. A build
     /// without the extension has nothing to remove and succeeds; outside /Applications only
     /// the configuration is removed (the system would refuse the deactivation request).
     @MainActor

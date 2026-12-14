@@ -20,13 +20,20 @@ cask "@TOKEN@" do
 
   # Not in `uninstall`: Homebrew runs those directives on upgrade too, and the network filter
   # would need approving again after every `brew upgrade`. Plain uninstall leaves the extension
-  # registered but inactive: with no Subzero it lets all traffic through.
+  # enabled, but with no Subzero it drops nothing and lets all traffic through (unless Subzero
+  # was killed instead of quitting: then, until a restart, a stopping reaction may still drop
+  # connections of protected apps).
   # `@APP_NAME@ --deactivate-filter` removes the extension and the filter configuration and
   # exits; it may ask for an administrator password. Homebrew runs it after `quit` and before
-  # the app is removed. Not fatal: a build without the filter has nothing to remove.
+  # the app is removed. Wrapped in sh: with the app already gone Homebrew would fail the whole
+  # zap ("uninstall script does not exist"); a failed removal is not fatal either.
   zap script: {
-        executable:   "#{appdir}/@APP_NAME@.app/Contents/MacOS/@APP_NAME@",
-        args:         ["--deactivate-filter"],
+        executable:   "/bin/sh",
+        args:         [
+          "-c",
+          '[ -x "$0" ] && "$0" --deactivate-filter; exit 0',
+          "#{appdir}/@APP_NAME@.app/Contents/MacOS/@APP_NAME@",
+        ],
         must_succeed: false,
       },
       trash:  [
