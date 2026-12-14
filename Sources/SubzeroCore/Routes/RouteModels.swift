@@ -38,6 +38,24 @@ public struct NetInterface: Hashable, Sendable {
     }
 }
 
+/// Identity of the network we are attached to: the default gateway and its MAC.
+public struct NetworkKey: Hashable, Codable, Sendable {
+    public let gateway: String?
+    public let gatewayMAC: String?
+
+    public init(gateway: String?, gatewayMAC: String?) {
+        self.gateway = gateway
+        self.gatewayMAC = gatewayMAC
+    }
+
+    /// `gw:<ip>@<mac>`, `gw:<ip>` when the MAC is unknown, `none` without a gateway.
+    public var id: String {
+        guard let gateway else { return "none" }
+        guard let mac = gatewayMAC else { return "gw:" + gateway }
+        return "gw:\(gateway)@\(mac.lowercased())"
+    }
+}
+
 public enum FlowProtocol: String, Codable, Sendable {
     case tcp
     case udp
