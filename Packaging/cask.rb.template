@@ -16,7 +16,16 @@ cask "@TOKEN@" do
 
   app "@APP_NAME@.app"
 
-  uninstall quit: "@BUNDLE_ID@"
+  # `@APP_NAME@ --deactivate-filter` removes the network filter (system extension and its
+  # configuration) and exits; it may ask for an administrator password. Homebrew runs it
+  # after `quit`, so the running app cannot turn the filter back on. Not fatal: a build
+  # without the filter has nothing to remove.
+  uninstall script: {
+              executable:   "#{appdir}/@APP_NAME@.app/Contents/MacOS/@APP_NAME@",
+              args:         ["--deactivate-filter"],
+              must_succeed: false,
+            },
+            quit:   "@BUNDLE_ID@"
 
   zap trash: [
     "~/Library/Application Support/@APP_NAME@",

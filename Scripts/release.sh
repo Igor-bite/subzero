@@ -12,6 +12,14 @@
 #                   xcrun notarytool store-credentials <profile> \
 #                     --apple-id <id> --team-id <TEAMID> --password <app-specific-password>
 #                   Empty -> notarization is skipped.
+#   APP_PROFILE     Developer ID provisioning profile of the app (BUNDLE_ID) with the
+#                   System Extension and Network Extension capabilities.
+#   FILTER_PROFILE  Developer ID provisioning profile of the network filter (FILTER_BUNDLE_ID).
+#                   Both set (and APP_IDENTITY) -> the network filter system extension is
+#                   embedded and notarized with the app; otherwise the release has none.
+#   BUNDLE_ID       App bundle id (default: com.klyuzhevigor.subzero).
+#   FILTER_BUNDLE_ID  Filter bundle id (default: ${BUNDLE_ID}.filter).
+#   TEAM_ID         Team of the profiles (default: the "(TEAMID)" in APP_IDENTITY).
 #   GITHUB_REPO     owner/name of the app repository (default: from git remote "origin").
 #   ARCHES          Architectures to build (default: "arm64 x86_64").
 #   BUILD_NUMBER    CFBundleVersion (default: number of git commits).
@@ -51,6 +59,10 @@ cd "$ROOT"
 
 APP_NAME=${APP_NAME:-Subzero}
 BUNDLE_ID=${BUNDLE_ID:-com.klyuzhevigor.subzero}
+FILTER_BUNDLE_ID=${FILTER_BUNDLE_ID:-${BUNDLE_ID}.filter}
+APP_PROFILE=${APP_PROFILE:-}
+FILTER_PROFILE=${FILTER_PROFILE:-}
+TEAM_ID=${TEAM_ID:-}
 CASK_TOKEN=$(tr '[:upper:]' '[:lower:]' <<<"$APP_NAME")
 APP_IDENTITY=${APP_IDENTITY:-}
 NOTARY_PROFILE=${NOTARY_PROFILE:-}
@@ -93,6 +105,17 @@ else
   warn "APP_IDENTITY is empty: ad-hoc signature, the build is for local testing only"
 fi
 
+NETWORK_EXTENSION=0
+if [[ -n "$APP_PROFILE" || -n "$FILTER_PROFILE" ]]; then
+  [[ -n "$APP_PROFILE" && -n "$FILTER_PROFILE" ]] || die "set both APP_PROFILE and FILTER_PROFILE (or neither)"
+  [[ $SIGNED -eq 1 ]] || die "APP_PROFILE/FILTER_PROFILE require APP_IDENTITY"
+fi
+if [[ -n "$APP_PROFILE" && -n "$FILTER_PROFILE" && $SIGNED -eq 1 ]]; then
+  NETWORK_EXTENSION=1
+elif [[ $SIGNED -eq 1 ]]; then
+  warn "APP_PROFILE/FILTER_PROFILE not set: the release has no network extension (no domains, dropping or holding)"
+fi
+
 if [[ -n "$NOTARY_PROFILE" && $SIGNED -eq 0 ]]; then
   die "NOTARY_PROFILE requires APP_IDENTITY"
 fi
@@ -119,11 +142,22 @@ BUILD_NUMBER="$BUILD_NUMBER" \
 APP_IDENTITY="$APP_IDENTITY" \
 APP_NAME="$APP_NAME" \
 BUNDLE_ID="$BUNDLE_ID" \
+FILTER_BUNDLE_ID="$FILTER_BUNDLE_ID" \
+APP_PROFILE="$APP_PROFILE" \
+FILTER_PROFILE="$FILTER_PROFILE" \
+TEAM_ID="$TEAM_ID" \
   "$ROOT/Scripts/package_app.sh" release
 
 log "Verifying signature"
 codesign --verify --deep --strict --verbose=2 "$APP"
 lipo -archs "$APP/Contents/MacOS/$APP_NAME"
+# The extension sits inside the app, so the zip notarized below carries it too.
+FILTER_SYSEXT="$APP/Contents/Library/SystemExtensions/${FILTER_BUNDLE_ID}.systemextension"
+if [[ $NETWORK_EXTENSION -eq 1 ]]; then
+  [[ -d "$FILTER_SYSEXT" ]] || die "the network extension is missing from ${APP_NAME}.app"
+  codesign --verify --strict --verbose=2 "$FILTER_SYSEXT"
+  lipo -archs "$FILTER_SYSEXT/Contents/MacOS/${FILTER_BUNDLE_ID}"
+fi
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
@@ -219,6 +253,7 @@ Done.
   Cask:       ${CASK}
   Signed:     $([[ $SIGNED -eq 1 ]] && echo "Developer ID" || echo "ad-hoc (NOT for distribution)")
   Notarized:  $([[ $NOTARIZED -eq 1 ]] && echo yes || echo no)
+  Filter:     $([[ $NETWORK_EXTENSION -eq 1 ]] && echo "embedded (${FILTER_BUNDLE_ID})" || echo "not embedded")
 EOF
 
 if [[ $PUBLISH -eq 0 && $NOTARIZED -eq 1 ]]; then
