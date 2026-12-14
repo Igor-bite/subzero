@@ -19,7 +19,8 @@ enum Clock {
     }
 }
 
-private struct UncheckedBox<Value>: @unchecked Sendable {
+/// Carries a value the compiler cannot prove Sendable across a queue hop.
+struct UncheckedBox<Value>: @unchecked Sendable {
     let value: Value
     init(_ value: Value) { self.value = value }
 }
@@ -63,6 +64,8 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
     private static let holdTimeout: TimeInterval = 5
     private static let maxHeld = 256
     private static let maxPendingEvents = 1000
+    /// Beyond this many flows awaiting their peek, new flows are not peeked.
+    private static let maxPeeks = 4096
     /// A peeked flow whose data never came is forgotten after this long.
     private static let peekLifetime: TimeInterval = 60
 
@@ -206,9 +209,11 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         }
         let now = Clock.awake()
 
-        // The system resolver: read its answers for the DNS cache, never stop it.
-        if remote.port == 53, attribution.path(of: process, now: now) == Self.resolverPath {
-            return dnsPeek(socket, overTCP: proto == .tcp, now: now)
+        // The system resolver: read its answers for the DNS cache, never stop it. Only while
+        // protection is on: nobody asks for domains otherwise.
+        if remote.port == 53, snapshot?.enabled == true,
+           attribution.path(of: process, now: now) == Self.resolverPath {
+            return dnsPeek(socket.identifier, overTCP: proto == .tcp, now: now)
         }
 
         guard let snapshot, snapshot.enabled,
@@ -238,7 +243,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         case .allow(let status?):
             record(flow, rule: rule, interface: interfaceName, status: status, verdict: .allow, held: false)
             log.debug("allow \(flow.remote.description, privacy: .public):\(flow.remotePort) pid \(flow.pid) \(String(describing: status), privacy: .public)")
-            return allowVerdict(socket, flow: flow, now: now)
+            return allowVerdict(socket.identifier, flow: flow, now: now)
         case .drop(let status):
             record(flow, rule: rule, interface: interfaceName, status: status, verdict: .drop, held: false)
             log.info("drop \(flow.remote.description, privacy: .public):\(flow.remotePort) pid \(flow.pid) via \(interfaceName ?? "?", privacy: .public): \(String(describing: status), privacy: .public)")
@@ -246,7 +251,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         case .hold(let request):
             guard let service, service.hasClient, heldFlows.count < Self.maxHeld else {
                 record(flow, rule: rule, interface: interfaceName, status: .checking, verdict: .allow, held: false)
-                return allowVerdict(socket, flow: flow, now: now)
+                return allowVerdict(socket.identifier, flow: flow, now: now)
             }
             let asked = heldFlows.values.contains { $0.request == request }
             let token = UUID()
@@ -262,22 +267,24 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
 
     /// Let a protected flow through, peeking at what tells its domain: the TLS ClientHello
     /// of HTTPS, the answers of its own DNS queries.
-    private func allowVerdict(_ socket: NEFilterSocketFlow, flow: Flow, now: TimeInterval) -> NEFilterNewFlowVerdict {
+    private func allowVerdict(_ id: UUID, flow: Flow, now: TimeInterval) -> NEFilterNewFlowVerdict {
+        guard peeks.count < Self.maxPeeks else { return .allow() }
         if flow.proto == .tcp, flow.remotePort == 443 {
-            peeks[socket.identifier] = .sni(
+            peeks[id] = .sni(
                 pid: flow.pid, remote: Endpoint(address: flow.remote, port: flow.remotePort), at: now)
             return .filterDataVerdict(
                 withFilterInbound: false, peekInboundBytes: 0, filterOutbound: true,
                 peekOutboundBytes: Self.sniPeekBytes)
         }
         if flow.remotePort == 53 {
-            return dnsPeek(socket, overTCP: flow.proto == .tcp, now: now)
+            return dnsPeek(id, overTCP: flow.proto == .tcp, now: now)
         }
         return .allow()
     }
 
-    private func dnsPeek(_ socket: NEFilterSocketFlow, overTCP: Bool, now: TimeInterval) -> NEFilterNewFlowVerdict {
-        peeks[socket.identifier] = .dns(overTCP: overTCP, at: now)
+    private func dnsPeek(_ id: UUID, overTCP: Bool, now: TimeInterval) -> NEFilterNewFlowVerdict {
+        guard peeks.count < Self.maxPeeks else { return .allow() }
+        peeks[id] = .dns(overTCP: overTCP, at: now)
         return .filterDataVerdict(
             withFilterInbound: true, peekInboundBytes: Self.dnsPeekBytes, filterOutbound: false,
             peekOutboundBytes: 0)
@@ -309,7 +316,10 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
 
     private func finish(_ token: UUID, status: RouteStatus?, verdict: FilterVerdict) {
         guard let entry = heldFlows.removeValue(forKey: token) else { return }
-        resumeFlow(entry.flow, with: verdict == .drop ? NEFilterNewFlowVerdict.drop() : NEFilterNewFlowVerdict.allow())
+        // Let through as a flow allowed at once would be, peeks included (SNI of HTTPS).
+        let resumed = verdict == .drop
+            ? NEFilterNewFlowVerdict.drop() : allowVerdict(entry.flow.identifier, flow: entry.info, now: Clock.awake())
+        resumeFlow(entry.flow, with: resumed)
         if let status {
             record(entry.info, rule: entry.rule, interface: entry.interfaceName, status: status, verdict: verdict, held: true)
         }
@@ -324,10 +334,10 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
 
     // MARK: From the app (queue)
 
-    func received(snapshot data: Data) {
+    func received(snapshot next: FilterSnapshot?, size: Int) {
         heartbeat.beat()
-        guard let next = FilterWire.decode(FilterSnapshot.self, from: data) else {
-            log.error("snapshot unreadable (\(data.count) bytes), kept the previous one")
+        guard let next else {
+            log.error("snapshot unreadable (\(size) bytes), kept the previous one")
             return
         }
         guard next.version <= FilterSnapshot.currentVersion else {
@@ -339,7 +349,12 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         }
         let previous = snapshot
         snapshot = next
-        if previous?.rules != next.rules || previous?.targets != next.targets { attribution.reset() }
+        if previous?.rules != next.rules {
+            attribution.reset()
+        } else if previous?.targets != next.targets {
+            // A new target pid may now be an ancestor; positive answers still hold.
+            attribution.forgetUnmatched()
+        }
         if previous?.enabled != next.enabled || previous?.action != next.action || previous?.hold != next.hold
             || previous?.rules != next.rules || previous?.networkID != next.networkID {
             log.info("snapshot \(next.sequence): enabled \(next.enabled), action \(next.action.rawValue, privacy: .public), hold \(next.hold), rules \(next.rules.count), targets \(next.targets.count), references \(next.context.references.count), fingerprints \(next.fingerprints.count)")
@@ -348,10 +363,10 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         for request in Set(heldFlows.values.map(\.request)) { recheck(request, final: false) }
     }
 
-    func received(probeResult data: Data) {
+    func received(probeResult result: ProbeResult?, size: Int) {
         heartbeat.beat()
-        guard let result = FilterWire.decode(ProbeResult.self, from: data) else {
-            log.error("probe result unreadable (\(data.count) bytes)")
+        guard let result else {
+            log.error("probe result unreadable (\(size) bytes)")
             return
         }
         let key = FingerprintKey(interface: result.request.interface, address: result.request.address)
@@ -360,8 +375,13 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
     }
 
     func clientChanged(connected: Bool) {
-        // Nobody answers probes any more: a held flow would only wait out its timeout.
-        if !connected { releaseAllHeld() }
+        if connected {
+            // A new app instance has not seen the requests the flows are waiting for.
+            for request in Set(heldFlows.values.map(\.request)) { service?.send(probe: request) }
+        } else {
+            // Nobody answers probes any more: a held flow would only wait out its timeout.
+            releaseAllHeld()
+        }
     }
 
     // MARK: Timer (queue)

@@ -134,14 +134,6 @@ import SubzeroCore
         #expect(flow.local.map(\.isV4) ?? true)
     }
 
-    @Test func mappedAddressesNormalizeToIPv4() {
-        #expect(SocketScanner.normalized(ip("::ffff:192.0.2.7")) == ip("192.0.2.7"))
-        #expect(SocketScanner.normalized(ip("::ffff:192.0.2.7")).isV4)
-        #expect(SocketScanner.normalized(ip("2001:db8::1")) == ip("2001:db8::1"))
-        #expect(SocketScanner.normalized(ip("::1")) == ip("::1"))
-        #expect(SocketScanner.normalized(ip("10.0.0.1")) == ip("10.0.0.1"))
-    }
-
     @Test func flowsForMissingProcessAreEmpty() async {
         #expect(await SocketScanner().flows(for: [Int32.max]).isEmpty)
         #expect(await SocketScanner().flows(for: []).isEmpty)

@@ -21,8 +21,8 @@ struct ProcessIdentity: Hashable {
 }
 
 /// Which protected program (rule) a process belongs to. Not thread-safe: used on the
-/// provider's serial queue. Answers are cached per process for 30 s and forgotten whenever
-/// the app's rules or targets change.
+/// provider's serial queue. Answers are cached per process for 30 s; a change of rules
+/// forgets them all, a change of the app's pid list only the negative ones.
 final class ProcessAttribution {
     private static let cacheLifetime: TimeInterval = 30
     private static let maxParentSteps = 64
@@ -31,8 +31,15 @@ final class ProcessAttribution {
     private var cache: [ProcessIdentity: (rule: UUID?, at: TimeInterval)] = [:]
     private var paths: [ProcessIdentity: (path: String?, at: TimeInterval)] = [:]
 
+    /// The rules changed: every answer may be wrong now.
     func reset() {
         cache.removeAll(keepingCapacity: true)
+    }
+
+    /// Only the app's pid list changed: a process found unprotected may now descend from a
+    /// listed pid, while a found rule stays right.
+    func forgetUnmatched() {
+        cache = cache.filter { $0.value.rule != nil }
     }
 
     /// The executable path, cached like rules (it never changes for a pid version).

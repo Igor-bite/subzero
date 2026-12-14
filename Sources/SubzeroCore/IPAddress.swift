@@ -30,6 +30,13 @@ public struct IPAddress: Hashable, Sendable, Comparable, CustomStringConvertible
 
     public var isV4: Bool { bytes.count == 4 }
 
+    /// `::ffff:a.b.c.d` (a dual-stack socket talking IPv4) as `a.b.c.d`; anything else as is.
+    public var unmapped: IPAddress {
+        guard bytes.count == 16, bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff
+        else { return self }
+        return IPAddress(bytes: Array(bytes[12..<16])) ?? self
+    }
+
     public var description: String {
         var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         let family = isV4 ? AF_INET : AF_INET6

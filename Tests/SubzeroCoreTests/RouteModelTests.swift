@@ -3,6 +3,20 @@ import Testing
 @testable import SubzeroCore
 
 struct RouteModelTests {
+    @Test func mappedAddressesUnmapToIPv4() throws {
+        func ip(_ text: String) throws -> IPAddress { try #require(IPAddress(text)) }
+        #expect(try ip("::ffff:192.0.2.7").unmapped == ip("192.0.2.7"))
+        #expect(try ip("::ffff:192.0.2.7").unmapped.isV4)
+        #expect(try ip("::ffff:0.0.0.0").unmapped.bytes == [0, 0, 0, 0])
+        #expect(try ip("2001:db8::1").unmapped == ip("2001:db8::1"))
+        #expect(try ip("::1").unmapped == ip("::1"))
+        #expect(try ip("::").unmapped == ip("::"))
+        #expect(try ip("10.0.0.1").unmapped == ip("10.0.0.1"))
+        // IPv4-compatible (deprecated, no ffff) and NAT64 are not mapped addresses.
+        #expect(try ip("::c000:207").unmapped == ip("::c000:207"))
+        #expect(try ip("64:ff9b::c000:207").unmapped == ip("64:ff9b::c000:207"))
+    }
+
     @Test func interfaceKindByName() {
         for name in ["utun10", "ipsec0", "ppp0", "tun3", "tap1"] {
             #expect(InterfaceKind.of(name: name) == .tunnel, "\(name)")

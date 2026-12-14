@@ -91,17 +91,9 @@ public struct SocketScanner: Sendable {
         var raw = raw
         let bytes = withUnsafeBytes(of: &raw) { Array($0) }
         let significant = v4 ? Array(bytes[12..<16]) : bytes
-        guard significant.contains(where: { $0 != 0 }), let ip = IPAddress(bytes: significant) else { return nil }
-        return normalized(ip)
-    }
-
-    /// `::ffff:a.b.c.d` (a dual-stack socket talking IPv4) becomes `a.b.c.d`.
-    static func normalized(_ ip: IPAddress) -> IPAddress {
-        guard ip.bytes.count == 16,
-              ip.bytes[0..<10].allSatisfy({ $0 == 0 }),
-              ip.bytes[10] == 0xff, ip.bytes[11] == 0xff
-        else { return ip }
-        return IPAddress(bytes: Array(ip.bytes[12..<16])) ?? ip
+        // Unmapped first: `::ffff:0.0.0.0` is unspecified too.
+        guard let ip = IPAddress(bytes: significant)?.unmapped, ip.bytes.contains(where: { $0 != 0 }) else { return nil }
+        return ip
     }
 }
 

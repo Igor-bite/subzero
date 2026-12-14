@@ -23,7 +23,11 @@ struct Endpoint {
         case .ipv6(let address): bytes = address.rawValue
         default: return nil
         }
-        guard bytes.contains(where: { $0 != 0 }), let address = SubzeroCore.IPAddress(bytes: [UInt8](bytes))
+        // A dual-stack socket talking IPv4 reports `::ffff:a.b.c.d`: the rest of Subzero (routes,
+        // fingerprints, libproc flows) knows it as `a.b.c.d`. Unmapped first, so `::ffff:0.0.0.0`
+        // counts as unspecified too.
+        guard let address = SubzeroCore.IPAddress(bytes: [UInt8](bytes))?.unmapped,
+              address.bytes.contains(where: { $0 != 0 })
         else { return nil }
         self.address = address
         self.port = port.rawValue

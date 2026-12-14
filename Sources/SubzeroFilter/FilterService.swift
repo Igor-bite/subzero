@@ -2,23 +2,39 @@ import Foundation
 import Security
 import SubzeroCore
 
-/// What the XPC service hands to the provider. Called on the provider's queue.
+/// What the XPC service hands to the provider. Called on the provider's queue. Messages
+/// arrive decoded (nil when they did not read): every one of them is the app's heartbeat.
 protocol FilterServiceHandler: AnyObject {
-    func received(snapshot: Data)
-    func received(probeResult: Data)
+    func received(snapshot: FilterSnapshot?, size: Int)
+    func received(probeResult: ProbeResult?, size: Int)
     func clientChanged(connected: Bool)
 }
 
-/// The Mach-service listener the app connects to. One client at a time: a new connection
-/// replaces the old one. Only processes signed by the extension's own team are accepted.
+/// The Mach-service listener the app connects to. Only processes signed by the extension's
+/// own team get through: the system checks the requirement on each incoming message, so a
+/// new connection is only a candidate until its first message arrives. Then it becomes the
+/// one client and replaces the previous one. A peer that connects and stays silent never
+/// receives anything and never displaces the app.
 /// State lives on the provider's serial queue; nothing here blocks an NE callback.
 final class FilterService: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    private static let maxCandidates = 8
+
+    private struct Peer {
+        let connection: NSXPCConnection
+        let proxy: (any SubzeroFilterClientXPC)?
+    }
+
     private let queue: DispatchQueue
+    /// JSON encoding of outgoing batches, off the verdict queue.
+    private let outbox = DispatchQueue(label: "subzero.filter.outbox", qos: .utility)
     private weak var handler: (any FilterServiceHandler)?
     private var listener: NSXPCListener?
-    /// The connected app (queue only).
-    private var connection: NSXPCConnection?
-    private var client: (any SubzeroFilterClientXPC)?
+    /// Connections not yet proven by a message (queue only).
+    /// Keyed by a serial number, never reused (unlike an object address).
+    private var candidates: [UInt64: Peer] = [:]
+    private var accepted: UInt64 = 0
+    /// The app (queue only).
+    private var current: (id: UInt64, peer: Peer)?
     /// `anchor apple generic and certificate leaf[subject.OU] = "<team>"`, nil when the
     /// extension is not team-signed: then every connection is refused.
     private let peerRequirement: String?
@@ -52,28 +68,32 @@ final class FilterService: NSObject, NSXPCListenerDelegate, @unchecked Sendable 
     func stop() {
         listener?.invalidate()
         listener = nil
-        connection?.invalidate()
-        connection = nil
-        client = nil
+        for peer in candidates.values { peer.connection.invalidate() }
+        candidates.removeAll()
+        current?.peer.connection.invalidate()
+        current = nil
     }
 
     /// Queue only.
-    var hasClient: Bool { client != nil }
+    var hasClient: Bool { current?.peer.proxy != nil }
 
-    /// Queue only. One-way messages: they never wait for the app.
+    /// Queue only. One-way messages, encoded off the queue: they never wait for the app.
     func send(flowEvents: [FilterFlowEvent]) {
-        guard let client, !flowEvents.isEmpty, let data = FilterWire.encode(flowEvents) else { return }
-        client.flowEvents(data)
+        guard !flowEvents.isEmpty, let proxy = current?.peer.proxy else { return }
+        let client = UncheckedBox(proxy)
+        outbox.async { FilterWire.encode(flowEvents).map(client.value.flowEvents) }
     }
 
     func send(hostEvents: [FilterHostEvent]) {
-        guard let client, !hostEvents.isEmpty, let data = FilterWire.encode(hostEvents) else { return }
-        client.hostEvents(data)
+        guard !hostEvents.isEmpty, let proxy = current?.peer.proxy else { return }
+        let client = UncheckedBox(proxy)
+        outbox.async { FilterWire.encode(hostEvents).map(client.value.hostEvents) }
     }
 
     func send(probe request: ProbeRequest) {
-        guard let client, let data = FilterWire.encode(request) else { return }
-        client.probeRequest(data)
+        guard let proxy = current?.peer.proxy else { return }
+        let client = UncheckedBox(proxy)
+        outbox.async { FilterWire.encode(request).map(client.value.probeRequest) }
     }
 
     // MARK: NSXPCListenerDelegate
@@ -83,43 +103,60 @@ final class FilterService: NSObject, NSXPCListenerDelegate, @unchecked Sendable 
             log.error("refused XPC connection from pid \(connection.processIdentifier): no team to check against")
             return false
         }
-        // Checked by the system on every message; a peer that does not satisfy it is invalidated.
+        // The listener's own queue: waiting for ours is safe (ours never waits for it).
+        let id: UInt64 = queue.sync {
+            accepted &+= 1
+            return accepted
+        }
+        // Checked by the system on every incoming message; a peer that fails it is invalidated
+        // before the message is delivered.
         connection.setCodeSigningRequirement(peerRequirement)
         connection.exportedInterface = NSXPCInterface(with: SubzeroFilterXPC.self)
-        connection.exportedObject = Inbox(service: self)
+        connection.exportedObject = Inbox(service: self, connection: id)
         connection.remoteObjectInterface = NSXPCInterface(with: SubzeroFilterClientXPC.self)
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
             log.error("XPC send failed: \(error.localizedDescription, privacy: .public)")
         } as? any SubzeroFilterClientXPC
-        let id = ObjectIdentifier(connection)
         connection.invalidationHandler = { [weak self] in
             guard let self else { return }
             self.queue.async { self.dropped(id) }
         }
-        connection.resume()
 
-        // The listener's own queue: waiting for ours is safe (ours never waits for it).
         queue.sync {
-            let previous = self.connection
-            self.connection = connection
-            client = proxy
-            previous?.invalidate()
-            log.info("app connected (pid \(connection.processIdentifier))")
-            handler?.clientChanged(connected: proxy != nil)
+            // Silent peers cannot pile up: the oldest candidate makes room.
+            if candidates.count >= Self.maxCandidates, let oldest = candidates.keys.min() {
+                candidates.removeValue(forKey: oldest)?.connection.invalidate()
+            }
+            candidates[id] = Peer(connection: connection, proxy: proxy)
         }
+        connection.resume()
         return true
     }
 
-    private func dropped(_ id: ObjectIdentifier) {
-        guard let connection, ObjectIdentifier(connection) == id else { return }
-        self.connection = nil
-        client = nil
+    /// Queue only. The first message from a candidate proves it: it becomes the client.
+    private func promote(_ id: UInt64) {
+        guard current?.id != id, let peer = candidates.removeValue(forKey: id) else { return }
+        let previous = current
+        current = (id, peer)
+        previous?.peer.connection.invalidate()
+        log.info("app connected (pid \(peer.connection.processIdentifier))")
+        handler?.clientChanged(connected: peer.proxy != nil)
+    }
+
+    /// Queue only. A candidate that goes away changes nothing.
+    private func dropped(_ id: UInt64) {
+        candidates[id] = nil
+        guard current?.id == id else { return }
+        current = nil
         log.info("app disconnected")
         handler?.clientChanged(connected: false)
     }
 
-    fileprivate func deliver(_ body: @escaping @Sendable (any FilterServiceHandler) -> Void) {
+    fileprivate func received(from id: UInt64, _ body: @escaping @Sendable (any FilterServiceHandler) -> Void) {
         queue.async { [self] in
+            // From a connection that is neither the client nor a candidate (replaced, evicted, stopped): dropped.
+            if current?.id != id, candidates[id] == nil { return }
+            promote(id)
             if let handler { body(handler) }
         }
     }
@@ -148,20 +185,27 @@ final class FilterService: NSObject, NSXPCListenerDelegate, @unchecked Sendable 
     }
 }
 
-/// The object the app calls. Every message, even one that does not decode, counts as the
-/// app's heartbeat, so it is handed on as raw data.
+/// The object the app calls, one per connection. Messages are decoded here, on the XPC
+/// queue, so the verdict queue never waits on JSON. Every message, even one that does not
+/// decode, counts as the app's heartbeat.
 private final class Inbox: NSObject, SubzeroFilterXPC, @unchecked Sendable {
     private weak var service: FilterService?
+    private let connection: UInt64
 
-    init(service: FilterService) {
+    init(service: FilterService, connection: UInt64) {
         self.service = service
+        self.connection = connection
     }
 
     func update(_ snapshot: Data) {
-        service?.deliver { $0.received(snapshot: snapshot) }
+        let decoded = FilterWire.decode(FilterSnapshot.self, from: snapshot)
+        let size = snapshot.count
+        service?.received(from: connection) { $0.received(snapshot: decoded, size: size) }
     }
 
     func probeResult(_ result: Data) {
-        service?.deliver { $0.received(probeResult: result) }
+        let decoded = FilterWire.decode(ProbeResult.self, from: result)
+        let size = result.count
+        service?.received(from: connection) { $0.received(probeResult: decoded, size: size) }
     }
 }
