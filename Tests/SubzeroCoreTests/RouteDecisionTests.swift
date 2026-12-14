@@ -121,9 +121,23 @@ import Testing
             context: context(referenceAllowed: false, labels: [PathKey(interface: en0.key, fingerprint: directPath): .direct]))
         #expect(blocked == .referenceBlocked)
         #expect(
-            status(target, on: en0, fingerprint: .unknown, context: context(references: [])) == .referenceBlocked)
+            status(target, on: en0, fingerprint: .unknown, context: context(references: [], referenceAllowed: false))
+                == .referenceBlocked)
         for action in RouteLeakAction.allCases {
             #expect(routeReaction(blocked, action: action, canDrop: true) == .none)
+        }
+    }
+
+    /// The IP check passed, the reference is still being built: the path is being checked, not failed.
+    @Test func noReferenceYetIsChecking() {
+        let target = flow(to: "85.2.2.2")
+        let direct = PathKey(interface: en0.key, fingerprint: directPath)
+        for fingerprint in [FingerprintState.unknown, .failed, .known(directPath)] {
+            let checking = status(target, on: en0, fingerprint: fingerprint, context: context(references: [], labels: [direct: .direct]))
+            #expect(checking == .checking)
+            for action in RouteLeakAction.allCases {
+                #expect(routeReaction(checking, action: action, canDrop: true) == .none)
+            }
         }
     }
 

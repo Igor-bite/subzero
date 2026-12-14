@@ -505,13 +505,14 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(rig.engine.networkKey == networkB)
 
     // The probe started in network A ends now: its answer must not land in network B.
+    // Network B's own probe (the IP check passed, its reference is being built) waits meanwhile.
     prober.release(0)
-    await until { rig.engine.routes.probesInFlight == 0 }
-    #expect(rig.engine.routes.probesInFlight == 0)
+    await until { prober.calls == 2 && rig.engine.routes.probesInFlight == 1 }
+    #expect(rig.engine.routes.probesInFlight == 1)
     #expect(rig.status(9001, remote)?.key == nil)
+    #expect(rig.status(9001, remote)?.status == .checking)
 
     await rig.engine.checkNow()
-    await until { prober.calls == 2 }
     prober.release(1)
     await rig.engine.settleRoutes()
     #expect(rig.status(9001, remote)?.key == PathKey(interface: utun10.key, fingerprint: silentPath))

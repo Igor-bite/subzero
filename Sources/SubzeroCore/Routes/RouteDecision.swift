@@ -67,7 +67,9 @@ public func routeStatus(
         return .proxyClient("VPN-клиент")
     }
     guard let interface, routeMatchesFlow else { return .undetermined }
-    guard context.referenceAllowed, !context.references.isEmpty else { return .referenceBlocked }
+    guard context.referenceAllowed else { return .referenceBlocked }
+    // The IP check passed but its paths are not known yet (being built, or rebuilt after a change).
+    guard !context.references.isEmpty else { return .checking }
 
     // Without a fingerprint (not taken yet, or the probe failed) only the tunnel-reference rule
     // can decide; a failed probe must not switch it off.
