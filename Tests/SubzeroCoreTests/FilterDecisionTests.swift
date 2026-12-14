@@ -129,8 +129,8 @@ import Testing
         for action in [RouteLeakAction.warn, .off] {
             #expect(decide(target, on: utun, snapshot: snapshot(action: action, hold: true)) == .allow(.checking))
         }
-        // Paths of the IP check not known yet: also checking, also held.
-        #expect(decide(target, on: utun, snapshot: snapshot(references: [])) == .hold(request))
+        // Paths of the IP check not known yet: checking, but not held (see `noHoldWithoutReference`).
+        #expect(decide(target, on: utun, snapshot: snapshot(references: [])) == .allow(.checking))
         // A failed probe is undetermined, never held or dropped.
         let failed = snapshot(fingerprints: [FingerprintKey(interface: utun.key, address: ip("95.1.1.1")): .failed])
         #expect(decide(target, on: utun, snapshot: failed) == .allow(.undetermined))
@@ -139,6 +139,20 @@ import Testing
         #expect(decide(target, on: utun, snapshot: matched) == .allow(.asReference))
         // The route for the address is on another interface: undetermined.
         #expect(decide(target, on: utun, routeMatchesFlow: false, snapshot: snapshot()) == .allow(.undetermined))
+    }
+
+    /// Without a reference a fingerprint cannot change `checking`: holding would only delay every
+    /// new connection by the timeout while the reference is rebuilt.
+    @Test func noHoldWithoutReference() {
+        for action in [RouteLeakAction.drop, .block, .kill] {
+            let rebuilding = snapshot(action: action, hold: true, references: [])
+            #expect(decide(flow(to: "95.1.1.1"), on: utun, snapshot: rebuilding) == .allow(.checking))
+            #expect(decide(leakFlow, on: en0, snapshot: rebuilding) == .allow(.checking))
+            // Even with the flow's fingerprint at hand.
+            let fingerprinted = snapshot(
+                action: action, hold: true, references: [], fingerprints: known(utun, "95.1.1.1", tunnelPath))
+            #expect(decide(flow(to: "95.1.1.1"), on: utun, snapshot: fingerprinted) == .allow(.checking))
+        }
     }
 
     @Test func heldFlowTimesOutToAllow() {
@@ -225,8 +239,19 @@ import Testing
                 FingerprintKey(interface: utun.key, address: ip("2001:db8::1")): .failed,
                 FingerprintKey(interface: utun.key, address: ip("95.1.1.1")): .unknown,
             ])
+        #expect(original.version == FilterSnapshot.currentVersion)
+        #expect(FilterSnapshot.currentVersion == 1)
         let data = try #require(FilterWire.encode(original))
         #expect(FilterWire.decode(FilterSnapshot.self, from: data) == original)
+
+        // The version travels; a peer that does not send one is version 1.
+        var newer = original
+        newer.version = 2
+        #expect(FilterWire.encode(newer).flatMap { FilterWire.decode(FilterSnapshot.self, from: $0) }?.version == 2)
+        var object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(object.removeValue(forKey: "version") != nil)
+        let unversioned = try JSONSerialization.data(withJSONObject: object)
+        #expect(FilterWire.decode(FilterSnapshot.self, from: unversioned) == original)
 
         // Junk never traps, it just does not decode.
         #expect(FilterWire.decode(FilterSnapshot.self, from: Data("{\"enabled\":true}".utf8)) == nil)

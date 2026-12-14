@@ -18,6 +18,10 @@ public struct FingerprintKey: Codable, Hashable, Sendable {
 /// App → extension: everything the filter needs to decide on its own. Sent on every change
 /// and as the heartbeat.
 public struct FilterSnapshot: Codable, Equatable, Sendable {
+    /// The format this build writes. Kept for skew checks between the app and the extension.
+    public static let currentVersion = 1
+
+    public var version: Int
     /// Protection is active (the monitor is on and not paused). A clean quit sends `false`.
     public var enabled: Bool
     public var action: RouteLeakAction
@@ -38,8 +42,9 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
     public init(
         enabled: Bool, action: RouteLeakAction, hold: Bool, rules: [AppRule], targets: [Int32: UUID],
         context: RouteContext, fingerprints: [FingerprintKey: FingerprintState], interfaces: [NetInterface],
-        networkID: String, sequence: UInt64
+        networkID: String, sequence: UInt64, version: Int = FilterSnapshot.currentVersion
     ) {
+        self.version = version
         self.enabled = enabled
         self.action = action
         self.hold = hold
@@ -50,6 +55,26 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
         self.interfaces = interfaces
         self.networkID = networkID
         self.sequence = sequence
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, enabled, action, hold, rules, targets, context, fingerprints, interfaces, networkID, sequence
+    }
+
+    // A peer from before versioning sends no version: that is version 1.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        action = try c.decode(RouteLeakAction.self, forKey: .action)
+        hold = try c.decode(Bool.self, forKey: .hold)
+        rules = try c.decode([AppRule].self, forKey: .rules)
+        targets = try c.decode([Int32: UUID].self, forKey: .targets)
+        context = try c.decode(RouteContext.self, forKey: .context)
+        fingerprints = try c.decode([FingerprintKey: FingerprintState].self, forKey: .fingerprints)
+        interfaces = try c.decode([NetInterface].self, forKey: .interfaces)
+        networkID = try c.decode(String.self, forKey: .networkID)
+        sequence = try c.decode(UInt64.self, forKey: .sequence)
     }
 }
 

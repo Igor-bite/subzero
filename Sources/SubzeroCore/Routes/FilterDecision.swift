@@ -38,7 +38,9 @@ public func filterDecision(
 
     switch status {
     case .checking:
-        if snapshot.hold, snapshot.action.stopsTraffic, let interface {
+        // Without a reference a fingerprint cannot change `checking`: holding would only delay
+        // every new connection by the timeout while the reference is rebuilt.
+        if snapshot.hold, snapshot.action.stopsTraffic, !snapshot.context.references.isEmpty, let interface {
             return .hold(ProbeRequest(interface: interface.key, address: flow.remote))
         }
         return .allow(status)
