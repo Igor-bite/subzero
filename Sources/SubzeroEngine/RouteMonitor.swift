@@ -92,8 +92,13 @@ final class RouteMonitor {
         var resolve = false
         /// Connections the filter dropped during the last minute, per app and destination.
         var dropped: [DroppedCount] = []
+        /// Rules that leaked only through connections the filter reported, and no longer do (the
+        /// connection was re-judged otherwise or its minute is over): their route freeze may end.
+        var released: Set<UUID> = []
 
-        var isEmpty: Bool { reports.isEmpty && freeze.isEmpty && kill.isEmpty && !resolve && dropped.isEmpty }
+        var isEmpty: Bool {
+            reports.isEmpty && freeze.isEmpty && kill.isEmpty && !resolve && dropped.isEmpty && released.isEmpty
+        }
     }
 
     struct DroppedCount: Equatable {
@@ -221,6 +226,11 @@ final class RouteMonitor {
     @ObservationIgnored var onNetworkChange: (@MainActor () -> Void)?
     /// The monitor's clock. Tests move it.
     @ObservationIgnored var clock: @MainActor () -> Date = { Date() }
+    /// Seconds on a clock that never steps back (awake time), for the filter's heartbeat and the
+    /// drop window: a wall-clock step must not silence the heartbeat. Tests move it.
+    @ObservationIgnored var uptime: @MainActor () -> TimeInterval = {
+        TimeInterval(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
 
     // MARK: Private state
 
@@ -278,13 +288,18 @@ final class RouteMonitor {
     @ObservationIgnored private var targets: [Int32: UUID] = [:]
     /// The last snapshot sent; a new one goes out when it differs or as the heartbeat.
     @ObservationIgnored private var lastSnapshot: FilterSnapshot?
-    @ObservationIgnored private var lastSnapshotAt = Date.distantPast
+    /// `uptime` of the last send; nil before the first.
+    @ObservationIgnored private var lastSnapshotAt: TimeInterval?
     /// Flows the filter decided, by event id, with the moment they came in.
     @ObservationIgnored private var recentFlows: [UUID: (event: FilterFlowEvent, at: Date)] = [:]
     @ObservationIgnored private var filterHosts: [HostKey: (host: String, source: HostSource, at: Date)] = [:]
     @ObservationIgnored private var drops: [DropKey: Int] = [:]
     /// Start of the current drop window; nil while nothing was dropped.
-    @ObservationIgnored private var dropsSince: Date?
+    @ObservationIgnored private var dropsSince: TimeInterval?
+    /// Rules that leaked through connections only the filter reported, in the last evaluation.
+    @ObservationIgnored private var recentLeakingRules: Set<UUID> = []
+    /// The quit snapshot (`enabled = false`) went out: nothing may follow it.
+    @ObservationIgnored private var finishing = false
     /// Probes the filter asked for, running out of turn, and the requests waiting for them.
     @ObservationIgnored private var urgentProbing: Set<ProbeKey> = []
     @ObservationIgnored private var probeAnswers: [ProbeKey: Set<ProbeRequest>] = [:]
@@ -375,7 +390,9 @@ final class RouteMonitor {
         probeAnswers = [:]
         targets = [:]
         lastSnapshot = nil
-        lastSnapshotAt = .distantPast
+        lastSnapshotAt = nil
+        finishing = false
+        recentLeakingRules = []
         recentFlows = [:]
         filterHosts = [:]
         drops = [:]
@@ -510,10 +527,11 @@ final class RouteMonitor {
         return state
     }
 
-    /// A probe for a connection's destination. When its turn comes it runs only if the latest scan
-    /// still has a connection there: a queue left over from a burst of connections drains for free.
+    /// A probe for a connection's destination. When its turn comes it runs only if the latest scan (or
+    /// the filter, within the last minute) still has a connection there: a queue left over from a burst
+    /// of connections drains for free.
     private func requestProbe(_ key: ProbeKey, depth: Int) {
-        guard probing.insert(key).inserted else { return }
+        guard !urgentProbing.contains(key), probing.insert(key).inserted else { return }
         let prober = dependencies.prober
         let limiter = probeLimiter
         launch { [weak self] in
@@ -527,7 +545,9 @@ final class RouteMonitor {
 
     /// Also false once the fingerprint is in the cache (an out-of-turn probe for the filter got it first).
     private func stillWanted(_ key: ProbeKey) -> Bool {
-        key.network == networkKey?.id && scan?.flows.contains { $0.remote == key.address } == true
+        key.network == networkKey?.id
+            && (scan?.flows.contains { $0.remote == key.address } == true
+                || recentFlows.values.contains { $0.event.flow.remote == key.address })
             && fresh(key, now: clock()) == nil
     }
 
@@ -642,6 +662,9 @@ final class RouteMonitor {
             referenceAt = nil
             fingerprints = [:]
             killedFlows = []
+            // What the filter decided in the old network says nothing about this one.
+            recentFlows = [:]
+            recentLeakingRules = []
             onNetworkChange?()
         }
         return true
@@ -728,11 +751,33 @@ final class RouteMonitor {
         var paths: [PathKey: (apps: Set<String>, autoLeak: Bool)] = [:]
         var liveFlows = Set<String>()
         var leaking = Set<UUID>()
+        var recentLeaking = Set<UUID>()
 
-        /// Publishes one connection and reacts to it.
+        /// The connection's status and path, the same way for a scanned flow and one the filter reported;
+        /// takes the fingerprint when it is missing.
+        func assess(
+            _ flow: Flow, rule: AppRule, interface: NetInterface?, routeMatches: Bool
+        ) -> (status: RouteStatus, path: PathKey?) {
+            let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
+            let fingerprint = probeKey.flatMap { fresh($0, now: now) } ?? .unknown
+            let status = routeStatus(
+                flow: flow, interface: interface, routeMatchesFlow: routeMatches, fingerprint: fingerprint,
+                appAllowed: rule.routeAllowed, context: context
+            )
+            var path: PathKey?
+            if case .known(let known) = fingerprint, let interface { path = PathKey(interface: interface.key, fingerprint: known) }
+
+            // An automatic leak is decided without a fingerprint, but it is still taken so the path can be labelled.
+            if fingerprint == .unknown, routeMatches, let probeKey, status == .checking || status == .leak(auto: true) {
+                requestProbe(probeKey, depth: config.routeProbeDepth)
+            }
+            return (status, path)
+        }
+
+        /// Publishes one connection and reacts to it (unless `react` is false).
         func judge(
             _ flow: Flow, id: String, rule: AppRule, interface: NetInterface?, interfaceName: String?, path: PathKey?,
-            status: RouteStatus, dropped: Bool, recent: Bool
+            status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true
         ) {
             liveFlows.insert(id)
             // A PTR query goes out through the system resolver: only while the IP check passes and protection is on.
@@ -748,10 +793,13 @@ final class RouteMonitor {
                 if status == .leak(auto: true) { paths[path]?.autoLeak = true }
             }
             if case .proxyClient(let name) = status, client == nil { client = name }
-            if case .leak = status { leaking.insert(rule.id) }
+            if case .leak = status {
+                leaking.insert(rule.id)
+                if recent { recentLeaking.insert(rule.id) }
+            }
 
             let reaction = routeReaction(status, action: action, canDrop: canDrop)
-            guard !inputs.paused, reaction != .none else { return }
+            guard react, !inputs.paused, reaction != .none else { return }
             switch status {
             case .leak(let auto):
                 // A labelled path once per app and path; the automatic rule once per app and interface.
@@ -783,27 +831,16 @@ final class RouteMonitor {
             let flow = withFilterHost(scannedFlow, now: now)
             let interface = flow.local.flatMap { InterfaceTable.interface(owning: $0, in: interfaces) }
             let routeMatches = interface != nil && scan?.routes[flow.remote] == interface?.name
-            let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
-            let fingerprint = probeKey.flatMap { fresh($0, now: now) } ?? .unknown
-            let status = routeStatus(
-                flow: flow, interface: interface, routeMatchesFlow: routeMatches, fingerprint: fingerprint,
-                appAllowed: rule.routeAllowed, context: context
-            )
-            var path: PathKey?
-            if case .known(let known) = fingerprint, let interface { path = PathKey(interface: interface.key, fingerprint: known) }
-
-            // An automatic leak is decided without a fingerprint, but it is still taken so the path can be labelled.
-            if fingerprint == .unknown, routeMatches, let probeKey, status == .checking || status == .leak(auto: true) {
-                requestProbe(probeKey, depth: config.routeProbeDepth)
-            }
+            let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
             judge(
                 flow, id: id, rule: rule, interface: interface, interfaceName: interface?.name, path: path,
                 status: status, dropped: false, recent: false
             )
         }
 
-        // Connections the filter decided that the last scan does not show (short-lived, dropped):
-        // as the filter judged them, for a minute.
+        // Connections the filter decided that the last scan does not show (short-lived, dropped), for a
+        // minute. Judged again like scanned ones, so a network change, a stale reference, a blocked IP,
+        // a label or an allow-list edit apply to them too; no reaction while the judgement is not ready.
         let seen = Set(scanned.map { ConnectionKey($0, anyLocalPort: false) })
         let seenAnyPort = Set(scanned.map { ConnectionKey($0, anyLocalPort: true) })
         let recent = recentFlows.sorted { ($0.value.at, $0.key.uuidString) < ($1.value.at, $1.key.uuidString) }
@@ -813,19 +850,22 @@ final class RouteMonitor {
             let anyPort = event.flow.localPort == 0
             guard !(anyPort ? seenAnyPort : seen).contains(ConnectionKey(event.flow, anyLocalPort: anyPort)) else { continue }
             let flow = withFilterHost(event.flow, now: now)
+            // The interface the system routes the address through, as the extension found it; the flow's
+            // own address, when it had one, must be on it (unknown counts as matching, as in the extension).
             let interface = event.interface.flatMap { name in interfaces.first { $0.name == name } }
-            var path: PathKey?
-            if let interface,
-               case .known(let known)? = fresh(ProbeKey(network: network, interface: interface.key, address: flow.remote), now: now) {
-                path = PathKey(interface: interface.key, fingerprint: known)
-            }
+            let routeMatches = interface != nil
+                && (flow.local.map { InterfaceTable.interface(owning: $0, in: interfaces)?.name == event.interface } ?? true)
+            let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
             judge(
                 flow, id: "filter/\(eventID.uuidString)", rule: rule, interface: interface, interfaceName: event.interface,
-                path: path, status: event.status, dropped: event.verdict == .drop, recent: true
+                path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready
             )
         }
         killedFlows.formIntersection(liveFlows)
         leakingRules = leaking
+        // A freeze that rests only on such connections ends with them.
+        outcome.released = recentLeakingRules.subtracting(leaking)
+        recentLeakingRules = recentLeaking
 
         if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy(network: network)).inserted {
             outcome.reports.append(.proxyClient(client))
@@ -921,11 +961,12 @@ final class RouteMonitor {
     func finishFilter() {
         writeDrops(force: true)
         guard let filter else { return }
+        finishing = true
         var off = lastSnapshot ?? FilterLink.placeholderSnapshot
         off.enabled = false
         off.sequence += 1
         lastSnapshot = off
-        lastSnapshotAt = clock()
+        lastSnapshotAt = uptime()
         filter.send(off)
     }
 
@@ -934,7 +975,7 @@ final class RouteMonitor {
     func heartbeat() {
         guard let inputs = inputs?(), inputs.config.routeMonitor else { return }
         writeDrops(force: false)
-        guard filter != nil else { return }
+        guard filter != nil, !finishing else { return }
         sendSnapshot(inputs, judging(inputs), now: clock())
     }
 
@@ -953,15 +994,23 @@ final class RouteMonitor {
         )
     }
 
-    /// Sends the snapshot when it differs from the last one or the heartbeat is due.
+    /// Sends the snapshot when it differs from the last one or the heartbeat is due. Nothing after
+    /// the quit snapshot.
     private func sendSnapshot(_ inputs: Inputs, _ judging: Judging, now: Date) {
-        guard let filter else { return }
+        guard let filter, !finishing else { return }
         var snapshot = makeSnapshot(inputs, judging, now: now)
-        if snapshot == lastSnapshot, now.timeIntervalSince(lastSnapshotAt) < Self.snapshotHeartbeat { return }
+        let at = uptime()
+        if snapshot == lastSnapshot, let last = lastSnapshotAt, Self.within(Self.snapshotHeartbeat, from: last, to: at) { return }
         snapshot.sequence += 1
         lastSnapshot = snapshot
-        lastSnapshotAt = now
+        lastSnapshotAt = at
         filter.send(snapshot)
+    }
+
+    /// `to` is less than `period` after `from`. A clock that went back counts as the period being over.
+    private static func within(_ period: TimeInterval, from: TimeInterval, to: TimeInterval) -> Bool {
+        let elapsed = to - from
+        return elapsed >= 0 && elapsed < period
     }
 
     private func filterStateChanged(_ state: FilterLinkState) {
@@ -985,13 +1034,13 @@ final class RouteMonitor {
             guard event.verdict == .drop, let name = names[event.rule] else { continue }
             let host = withFilterHost(event.flow, now: now).host ?? event.flow.remote.description
             drops[DropKey(target: name, host: host), default: 0] += 1
-            if dropsSince == nil { dropsSince = now }
+            if dropsSince == nil { dropsSince = uptime() }
         }
         if recentFlows.count > Self.recentLimit {
             let oldest = recentFlows.sorted { $0.value.at < $1.value.at }.prefix(recentFlows.count - Self.recentLimit)
             for (id, _) in oldest { recentFlows[id] = nil }
         }
-        evaluate(adding: droppedOutcome(now: now, force: false))
+        evaluate(adding: droppedOutcome(force: false))
     }
 
     /// Domains the filter learned after deciding (SNI, DNS answers): they name the matching connections
@@ -1075,9 +1124,9 @@ final class RouteMonitor {
     }
 
     /// The minute's dropped connections, once the minute is over (or right away with `force`).
-    private func droppedOutcome(now: Date, force: Bool) -> Outcome {
+    private func droppedOutcome(force: Bool) -> Outcome {
         var outcome = Outcome()
-        guard let since = dropsSince, force || now.timeIntervalSince(since) >= Self.dropWindow else { return outcome }
+        guard let since = dropsSince, force || !Self.within(Self.dropWindow, from: since, to: uptime()) else { return outcome }
         outcome.dropped = drops.map { DroppedCount(target: $0.key.target, host: $0.key.host, count: $0.value) }
             .sorted { ($0.target, $0.host) < ($1.target, $1.host) }
         drops = [:]
@@ -1086,7 +1135,7 @@ final class RouteMonitor {
     }
 
     private func writeDrops(force: Bool) {
-        let outcome = droppedOutcome(now: clock(), force: force)
+        let outcome = droppedOutcome(force: force)
         if !outcome.isEmpty { onOutcome?(outcome) }
     }
 

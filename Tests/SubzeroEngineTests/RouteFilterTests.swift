@@ -163,6 +163,7 @@ private final class HoldingProber: PathProbing {
 
 private final class FakeEnvironment: RouteEnvironment {
     private let routes: [IPAddress: String]
+    private let network = Mutex(networkA)
 
     init(routes: [IPAddress: String]) {
         self.routes = routes
@@ -170,7 +171,8 @@ private final class FakeEnvironment: RouteEnvironment {
 
     func interfaces() -> [NetInterface] { [utun10, en0] }
     func routeInterface(for remote: IPAddress, in interfaces: [NetInterface]) -> String? { routes[remote] ?? "utun10" }
-    func networkKey() -> NetworkKey { networkA }
+    func networkKey() -> NetworkKey { network.withLock { $0 } }
+    func setNetwork(_ key: NetworkKey) { network.withLock { $0 = key } }
     func resolve(_ host: String) async -> [IPAddress] { [referenceAddress] }
     func reverseName(_ ip: IPAddress) async -> String? { nil }
 }
@@ -183,6 +185,7 @@ private let directPath = PathFingerprint(hops: [
 ])
 private let referenceAddress = IPAddress("104.16.1.1")!
 private let networkA = NetworkKey(gateway: "192.168.1.1", gatewayMAC: "aa:bb:cc:dd:ee:01")
+private let networkB = NetworkKey(gateway: "192.168.7.1", gatewayMAC: "aa:bb:cc:dd:ee:07")
 private let utun10 = NetInterface(
     name: "utun10", kind: .tunnel, addresses: [IPAddress("10.8.1.2")!], networks: [IPNetwork("10.8.1.2/32")!]
 )
@@ -225,9 +228,12 @@ private final class Rig {
     let engine: GuardEngine
     let processes: FakeProcesses
     let filter: FakeFilter
+    let environment: FakeEnvironment
     var events: [GuardEvent] = []
-    /// Seconds the monitor's clock is ahead of the real one.
+    /// Seconds the monitor's clocks (wall and uptime) are ahead of the real ones.
     var offset: TimeInterval = 0
+    /// Seconds only the wall clock is moved by (a clock step).
+    var wallStep: TimeInterval = 0
 
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
@@ -235,12 +241,13 @@ private final class Rig {
     ) {
         processes = FakeProcesses(cursorProcesses)
         self.filter = filter
+        environment = FakeEnvironment(routes: routes)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-filter-\(UUID())")
         engine = GuardEngine(
             store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: nil,
             probe: FakeProbe(result: allowedIP), processes: processes, safari: nil, journal: nil, observesSystem: false,
             routes: RouteDependencies(
-                flows: FakeFlows(flows), prober: prober, environment: FakeEnvironment(routes: routes),
+                flows: FakeFlows(flows), prober: prober, environment: environment,
                 labels: PathLabelStore(url: url.appendingPathComponent("labels.json")), filter: filter
             )
         )
@@ -253,7 +260,9 @@ private final class Rig {
         config.routeLeakAction = action
         engine.config = config
         engine.onEvent = { [unowned self] in self.events.append($0) }
-        engine.routes.clock = { [unowned self] in Date().addingTimeInterval(self.offset) }
+        engine.routes.clock = { [unowned self] in Date().addingTimeInterval(self.offset + self.wallStep) }
+        let uptime = engine.routes.uptime
+        engine.routes.uptime = { [unowned self] in uptime() + self.offset }
     }
 
     var cursor: UUID { engine.config.apps[0].id }
@@ -540,9 +549,12 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
     let rig = Rig(flows: [flow(9001, to: githubRemote)])
     await rig.start()
 
-    rig.decided(newFlow(9002, to: otherRemote, host: "example.com", source: .system), .asReference, .allow, via: "utun10")
+    rig.decided(newFlow(9002, to: otherRemote, host: "example.com", source: .system), .checking, .allow, via: "utun10")
     // The scan has this one already: not shown twice.
     rig.decided(newFlow(9001, to: githubRemote), .asReference, .allow, via: "utun10")
+    // Judged like a scanned flow: its fingerprint is taken, then it goes the IP check's way.
+    #expect(rig.status(9002, otherRemote)?.status == .checking)
+    await rig.engine.settleRoutes()
 
     let shown = rig.status(9002, otherRemote)
     #expect(shown?.recent == true)
@@ -633,4 +645,120 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
     #expect(!rig.filter.calls.contains("disable"))
     // The minute's drops are not lost.
     #expect(rig.dropJournal == [.routeDropped(target: "Cursor", host: "77.88.55.88", count: 1)])
+}
+
+// MARK: - Fix round 1
+
+/// What the filter decided in the old network neither freezes, kills nor notifies again after a change.
+@MainActor
+@Test(arguments: [RouteLeakAction.block, .kill])
+func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
+    let rig = Rig(flows: [], action: action)
+    await rig.start()
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .drop)
+    #expect(rig.routeEvents.count == 1)
+    let killed = { rig.events.filter { $0 == .killed(apps: ["Cursor"], cause: .routeLeak) }.count }
+    #expect(killed() == (action == .kill ? 1 : 0))
+    #expect(rig.engine.routeFrozenRuleIDs == (action == .block ? [rig.cursor] : []))
+
+    rig.environment.setNetwork(networkB)
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    #expect(rig.engine.networkKey == networkB)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.status(9001, leakRemote) == nil)
+
+    // The new network's reference is built: still nothing.
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    await rig.tick()
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(killed() == (action == .kill ? 1 : 0))
+    #expect(rig.routeEvents.count == 1)
+    rig.engine.shutdown()
+}
+
+/// While the judgement is not ready (stale reference) a filter flow gets no reaction, whatever the extension said.
+@MainActor
+@Test func noReactionToFilterFlowsWhileReferenceIsStale() async {
+    let rig = Rig(flows: [], action: .kill)
+    await rig.start()
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .drop)
+    #expect(rig.status(9001, leakRemote)?.status == .checking)
+    #expect(rig.status(9001, leakRemote)?.dropped == true)
+    #expect(rig.processes.pids(sent: SIGKILL).isEmpty)
+    #expect(rig.routeEvents.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func allowingDroppedDestinationThawsTheApp() async {
+    let rig = Rig(flows: [], action: .block)
+    await rig.start()
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .drop)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.allowDestination(RouteAllowEntry(parsing: "77.88.0.0/16")!, for: rig.cursor)
+    #expect(rig.status(9001, leakRemote)?.status == .allowed)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// A freeze that rests only on a dropped connection ends with its minute; one for a scanned leak stays.
+@MainActor
+@Test func droppedLeakFreezeEndsWithTheFlow() async {
+    let rig = Rig(flows: [], action: .block)
+    await rig.start()
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .drop)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    rig.offset += 30
+    await rig.tick()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    rig.offset += 31
+    await rig.tick()
+    #expect(rig.status(9001, leakRemote) == nil)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// The heartbeat runs on uptime: the wall clock going back an hour does not silence it.
+@MainActor
+@Test func heartbeatSurvivesWallClockStepBack() async {
+    let rig = Rig(flows: [leakFlow()])
+    await rig.start()
+    let sent = rig.filter.snapshots.count
+    rig.wallStep = -3600
+    // Timed by uptime: the step itself neither sends nor holds anything back.
+    rig.engine.routes.heartbeat()
+    #expect(rig.filter.snapshots.count == sent)
+    rig.offset += 3.5
+    rig.engine.routes.heartbeat()
+    #expect(rig.filter.snapshots.count == sent + 1)
+    rig.engine.shutdown()
+}
+
+/// After the quit snapshot nothing else goes out, even when the link state changes meanwhile.
+@MainActor
+@Test func nothingSentAfterQuitSnapshot() async {
+    let rig = Rig(flows: [leakFlow()])
+    await rig.start()
+    rig.engine.routes.finishFilter()
+    let sent = rig.filter.snapshots.count
+    #expect(rig.filter.last?.enabled == false)
+
+    rig.filter.state = .starting
+    rig.filter.state = .running
+    rig.offset += 10
+    rig.engine.routes.heartbeat()
+    #expect(rig.filter.snapshots.count == sent)
+    #expect(rig.filter.last?.enabled == false)
+    rig.engine.shutdown()
 }

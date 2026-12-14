@@ -637,7 +637,12 @@ public final class GuardEngine {
             recordTargets()
         }
         // The reference was rebuilt or the IP is allowed again: edits made meanwhile take effect now.
-        if outcome.resolve { releaseResolvedRouteFreezes() }
+        if outcome.resolve {
+            releaseResolvedRouteFreezes()
+        } else if !outcome.released.isEmpty {
+            // Frozen only for connections the filter dropped, which are gone or no longer leak.
+            releaseResolvedRouteFreezes(only: outcome.released)
+        }
     }
 
     /// SIGKILL every process of the rules right now. Apps frozen by hand stay frozen.
@@ -677,9 +682,11 @@ public final class GuardEngine {
     /// Nothing is released while the judgement cannot be trusted (IP not allowed, network change pending,
     /// reference stale or being rebuilt): no connection is "around the VPN" then, which proves nothing.
     /// The monitor asks again (`Outcome.resolve`) once it can judge.
-    private func releaseResolvedRouteFreezes() {
+    /// - Parameter only: release none but these rules.
+    private func releaseResolvedRouteFreezes(only: Set<UUID>? = nil) {
         guard routeInputs?.referenceAllowed == true, routes.referenceReady else { return }
-        let resolved = routeFrozenRuleIDs.subtracting(routes.leakingRules)
+        var resolved = routeFrozenRuleIDs.subtracting(routes.leakingRules)
+        if let only { resolved.formIntersection(only) }
         guard !resolved.isEmpty else { return }
         routeFrozenRuleIDs.subtract(resolved)
         if !shouldBlock {
