@@ -37,7 +37,11 @@ extension GuardEvent {
             let place = country.map { " \(CountryInfo.flag($0)) \($0)" } ?? ""
             return ("Программы снова работают", "IP \(ip)\(place)")
         case .killed(let apps, let cause):
-            let why = cause == .dnsLeak ? "Утечка DNS" : "Разрешённый IP не вернулся"
+            let why = switch cause {
+            case .dnsLeak: "Утечка DNS"
+            case .graceExpired: "Разрешённый IP не вернулся"
+            case .routeLeak: "Соединение мимо VPN"
+            }
             return ("K.O. — программы закрыты", "\(why): \(apps.joined(separator: ", "))")
         case .pauseEnded:
             return ("Пауза закончилась", "Проверяю IP и снова защищаю программы.")
@@ -46,6 +50,12 @@ extension GuardEvent {
                 "Возможна утечка DNS",
                 "DNS-запросы идут через резолвер в \(CountryInfo.flag(leak.country)) \(CountryInfo.name(leak.country)), а не через страну VPN."
             )
+        case .routeLeak(let app, let host, let remote, _):
+            return ("Соединение мимо VPN", "\(app) → \(host ?? remote)")
+        case .routeUnknownPath(let app, let path):
+            return ("Новый путь", "\(app): \(path)")
+        case .proxyClient(let name):
+            return ("VPN-клиент \(name)", "Пути внутри него Subzero не проверить")
         }
     }
 }

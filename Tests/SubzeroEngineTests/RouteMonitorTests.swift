@@ -1,0 +1,595 @@
+import Darwin
+import Foundation
+import Synchronization
+import Testing
+import SubzeroCore
+@testable import SubzeroEngine
+import SubzeroSystem
+
+// The route monitor runs against fakes: no sockets, no probes, no DNS, no real signals.
+// The reference path is the tunnel utun10 (10.8.1.2); en0 (192.168.1.10) is the physical interface.
+
+private struct FakeProbe: NetworkProbing {
+    let result: NetworkSnapshot
+    func snapshot(includeIPv6: Bool, includeDNS: Bool) async -> NetworkSnapshot { result }
+}
+
+private final class FakeProcesses: ProcessControlling {
+    private let state: Mutex<(records: [ProcessRecord], signals: [(Int32, Set<Int32>)])>
+
+    init(_ records: [ProcessRecord]) {
+        state = Mutex((records, []))
+    }
+
+    func snapshot(includeInterpreterArguments: Bool) -> [ProcessRecord] {
+        state.withLock { $0.records }
+    }
+
+    @discardableResult
+    func send(_ signal: Int32, to pids: Set<Int32>) -> Int {
+        state.withLock { $0.signals.append((signal, pids)) }
+        return pids.count
+    }
+
+    func pids(sent signal: Int32) -> Set<Int32> {
+        state.withLock { $0.signals.filter { $0.0 == signal }.reduce(into: Set()) { $0.formUnion($1.1) } }
+    }
+
+    func count(_ signal: Int32) -> Int {
+        state.withLock { $0.signals.filter { $0.0 == signal }.count }
+    }
+
+    /// Processes whose last SIGSTOP/SIGCONT was SIGSTOP.
+    var stopped: Set<Int32> {
+        state.withLock { state in
+            var result = Set<Int32>()
+            for (signal, pids) in state.signals {
+                if signal == SIGSTOP { result.formUnion(pids) }
+                if signal == SIGCONT { result.subtract(pids) }
+            }
+            return result
+        }
+    }
+}
+
+private final class FakeFlows: FlowSource {
+    private let state = Mutex<(flows: [Flow], calls: Int)>(([], 0))
+
+    init(_ flows: [Flow]) {
+        state.withLock { $0.flows = flows }
+    }
+
+    func flows(for pids: Set<Int32>) async -> [Flow] {
+        state.withLock { state in
+            state.calls += 1
+            return state.flows.filter { pids.contains($0.pid) }
+        }
+    }
+
+    var calls: Int { state.withLock { $0.calls } }
+}
+
+/// Answers per address (default: the reference fingerprint), counts calls and concurrency.
+private final class FakeProber: PathProbing {
+    private let answers: [IPAddress: FingerprintState]
+    private let delay: Duration?
+    private let state = Mutex<(calls: [IPAddress], running: Int, maxRunning: Int)>(([], 0, 0))
+
+    init(_ answers: [IPAddress: FingerprintState] = [:], delay: Duration? = nil) {
+        self.answers = answers
+        self.delay = delay
+    }
+
+    func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState {
+        state.withLock { state in
+            state.calls.append(target)
+            state.running += 1
+            state.maxRunning = max(state.maxRunning, state.running)
+        }
+        if let delay { try? await Task.sleep(for: delay) }
+        state.withLock { $0.running -= 1 }
+        return answers[target] ?? .known(silentPath)
+    }
+
+    var calls: [IPAddress] { state.withLock { $0.calls } }
+    var maxRunning: Int { state.withLock { $0.maxRunning } }
+}
+
+/// Holds probes to one address until the test releases them; other addresses answer at once.
+private final class GatedProber: PathProbing {
+    private let gated: IPAddress
+    private let answers: [FingerprintState]
+    private let state = Mutex<(calls: Int, waiting: [Int: CheckedContinuation<Void, Never>], released: Set<Int>)>((0, [:], []))
+
+    init(gated: IPAddress, answers: [FingerprintState]) {
+        self.gated = gated
+        self.answers = answers
+    }
+
+    func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState {
+        guard target == gated else { return .known(silentPath) }
+        let index = state.withLock { state in
+            state.calls += 1
+            return state.calls - 1
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = state.withLock { state -> Bool in
+                if state.released.contains(index) { return true }
+                state.waiting[index] = continuation
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+        return answers[index]
+    }
+
+    func release(_ index: Int) {
+        let continuation = state.withLock { state in
+            state.released.insert(index)
+            return state.waiting.removeValue(forKey: index)
+        }
+        continuation?.resume()
+    }
+
+    var calls: Int { state.withLock { $0.calls } }
+}
+
+private final class FakeEnvironment: RouteEnvironment {
+    private let state: Mutex<(network: NetworkKey, routes: [IPAddress: String], resolves: Int, lookups: Int)>
+
+    init(routes: [IPAddress: String] = [:]) {
+        state = Mutex((networkA, routes, 0, 0))
+    }
+
+    func interfaces() -> [NetInterface] { [utun10, en0] }
+
+    func routeInterface(for remote: IPAddress) -> String? {
+        state.withLock { $0.routes[remote] ?? "utun10" }
+    }
+
+    func networkKey() -> NetworkKey { state.withLock { $0.network } }
+
+    func resolve(_ host: String) async -> [IPAddress] {
+        state.withLock { $0.resolves += 1 }
+        return [referenceAddress]
+    }
+
+    func reverseName(_ ip: IPAddress) async -> String? {
+        state.withLock { $0.lookups += 1 }
+        return nil
+    }
+
+    func setNetwork(_ key: NetworkKey) { state.withLock { $0.network = key } }
+    var resolves: Int { state.withLock { $0.resolves } }
+    var calls: Int { state.withLock { $0.resolves + $0.lookups } }
+}
+
+// MARK: - Fixture
+
+private let silentPath = PathFingerprint(hops: [.silent, .silent, .silent])
+private let directPath = PathFingerprint(hops: [
+    .address(IPAddress("192.168.1.1")!), .address(IPAddress("10.222.11.254")!), .address(IPAddress("10.11.12.163")!),
+])
+private let referenceAddress = IPAddress("104.16.1.1")!
+private let networkA = NetworkKey(gateway: "192.168.1.1", gatewayMAC: "aa:bb:cc:dd:ee:01")
+private let networkB = NetworkKey(gateway: "192.168.7.1", gatewayMAC: "aa:bb:cc:dd:ee:07")
+private let utun10 = NetInterface(
+    name: "utun10", kind: .tunnel, addresses: [IPAddress("10.8.1.2")!], networks: [IPNetwork("10.8.1.2/32")!]
+)
+private let en0 = NetInterface(
+    name: "en0", kind: .physical, addresses: [IPAddress("192.168.1.10")!], networks: [IPNetwork("192.168.1.0/24")!]
+)
+private let tunnelReference = PathKey(interface: utun10.key, fingerprint: silentPath)
+private let leakRemote = IPAddress("77.88.55.88")!
+private let telegramRemote = IPAddress("149.154.167.50")!
+
+private let cursorPath = "/Applications/Cursor.app"
+private let telegramPath = "/Applications/Telegram.app"
+private let cursorProcesses = [
+    ProcessRecord(pid: 9001, ppid: 1, name: "Cursor", path: "\(cursorPath)/Contents/MacOS/Cursor"),
+    ProcessRecord(pid: 9002, ppid: 9001, name: "zsh", path: "/bin/zsh"),
+]
+private let telegramProcesses = [
+    ProcessRecord(pid: 9200, ppid: 1, name: "Telegram", path: "\(telegramPath)/Contents/MacOS/Telegram"),
+]
+
+private func flow(_ pid: Int32, to remote: IPAddress, via interface: NetInterface = utun10, port: UInt16 = 50_000) -> Flow {
+    Flow(
+        pid: pid, proto: .tcp, local: interface.addresses[0], localPort: port,
+        remote: remote, remotePort: 443, host: nil, hostSource: nil
+    )
+}
+
+/// Cursor goes to `leakRemote` through en0: around the tunnel reference.
+private func leakFlow() -> Flow { flow(9001, to: leakRemote, via: en0) }
+
+private func snapshot(_ ip: String, country: String) -> NetworkSnapshot {
+    let address = IPAddress(ip)!
+    return NetworkSnapshot(ipv4: .agreed(address, votes: 3), ipv6: .none, countries: [address: country])
+}
+
+private let allowedIP = snapshot("185.10.10.10", country: "NL")
+
+@MainActor
+private final class Rig {
+    let engine: GuardEngine
+    let processes: FakeProcesses
+    let flows: FakeFlows
+    let environment: FakeEnvironment
+    var events: [GuardEvent] = []
+
+    init(
+        flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
+        withTelegram: Bool = false, extraProcesses: [ProcessRecord] = [], ip: NetworkSnapshot = allowedIP,
+        routes: [IPAddress: String] = [leakRemote: "en0"]
+    ) {
+        processes = FakeProcesses(cursorProcesses + (withTelegram ? telegramProcesses : []) + extraProcesses)
+        self.flows = FakeFlows(flows)
+        environment = FakeEnvironment(routes: routes)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-routes-\(UUID())")
+        engine = GuardEngine(
+            store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: nil,
+            probe: FakeProbe(result: ip), processes: processes, safari: nil, journal: nil, observesSystem: false,
+            routes: RouteDependencies(
+                flows: self.flows, prober: prober, environment: environment,
+                labels: PathLabelStore(url: url.appendingPathComponent("labels.json"))
+            )
+        )
+        var config = GuardConfig()
+        config.allowedCountries = ["NL"]
+        config.apps = [AppRule(name: "Cursor", kind: .bundle(path: cursorPath))]
+        if withTelegram { config.apps.append(AppRule(name: "Telegram", kind: .bundle(path: telegramPath))) }
+        config.checkIPv6 = false
+        config.dnsCheck = .off
+        config.routeMonitor = monitor
+        config.routeLeakAction = action
+        engine.config = config
+        engine.onEvent = { [unowned self] in self.events.append($0) }
+    }
+
+    var cursor: UUID { engine.config.apps[0].id }
+
+    /// Start, check the IP, wait for the reference and the first scan with everything it started.
+    func start() async {
+        engine.start()
+        await engine.checkNow()
+        await engine.settleRoutes()
+    }
+
+    /// One more scan (as on the reconcile cadence), with its probes and lookups.
+    func tick() async {
+        await engine.scanRoutesNow()
+        await engine.settleRoutes()
+    }
+
+    func status(_ pid: Int32, _ remote: IPAddress) -> FlowStatus? {
+        engine.appFlows.values.compactMap { $0[pid] }.joined().first { $0.flow.remote == remote }
+    }
+
+    var routeEvents: [GuardEvent] {
+        events.filter {
+            switch $0 {
+            case .routeLeak, .routeUnknownPath, .proxyClient: true
+            default: false
+            }
+        }
+    }
+
+    var routeJournal: [JournalEvent] {
+        engine.journal.entries.map(\.event).filter {
+            switch $0 {
+            case .routeLeak, .routeUnknown, .proxyClient, .referenceSplit: true
+            default: false
+            }
+        }
+    }
+}
+
+@MainActor
+private func until(_ condition: @MainActor () -> Bool) async {
+    for _ in 0..<400 where !condition() {
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+// MARK: - Tests
+
+@MainActor
+@Test func monitorOffDoesNothing() async {
+    let prober = FakeProber()
+    let rig = Rig(flows: [leakFlow()], prober: prober, monitor: false)
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.flows.calls == 0)
+    #expect(prober.calls.isEmpty)
+    #expect(rig.environment.calls == 0)
+    #expect(rig.engine.appFlows.isEmpty)
+    #expect(rig.engine.knownPaths.isEmpty)
+    #expect(rig.engine.networkKey == nil)
+    #expect(rig.engine.proxyClient == nil)
+    #expect(rig.routeEvents.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func referenceBuiltAfterAllowedCheck() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+
+    #expect(rig.environment.resolves == IPProbe.ipv4Services.count)
+    #expect(rig.engine.networkKey == networkA)
+    #expect(rig.engine.knownPaths.contains { $0.id == tunnelReference && $0.isReference })
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func leakOnPhysicalInterfaceWarnsOnce() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    await rig.tick()
+
+    #expect(rig.status(9001, leakRemote)?.status == .leak(auto: true))
+    #expect(rig.status(9001, leakRemote)?.interface == "en0")
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(rig.routeJournal.count == 1)
+    if case .routeLeak(let target, _, let remote, _, let action) = rig.routeJournal.first {
+        #expect(target == "Cursor")
+        #expect(remote == "77.88.55.88:443")
+        #expect(action == .warn)
+    } else {
+        Issue.record("no routeLeak in the journal")
+    }
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func blockFreezesOnlyOffendingApp() async {
+    let rig = Rig(flows: [leakFlow(), flow(9200, to: telegramRemote)], action: .block, withTelegram: true)
+    await rig.start()
+
+    #expect(rig.status(9200, telegramRemote)?.status == .asReference)
+    #expect(rig.processes.stopped == [9001, 9002])
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.engine.phase == .protected)
+    #expect(rig.engine.controlledApps.first { $0.name == "Cursor" }?.state == .frozen)
+    #expect(rig.engine.controlledApps.first { $0.name == "Telegram" }?.state == .running)
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .block)])
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func killKillsOffendingAppWithRouteCause() async {
+    let rig = Rig(flows: [leakFlow()], action: .kill)
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.processes.pids(sent: SIGKILL) == [9001, 9002])
+    #expect(rig.processes.count(SIGKILL) == 1)
+    #expect(rig.events.contains(.killed(apps: ["Cursor"], cause: .routeLeak)))
+    #expect(rig.engine.journal.entries.map(\.event).contains(.killed(targets: ["Cursor"], cause: .routeLeak)))
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func routeFreezeReleasedOnNetworkChange() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.environment.setNetwork(networkB)
+    await rig.tick()
+
+    #expect(rig.engine.networkKey == networkB)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func routeFreezeReleasedWhenPathLabelledVPN() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), action: .block)
+    await rig.start()
+    let key = PathKey(interface: en0.key, fingerprint: directPath)
+    #expect(rig.status(9001, leakRemote)?.key == key)
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.label(key, as: .vpn)
+
+    #expect(rig.status(9001, leakRemote)?.status == .labeledVPN)
+    #expect(rig.engine.knownPaths.first { $0.id == key }?.label == .vpn)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    await rig.tick()
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func routeFreezeReleasedWhenActionChangesToWarn() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.config.routeLeakAction = .warn
+    await rig.tick()
+
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func routeFreezeReleasedOnPause() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.pause(for: nil)
+    await rig.tick()
+
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func manualUnfreezeOverridesRouteFreezeUntilNetworkChange() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.unfreeze(rig.engine.controlledApps.first { $0.name == "Cursor" }!)
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.engine.controlledApps.first { $0.name == "Cursor" }?.isOverridden == true)
+    await rig.tick()
+    await rig.tick()
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+
+    rig.environment.setNetwork(networkB)
+    await rig.tick()
+    #expect(rig.engine.controlledApps.first { $0.name == "Cursor" }?.isOverridden == false)
+
+    // The new network gets its own reference; the leak is still there.
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    #expect(rig.processes.stopped == [9001, 9002])
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func allowListedDestinationDoesNotReact() async {
+    let other = IPAddress("93.184.216.34")!
+    let rig = Rig(
+        flows: [leakFlow(), flow(9002, to: other, via: en0)], action: .block,
+        routes: [leakRemote: "en0", other: "en0"]
+    )
+    rig.engine.allowDestination(RouteAllowEntry(parsing: "77.88.0.0/16")!, for: nil)
+    rig.engine.allowDestination(RouteAllowEntry(parsing: "93.184.216.0/24")!, for: rig.cursor)
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.status(9001, leakRemote)?.status == .allowed)
+    #expect(rig.status(9002, other)?.status == .allowed)
+    #expect(rig.routeEvents.isEmpty)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func fingerprintFromOldNetworkIsDiscarded() async {
+    let remote = IPAddress("140.82.112.21")!
+    let oldPath = PathFingerprint(hops: [.address(IPAddress("10.8.0.1")!), .silent, .silent])
+    let prober = GatedProber(gated: remote, answers: [.known(oldPath), .known(silentPath)])
+    let rig = Rig(flows: [flow(9001, to: remote)], prober: prober)
+    rig.engine.start()
+    await rig.engine.checkNow()
+    await until { prober.calls == 1 }
+    #expect(prober.calls == 1)
+
+    rig.environment.setNetwork(networkB)
+    await rig.engine.scanRoutesNow()
+    #expect(rig.engine.networkKey == networkB)
+
+    // The probe started in network A ends now: its answer must not land in network B.
+    prober.release(0)
+    await until { rig.engine.routes.probesInFlight == 0 }
+    #expect(rig.engine.routes.probesInFlight == 0)
+    #expect(rig.status(9001, remote)?.key == nil)
+
+    await rig.engine.checkNow()
+    await until { prober.calls == 2 }
+    prober.release(1)
+    await rig.engine.settleRoutes()
+    #expect(rig.status(9001, remote)?.key == PathKey(interface: utun10.key, fingerprint: silentPath))
+    #expect(rig.status(9001, remote)?.status == .asReference)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func manyDestinationsProbeAtMostFourAtOnce() async {
+    let remotes = (0..<50).map { IPAddress("151.101.\($0 / 10).\($0 % 10 + 1)")! }
+    let prober = FakeProber(delay: .milliseconds(20))
+    let rig = Rig(flows: remotes.enumerated().map { flow(9001, to: $1, port: UInt16(50_000 + $0)) }, prober: prober)
+    await rig.start()
+
+    #expect(Set(prober.calls).isSuperset(of: remotes))
+    #expect(prober.maxRunning <= 4)
+    #expect(prober.maxRunning > 1)
+    #expect(remotes.allSatisfy { rig.status(9001, $0)?.status == .asReference })
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func sameDestinationProbedOncePerCachePeriod() async {
+    let remote = IPAddress("140.82.112.21")!
+    let prober = FakeProber()
+    let rig = Rig(flows: [flow(9001, to: remote), flow(9002, to: remote, port: 50_001)], prober: prober)
+    await rig.start()
+    await rig.tick()
+    await rig.tick()
+
+    #expect(prober.calls.filter { $0 == remote }.count == 1)
+    #expect(rig.status(9002, remote)?.status == .asReference)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func proxyClientDetectedFromProcessList() async {
+    let singBox = ProcessRecord(pid: 700, ppid: 1, name: "sing-box", path: "/opt/homebrew/bin/sing-box")
+    let rig = Rig(
+        flows: [flow(9001, to: IPAddress("140.82.112.21")!), flow(9002, to: telegramRemote)],
+        action: .block, extraProcesses: [singBox]
+    )
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.engine.proxyClient == "sing-box")
+    let statuses = rig.engine.appFlows.values.flatMap(\.values).joined().map(\.status)
+    #expect(statuses.count == 2)
+    #expect(statuses.allSatisfy { $0 == .proxyClient("sing-box") })
+    #expect(rig.routeEvents == [.proxyClient(name: "sing-box")])
+    #expect(rig.routeJournal == [.proxyClient(name: "sing-box")])
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func dropWithoutFilterActsAsWarn() async {
+    let rig = Rig(flows: [leakFlow()], action: .drop)
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.processes.count(SIGKILL) == 0)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func existingIPBlockUnaffected() async {
+    let prober = FakeProber()
+    let rig = Rig(flows: [leakFlow()], prober: prober, action: .kill, ip: snapshot("95.165.10.20", country: "RU"))
+    await rig.start()
+    await rig.tick()
+
+    #expect(rig.engine.phase == .blocked(.notAllowed(IPAddress("95.165.10.20")!, country: "RU")))
+    #expect(rig.processes.pids(sent: SIGSTOP) == [9001, 9002])
+    #expect(rig.processes.count(SIGKILL) == 0)
+    #expect(rig.events.count == 1)
+    #expect(rig.events.contains { if case .blocked(_, ["Cursor"]) = $0 { true } else { false } })
+    #expect(rig.environment.resolves == 0)
+    #expect(prober.calls.isEmpty)
+    #expect(rig.status(9001, leakRemote)?.status == .referenceBlocked)
+    #expect(rig.routeJournal.isEmpty)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    rig.engine.shutdown()
+}

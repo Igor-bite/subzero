@@ -75,6 +75,8 @@ public enum KillCause: Equatable, Sendable {
     case dnsLeak
     /// No allowed IP came back within the grace period.
     case graceExpired
+    /// A connection went around the VPN and the route rule says "kill".
+    case routeLeak
 }
 
 /// Things worth telling the user about. Delivered once per occurrence, on the main actor.
@@ -89,6 +91,13 @@ public enum GuardEvent: Equatable, Sendable {
     case pauseEnded
     /// A DNS leak whose action is "warn" (apps keep running). Sent once per resolver.
     case dnsWarning(DNSLeak)
+    /// A connection of a protected app goes around the VPN. Once per app, path and network.
+    /// `action` is what was done: "drop" without the filter is reported as "warn".
+    case routeLeak(app: String, host: String?, remote: String, action: RouteLeakAction)
+    /// A protected app uses a path that is neither the reference nor labelled. Once per app, path and network.
+    case routeUnknownPath(app: String, path: String)
+    /// A VPN/proxy client with its own TUN decides paths inside itself. Once per network.
+    case proxyClient(name: String)
 }
 
 /// A row in the "Safari" list: a site protected or frozen by hand, with its tabs.

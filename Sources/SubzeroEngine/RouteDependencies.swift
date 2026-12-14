@@ -1,0 +1,115 @@
+import Darwin
+import Foundation
+import Synchronization
+import SubzeroCore
+import SubzeroSystem
+
+/// Live connections of given processes. `SocketScanner` (libproc) is the real one.
+public protocol FlowSource: Sendable {
+    func flows(for pids: Set<Int32>) async -> [Flow]
+}
+
+/// Path fingerprints by TTL-limited probes. `HopProber` is the real one.
+public protocol PathProbing: Sendable {
+    func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState
+}
+
+extension SocketScanner: FlowSource {}
+extension HopProber: PathProbing {}
+
+/// What the route monitor asks of the system besides connections and probes.
+/// The synchronous calls make syscalls: the monitor runs them off the main actor.
+public protocol RouteEnvironment: Sendable {
+    func interfaces() -> [NetInterface]
+    /// BSD name of the interface the system routes `remote` through.
+    func routeInterface(for remote: IPAddress) -> String?
+    func networkKey() -> NetworkKey
+    /// IPv4 addresses of `host`; empty when it does not resolve in time.
+    func resolve(_ host: String) async -> [IPAddress]
+    /// PTR name of `ip`; nil when there is none in time.
+    func reverseName(_ ip: IPAddress) async -> String?
+}
+
+/// The real environment: interface table, routing table, gateway, system resolver.
+public struct SystemRouteEnvironment: RouteEnvironment {
+    static let resolveTimeout: TimeInterval = 5
+    static let reverseTimeout: TimeInterval = 2
+
+    public init() {}
+
+    public func interfaces() -> [NetInterface] { InterfaceTable.current() }
+
+    public func routeInterface(for remote: IPAddress) -> String? { RouteLookup.interfaceName(for: remote) }
+
+    public func networkKey() -> NetworkKey { NetworkIdentity.current() }
+
+    /// getaddrinfo cannot be cancelled, so a stuck lookup is abandoned, not awaited.
+    public func resolve(_ host: String) async -> [IPAddress] {
+        await withCheckedContinuation { (continuation: CheckedContinuation<[IPAddress], Never>) in
+            let once = Once()
+            DispatchQueue.global(qos: .utility).async {
+                let result = Self.blockingResolve(host)
+                if once.claim() { continuation.resume(returning: result) }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.resolveTimeout) {
+                if once.claim() { continuation.resume(returning: []) }
+            }
+        }
+    }
+
+    public func reverseName(_ ip: IPAddress) async -> String? {
+        await ReverseDNS.name(for: ip, timeout: Self.reverseTimeout)
+    }
+
+    static func blockingResolve(_ host: String) -> [IPAddress] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var list: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &list) == 0, let first = list else { return [] }
+        defer { freeaddrinfo(list) }
+        var result: [IPAddress] = []
+        for entry in sequence(first: first, next: { $0.pointee.ai_next }) {
+            guard entry.pointee.ai_family == AF_INET, let sa = entry.pointee.ai_addr else { continue }
+            let address = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                var raw = sin.pointee.sin_addr
+                return IPAddress(bytes: withUnsafeBytes(of: &raw) { Array($0) })
+            }
+            if let address, !result.contains(address) { result.append(address) }
+        }
+        return result
+    }
+}
+
+/// Everything the route monitor talks to. Tests plug in fakes.
+public struct RouteDependencies: Sendable {
+    public var flows: any FlowSource
+    public var prober: any PathProbing
+    public var environment: any RouteEnvironment
+    /// Where path labels are kept; `nil` keeps them in memory only.
+    public var labels: PathLabelStore?
+
+    public init(flows: any FlowSource, prober: any PathProbing, environment: any RouteEnvironment, labels: PathLabelStore?) {
+        self.flows = flows
+        self.prober = prober
+        self.environment = environment
+        self.labels = labels
+    }
+
+    /// libproc sockets, ICMP probes, the system's tables and the default label file.
+    public static var system: RouteDependencies {
+        RouteDependencies(flows: SocketScanner(), prober: HopProber(), environment: SystemRouteEnvironment(), labels: PathLabelStore())
+    }
+}
+
+/// Lets exactly one of several racing callbacks through.
+private final class Once: Sendable {
+    private let claimed = Mutex(false)
+
+    func claim() -> Bool {
+        claimed.withLock { claimed in
+            defer { claimed = true }
+            return !claimed
+        }
+    }
+}

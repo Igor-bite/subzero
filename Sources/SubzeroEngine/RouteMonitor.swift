@@ -1,0 +1,647 @@
+import Foundation
+import Observation
+import SubzeroCore
+import SubzeroSystem
+
+/// A connection of a protected app and what Subzero makes of its path.
+public struct FlowStatus: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let flow: Flow
+    /// BSD name of the interface the connection goes out through; nil when unknown.
+    public let interface: String?
+    /// The connection's path, once its fingerprint is known.
+    public let key: PathKey?
+    public let status: RouteStatus
+    /// Reverse DNS name of the remote address: a hint, never proof.
+    public let ptrName: String?
+
+    public init(id: String, flow: Flow, interface: String?, key: PathKey?, status: RouteStatus, ptrName: String?) {
+        self.id = id
+        self.flow = flow
+        self.interface = interface
+        self.key = key
+        self.status = status
+        self.ptrName = ptrName
+    }
+}
+
+/// A path of the current network: a reference of the IP check, a labelled one, or one apps use.
+public struct KnownPath: Identifiable, Equatable, Sendable {
+    public let id: PathKey
+    /// The user's label in the current network.
+    public let label: PathLabel?
+    /// The IP check goes this way.
+    public let isReference: Bool
+    /// Connections on it count as going around the VPN without a label (tunnel reference, physical interface).
+    public let autoLeak: Bool
+    /// Protected apps with connections on it right now.
+    public let apps: [String]
+
+    public init(id: PathKey, label: PathLabel?, isReference: Bool, autoLeak: Bool, apps: [String]) {
+        self.id = id
+        self.label = label
+        self.isReference = isReference
+        self.autoLeak = autoLeak
+        self.apps = apps
+    }
+}
+
+/// Watches the connections of protected apps and judges their paths (libproc source, no filter).
+///
+/// Everything slow (socket scans, route lookups, ICMP probes, DNS) runs in detached
+/// tasks; results come back to the main actor and are dropped when the network
+/// changed in between. `GuardEngine` owns enforcement: the monitor only says what
+/// it found (`onOutcome`) and that the network changed (`onNetworkChange`).
+@MainActor
+@Observable
+final class RouteMonitor {
+    struct Inputs {
+        var config: GuardConfig
+        /// The IP check's verdict is "allowed" and still current.
+        var referenceAllowed: Bool
+        /// Protection is paused: statuses only, no reactions.
+        var paused: Bool
+    }
+
+    enum Report: Equatable {
+        case leak(app: String, host: String?, remote: String, path: String, action: RouteLeakAction)
+        case otherPath(app: String, path: String)
+        case proxyClient(String)
+        case referenceSplit([String])
+    }
+
+    struct Outcome {
+        /// New findings, each once per network.
+        var reports: [Report] = []
+        /// Rules with a leak while the action is "block": they should stand frozen.
+        var freeze: Set<UUID> = []
+        /// Rules with a new leaking connection while the action is "kill".
+        var kill: Set<UUID> = []
+
+        var isEmpty: Bool { reports.isEmpty && freeze.isEmpty && kill.isEmpty }
+    }
+
+    struct ProbeKey: Hashable, Sendable {
+        let network: String
+        let interface: String
+        let address: IPAddress
+    }
+
+    struct Scan: Sendable {
+        let key: NetworkKey
+        let interfaces: [NetInterface]
+        let flows: [Flow]
+        /// Interface the system routes each remote address through.
+        let routes: [IPAddress: String]
+    }
+
+    struct ReferenceProbe: Sendable {
+        let address: IPAddress
+        let interface: NetInterface
+        let state: FingerprintState
+    }
+
+    private enum ReportKey: Hashable {
+        case path(UUID, PathKey)
+        case address(UUID, IPAddress)
+        case proxy
+        case split
+    }
+
+    static let scanInterval: TimeInterval = 1.9
+    static let cachePeriod: TimeInterval = 600
+    static let referencePeriod: TimeInterval = 600
+    static let probeLimit = 4
+    static let lookupLimit = 2
+    static let cacheLimit = 4096
+    /// Name for a proxy client seen by its signs only (same as `routeStatus` uses for fake IPs).
+    static let unnamedClient = "VPN-клиент"
+
+    // MARK: Published (GuardEngine forwards these)
+
+    private(set) var appFlows: [UUID: [Int32: [FlowStatus]]] = [:]
+    private(set) var knownPaths: [KnownPath] = []
+    private(set) var proxyClient: String?
+    private(set) var networkKey: NetworkKey?
+
+    // MARK: Wiring
+
+    /// Current settings and verdict; nil when the engine is not running.
+    @ObservationIgnored var inputs: (@MainActor () -> Inputs?)?
+    @ObservationIgnored var onOutcome: (@MainActor (Outcome) -> Void)?
+    @ObservationIgnored var onNetworkChange: (@MainActor () -> Void)?
+
+    // MARK: Private state
+
+    @ObservationIgnored private let dependencies: RouteDependencies
+    @ObservationIgnored private let probeLimiter = Limiter(RouteMonitor.probeLimit)
+    @ObservationIgnored private let lookupLimiter = Limiter(RouteMonitor.lookupLimit)
+    @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
+    @ObservationIgnored private var referenceTask: Task<Void, Never>?
+    /// Every background read of the network gets a number; an older read never overrides a newer one.
+    @ObservationIgnored private var sequence = 0
+    @ObservationIgnored private var adoptedSequence = 0
+
+    @ObservationIgnored private var lastScan = Date.distantPast
+    @ObservationIgnored private var scan: Scan?
+    @ObservationIgnored private var owners: [Int32: UUID] = [:]
+    @ObservationIgnored private var runningClient: String?
+    @ObservationIgnored private var interfaceNames: [String: String] = [:]
+
+    @ObservationIgnored private var references: [PathKey] = []
+    @ObservationIgnored private var referenceAt: Date?
+    @ObservationIgnored private var referenceStale = false
+
+    @ObservationIgnored private var fingerprints: [ProbeKey: (state: FingerprintState, at: Date)] = [:]
+    @ObservationIgnored private var probing: Set<ProbeKey> = []
+    @ObservationIgnored private var names: [IPAddress: (name: String?, at: Date)] = [:]
+    @ObservationIgnored private var naming: Set<IPAddress> = []
+
+    @ObservationIgnored private var book: PathLabelBook?
+    /// What was reported in the current network.
+    @ObservationIgnored private var reported: Set<ReportKey> = []
+    /// Connections already answered with a kill.
+    @ObservationIgnored private var killedFlows: Set<String> = []
+
+    init(dependencies: RouteDependencies) {
+        self.dependencies = dependencies
+    }
+
+    private var isEnabled: Bool { inputs?()?.config.routeMonitor == true }
+
+    // MARK: Entry points
+
+    /// On the reconcile cadence: scans the connections of `owners` (pid → rule) at most every 1.9 s.
+    /// - Parameter processes: the full process list, for spotting proxy clients.
+    func update(owners: [Int32: UUID], processes: [ProcessRecord]) {
+        guard let inputs = inputs?(), inputs.config.routeMonitor else { return }
+        let now = Date()
+        guard scanTask == nil, now.timeIntervalSince(lastScan) >= Self.scanInterval else { return }
+        lastScan = now
+        sequence += 1
+        let number = sequence
+        let client = ProxyClients.runningClient(in: processes, extra: inputs.config.routeProxyClients)
+        let environment = dependencies.environment
+        let source = dependencies.flows
+        let pids = Set(owners.keys)
+        scanTask = launch { [weak self] in
+            let scan = await Self.read(environment: environment, source: source, pids: pids)
+            await self?.finishScan(scan, owners: owners, client: client, sequence: number)
+        }
+    }
+
+    /// After an IP check: (re)builds the reference paths when the verdict is "allowed"
+    /// and they are missing, older than 10 minutes or from before a network change.
+    func checkCompleted() {
+        guard let inputs = inputs?(), inputs.config.routeMonitor, inputs.referenceAllowed, referenceTask == nil else { return }
+        if let at = referenceAt, !referenceStale, Date().timeIntervalSince(at) < Self.referencePeriod { return }
+        referenceStale = false
+        sequence += 1
+        let number = sequence
+        let depth = inputs.config.routeProbeDepth
+        let environment = dependencies.environment
+        let prober = dependencies.prober
+        let limiter = probeLimiter
+        referenceTask = launch { [weak self] in
+            let probes = await Self.probeReferences(environment: environment, prober: prober, limiter: limiter, depth: depth)
+            await self?.finishReference(probes.key, probes.results, sequence: number)
+        }
+    }
+
+    /// The system reported a network change: look again soon and rebuild the reference after the next check.
+    func networkMayHaveChanged() {
+        referenceStale = true
+        lastScan = .distantPast
+    }
+
+    /// Fingerprints of another depth do not compare: drop them and rebuild the reference.
+    func depthChanged() {
+        fingerprints = [:]
+        referenceStale = true
+    }
+
+    /// Monitor turned off or engine stopped: forget everything, cancel background work.
+    func stop() {
+        for task in tasks.values { task.cancel() }
+        tasks = [:]
+        scanTask = nil
+        referenceTask = nil
+        probing = []
+        naming = []
+        lastScan = .distantPast
+        scan = nil
+        owners = [:]
+        runningClient = nil
+        references = []
+        referenceAt = nil
+        referenceStale = false
+        fingerprints = [:]
+        reported = []
+        killedFlows = []
+        if !appFlows.isEmpty { appFlows = [:] }
+        if !knownPaths.isEmpty { knownPaths = [] }
+        if proxyClient != nil { proxyClient = nil }
+        if networkKey != nil { networkKey = nil }
+    }
+
+    // MARK: Labels
+
+    func setLabel(_ key: PathKey, _ label: PathLabel?) throws {
+        guard let network = networkKey?.id else { return }
+        var updated = labelBook()
+        updated.networks[network, default: [:]][key] = label
+        if updated.networks[network]?.isEmpty == true { updated.networks[network] = nil }
+        book = updated
+        try dependencies.labels?.save(updated)
+    }
+
+    func forgetLabels() throws {
+        guard let network = networkKey?.id else { return }
+        var updated = labelBook()
+        guard updated.networks.removeValue(forKey: network) != nil else { return }
+        book = updated
+        try dependencies.labels?.save(updated)
+    }
+
+    /// Read once, on first use: nothing touches the file while the monitor is off.
+    private func labelBook() -> PathLabelBook {
+        if let book { return book }
+        let loaded = dependencies.labels?.load() ?? PathLabelBook()
+        book = loaded
+        return loaded
+    }
+
+    // MARK: Background work
+
+    @discardableResult
+    private func launch(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task.detached(priority: .utility) { [weak self] in
+            await work()
+            await self?.finished(id)
+        }
+        tasks[id] = task
+        return task
+    }
+
+    private func finished(_ id: UUID) {
+        tasks[id] = nil
+    }
+
+    nonisolated private static func read(environment: any RouteEnvironment, source: any FlowSource, pids: Set<Int32>) async -> Scan {
+        let key = environment.networkKey()
+        let interfaces = environment.interfaces()
+        let flows = pids.isEmpty ? [] : await source.flows(for: pids)
+        var routes: [IPAddress: String] = [:]
+        for remote in Set(flows.map(\.remote)) {
+            if let name = environment.routeInterface(for: remote) { routes[remote] = name }
+        }
+        return Scan(key: key, interfaces: interfaces, flows: flows, routes: routes)
+    }
+
+    nonisolated private static func probeReferences(
+        environment: any RouteEnvironment, prober: any PathProbing, limiter: Limiter, depth: Int
+    ) async -> (key: NetworkKey, results: [ReferenceProbe]) {
+        let key = environment.networkKey()
+        let hosts = IPProbe.ipv4Services.compactMap { $0.host() }
+        let resolved = await withTaskGroup(of: [IPAddress].self) { group in
+            for host in hosts { group.addTask { await environment.resolve(host) } }
+            var all = Set<IPAddress>()
+            for await addresses in group { all.formUnion(addresses) }
+            return all.sorted()
+        }
+        let interfaces = environment.interfaces()
+        let routed: [(IPAddress, NetInterface)] = resolved.compactMap { address in
+            guard let name = environment.routeInterface(for: address),
+                  let interface = interfaces.first(where: { $0.name == name }) else { return nil }
+            return (address, interface)
+        }
+        let results = await withTaskGroup(of: ReferenceProbe.self) { group in
+            for (address, interface) in routed {
+                group.addTask {
+                    ReferenceProbe(address: address, interface: interface, state: await probe(prober, limiter, address, depth))
+                }
+            }
+            var all: [ReferenceProbe] = []
+            for await result in group { all.append(result) }
+            return all.sorted { $0.address < $1.address }
+        }
+        return (key, results)
+    }
+
+    /// One probe, waiting its turn: at most `probeLimit` run at once.
+    nonisolated private static func probe(_ prober: any PathProbing, _ limiter: Limiter, _ address: IPAddress, _ depth: Int) async -> FingerprintState {
+        await limiter.acquire()
+        let state = Task.isCancelled ? FingerprintState.unknown : await prober.fingerprint(to: address, depth: depth)
+        await limiter.release()
+        return state
+    }
+
+    private func requestProbe(_ key: ProbeKey, depth: Int) {
+        guard probing.insert(key).inserted else { return }
+        let prober = dependencies.prober
+        let limiter = probeLimiter
+        launch { [weak self] in
+            let state = await Self.probe(prober, limiter, key.address, depth)
+            await self?.finishProbe(key, state)
+        }
+    }
+
+    /// PTR name from the cache; starts a lookup (at most `lookupLimit` at once) when missing or old.
+    /// Misses are cached too, so an address without a name is not asked again every scan.
+    private func lookupName(_ ip: IPAddress, now: Date) -> String? {
+        if let cached = names[ip], now.timeIntervalSince(cached.at) < Self.cachePeriod { return cached.name }
+        if naming.insert(ip).inserted {
+            let environment = dependencies.environment
+            let limiter = lookupLimiter
+            launch { [weak self] in
+                await limiter.acquire()
+                let name = Task.isCancelled ? nil : await environment.reverseName(ip)
+                await limiter.release()
+                await self?.finishName(ip, name)
+            }
+        }
+        return names[ip]?.name
+    }
+
+    // MARK: Results (main actor)
+
+    private func finishScan(_ result: Scan, owners: [Int32: UUID], client: String?, sequence number: Int) {
+        scanTask = nil
+        guard !Task.isCancelled, isEnabled, adopt(result.key, sequence: number) else { return }
+        scan = result
+        self.owners = owners
+        runningClient = client
+        for interface in result.interfaces { interfaceNames[interface.key] = interface.name }
+        evaluate()
+    }
+
+    private func finishReference(_ key: NetworkKey, _ probes: [ReferenceProbe], sequence number: Int) {
+        referenceTask = nil
+        guard !Task.isCancelled, isEnabled, adopt(key, sequence: number) else { return }
+        let now = Date()
+        var paths: [PathKey] = []
+        for probe in probes where probe.state != .unknown {
+            fingerprints[ProbeKey(network: key.id, interface: probe.interface.key, address: probe.address)] = (probe.state, now)
+            interfaceNames[probe.interface.key] = probe.interface.name
+            guard case .known(let fingerprint) = probe.state else { continue }
+            let path = PathKey(interface: probe.interface.key, fingerprint: fingerprint)
+            if !paths.contains(path) { paths.append(path) }
+        }
+        references = paths
+        // Without a single reference the next allowed check tries again.
+        referenceAt = paths.isEmpty ? nil : now
+        var outcome = Outcome()
+        if paths.count > 1, reported.insert(.split).inserted {
+            outcome.reports.append(.referenceSplit(paths.map(describe)))
+        }
+        evaluate(adding: outcome)
+    }
+
+    private func finishProbe(_ key: ProbeKey, _ state: FingerprintState) {
+        probing.remove(key)
+        // A probe that started in another network says nothing about this one.
+        guard !Task.isCancelled, isEnabled, key.network == networkKey?.id, state != .unknown else { return }
+        if fingerprints.count >= Self.cacheLimit { pruneFingerprints(now: Date()) }
+        fingerprints[key] = (state, Date())
+        evaluate()
+    }
+
+    private func finishName(_ ip: IPAddress, _ name: String?) {
+        naming.remove(ip)
+        guard !Task.isCancelled, isEnabled else { return }
+        let now = Date()
+        if names.count >= Self.cacheLimit { names = names.filter { now.timeIntervalSince($0.value.at) < Self.cachePeriod } }
+        let changed = names[ip]?.name != name
+        names[ip] = (name, now)
+        if changed { evaluate() }
+    }
+
+    /// Takes the network a background read saw. A different network than the current one
+    /// resets everything tied to it (reference, fingerprints, reports) and tells the engine.
+    /// Returns false for a read older than the one that set the current network.
+    private func adopt(_ key: NetworkKey, sequence number: Int) -> Bool {
+        if let current = networkKey, current.id == key.id {
+            adoptedSequence = max(adoptedSequence, number)
+            return true
+        }
+        guard number > adoptedSequence else { return false }
+        let changed = networkKey != nil
+        networkKey = key
+        adoptedSequence = number
+        if changed {
+            references = []
+            referenceAt = nil
+            fingerprints = [:]
+            reported = []
+            killedFlows = []
+            onNetworkChange?()
+        }
+        return true
+    }
+
+    private func pruneFingerprints(now: Date) {
+        fingerprints = fingerprints.filter { now.timeIntervalSince($0.value.at) < Self.cachePeriod }
+    }
+
+    // MARK: Judging
+
+    /// Re-judges the last scan against the current reference, labels, cache and settings,
+    /// publishes the result and hands new findings to the engine.
+    func evaluate(adding pending: Outcome = Outcome()) {
+        guard let inputs = inputs?(), inputs.config.routeMonitor else { return }
+        let config = inputs.config
+        let now = Date()
+        let network = networkKey?.id ?? NetworkKey(gateway: nil, gatewayMAC: nil).id
+        let labels = networkKey.map { labelBook().networks[$0.id] ?? [:] } ?? [:]
+        let interfaces = scan?.interfaces ?? []
+
+        // Proxy clients: a known process owns every tunnel; a userspace stack answers for the reference.
+        var client = runningClient
+        var proxyInterfaces: [String: String] = [:]
+        if let client {
+            for interface in interfaces where interface.kind == .tunnel { proxyInterfaces[interface.key] = client }
+        }
+        for reference in references
+        where proxyInterfaces[reference.interface] == nil && ProxyClients.looksLikeUserspaceStack(reference.fingerprint) {
+            proxyInterfaces[reference.interface] = Self.unnamedClient
+            client = client ?? Self.unnamedClient
+        }
+        let context = RouteContext(
+            references: references, referenceAllowed: inputs.referenceAllowed, labels: labels,
+            allowed: config.routeAllowed, proxyInterfaces: proxyInterfaces
+        )
+        let rules = Dictionary(config.apps.filter(\.enabled).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let action = config.routeLeakAction
+
+        var outcome = pending
+        var grouped: [UUID: [Int32: [FlowStatus]]] = [:]
+        var paths: [PathKey: (apps: Set<String>, autoLeak: Bool)] = [:]
+        var live = Set<String>()
+
+        for flow in scan?.flows ?? [] {
+            guard let ruleID = owners[flow.pid], let rule = rules[ruleID] else { continue }
+            let id = Self.flowID(flow)
+            live.insert(id)
+            let interface = flow.local.flatMap { InterfaceTable.interface(owning: $0, in: interfaces) }
+            let routeMatches = interface != nil && scan?.routes[flow.remote] == interface?.name
+            let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
+            let fingerprint = probeKey.flatMap { fresh($0, now: now) } ?? .unknown
+            let status = routeStatus(
+                flow: flow, interface: interface, routeMatchesFlow: routeMatches, fingerprint: fingerprint,
+                appAllowed: rule.routeAllowed, context: context
+            )
+            var path: PathKey?
+            if case .known(let known) = fingerprint, let interface { path = PathKey(interface: interface.key, fingerprint: known) }
+
+            // An automatic leak is decided without a fingerprint, but it is still taken so the path can be labelled.
+            if fingerprint == .unknown, routeMatches, let probeKey, status == .checking || status == .leak(auto: true) {
+                requestProbe(probeKey, depth: config.routeProbeDepth)
+            }
+            let ptr = flow.host == nil && status != .local ? lookupName(flow.remote, now: now) : nil
+
+            grouped[ruleID, default: [:]][flow.pid, default: []].append(
+                FlowStatus(id: id, flow: flow, interface: interface?.name, key: path, status: status, ptrName: ptr)
+            )
+            if let path {
+                paths[path, default: ([], false)].apps.insert(rule.name)
+                if status == .leak(auto: true) { paths[path]?.autoLeak = true }
+            }
+            if case .proxyClient(let name) = status, client == nil { client = name }
+
+            let reaction = routeReaction(status, action: action, canDrop: false)
+            guard !inputs.paused, reaction != .none else { continue }
+            switch status {
+            case .leak:
+                // Once per app and path, or per address while the path is not known yet.
+                let byAddress = ReportKey.address(ruleID, flow.remote)
+                let byPath = path.map { ReportKey.path(ruleID, $0) }
+                let seen = reported.contains(byAddress) || byPath.map(reported.contains) == true
+                reported.insert(byAddress)
+                if let byPath { reported.insert(byPath) }
+                if !seen {
+                    outcome.reports.append(.leak(
+                        app: rule.name, host: flow.host ?? ptr, remote: Self.remoteText(flow),
+                        path: path.map(describe) ?? interface?.name ?? "?", action: Self.effectiveAction(reaction)
+                    ))
+                }
+                if reaction == .freeze { outcome.freeze.insert(ruleID) }
+                if reaction == .kill, killedFlows.insert(id).inserted { outcome.kill.insert(ruleID) }
+            case .otherPath:
+                if let path, reported.insert(.path(ruleID, path)).inserted {
+                    outcome.reports.append(.otherPath(app: rule.name, path: describe(path)))
+                }
+            default:
+                break
+            }
+        }
+        killedFlows.formIntersection(live)
+
+        if let client, !inputs.paused, action != .off, reported.insert(.proxy).inserted {
+            outcome.reports.append(.proxyClient(client))
+        }
+
+        for (rule, byPID) in grouped {
+            for (pid, flows) in byPID {
+                grouped[rule]?[pid] = flows.sorted {
+                    ($0.flow.remote, $0.flow.remotePort, $0.flow.localPort) < ($1.flow.remote, $1.flow.remotePort, $1.flow.localPort)
+                }
+            }
+        }
+        if appFlows != grouped { appFlows = grouped }
+
+        for reference in references where paths[reference] == nil { paths[reference] = ([], false) }
+        for key in labels.keys where paths[key] == nil { paths[key] = ([], false) }
+        let known = paths.map { key, value in
+            KnownPath(id: key, label: labels[key], isReference: references.contains(key), autoLeak: value.autoLeak, apps: value.apps.sorted())
+        }.sorted { lhs, rhs in
+            if lhs.isReference != rhs.isReference { return lhs.isReference }
+            return (interfaceNames[lhs.id.interface] ?? lhs.id.interface, lhs.id.fingerprint.display)
+                < (interfaceNames[rhs.id.interface] ?? rhs.id.interface, rhs.id.fingerprint.display)
+        }
+        if knownPaths != known { knownPaths = known }
+        if proxyClient != client { proxyClient = client }
+
+        if !outcome.isEmpty { onOutcome?(outcome) }
+    }
+
+    private func fresh(_ key: ProbeKey, now: Date) -> FingerprintState? {
+        guard let entry = fingerprints[key], now.timeIntervalSince(entry.at) < Self.cachePeriod else { return nil }
+        return entry.state
+    }
+
+    /// `en0 · 192.168.1.1 → * → *`
+    private func describe(_ path: PathKey) -> String {
+        "\(interfaceNames[path.interface] ?? path.interface) · \(path.fingerprint.display)"
+    }
+
+    private static func flowID(_ flow: Flow) -> String {
+        "\(flow.pid)/\(flow.proto.rawValue)/\(flow.local?.description ?? "*"):\(flow.localPort)>\(flow.remote):\(flow.remotePort)"
+    }
+
+    /// `1.2.3.4:443`, `[2001:db8::1]:443`
+    private static func remoteText(_ flow: Flow) -> String {
+        flow.remote.isV4 ? "\(flow.remote):\(flow.remotePort)" : "[\(flow.remote)]:\(flow.remotePort)"
+    }
+
+    /// What is actually done: without a filter nothing can drop a connection, so "drop" warns.
+    private static func effectiveAction(_ reaction: RouteReaction) -> RouteLeakAction {
+        switch reaction {
+        case .none: .off
+        case .notify: .warn
+        case .drop: .drop
+        case .freeze: .block
+        case .kill: .kill
+        }
+    }
+
+    // MARK: Tests
+
+    /// Lets the next `update` scan regardless of the cadence.
+    func resetCadence() {
+        lastScan = .distantPast
+    }
+
+    /// Waits for the scan in flight, if any, to be applied.
+    func waitForScan() async {
+        await scanTask?.value
+    }
+
+    /// Waits until no background work is left (scans, reference, probes, lookups).
+    func settle() async {
+        while let task = tasks.values.first {
+            await task.value
+        }
+    }
+
+    var probesInFlight: Int { probing.count }
+}
+
+/// Lets at most `limit` callers between `acquire` and `release`; the rest wait in order.
+actor Limiter {
+    private let limit: Int
+    private var running = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    init(_ limit: Int) {
+        self.limit = limit
+    }
+
+    func acquire() async {
+        if running < limit {
+            running += 1
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    /// Hands the slot to the next waiter, if any.
+    func release() {
+        if waiting.isEmpty {
+            running -= 1
+        } else {
+            waiting.removeFirst().resume()
+        }
+    }
+}

@@ -75,6 +75,19 @@ public final class GuardEngine {
     public private(set) var now = Date()
     /// History of statuses, IP changes, freezes and kills.
     public let journal: Journal
+    /// Protected rules frozen because a connection went around the VPN (route action "block").
+    public private(set) var routeFrozenRuleIDs: Set<UUID> = []
+
+    // MARK: Routes (published by the route monitor)
+
+    /// Connections of protected apps with their path status, per rule and pid. Empty while the monitor is off.
+    public var appFlows: [UUID: [Int32: [FlowStatus]]] { routes.appFlows }
+    /// Paths of the current network: references, labelled ones, ones apps use.
+    public var knownPaths: [KnownPath] { routes.knownPaths }
+    /// A VPN/proxy client whose paths cannot be checked from outside, if one is recognised.
+    public var proxyClient: String? { routes.proxyClient }
+    /// The network the monitor last saw; nil while it is off.
+    public var networkKey: NetworkKey? { routes.networkKey }
 
     /// Called on the main actor for every `GuardEvent`.
     @ObservationIgnored
@@ -127,6 +140,9 @@ public final class GuardEngine {
     @ObservationIgnored private var ticker: Timer?
     @ObservationIgnored private var networkMonitor: NetworkChangeMonitor?
     @ObservationIgnored private var sleepMonitor: SleepWakeMonitor?
+    @ObservationIgnored let routes: RouteMonitor
+    /// Route-frozen rules the user unfroze: they run until the network changes.
+    @ObservationIgnored private var routeOverrides: Set<UUID> = []
 
     /// - Parameters:
     ///   - store: where the config is loaded from and saved to.
@@ -136,6 +152,7 @@ public final class GuardEngine {
     ///   - safari: link to the Safari extension; `nil` leaves Safari alone.
     ///   - journal: where the history is kept; `nil` keeps it in memory only.
     ///   - observesSystem: react to network changes and sleep/wake. Turn off in tests.
+    ///   - routes: what the route monitor scans, probes and asks.
     public init(
         store: ConfigStore = .standard,
         defaults: UserDefaults? = .standard,
@@ -143,9 +160,11 @@ public final class GuardEngine {
         processes: any ProcessControlling = SystemProcessController(),
         safari: (any SafariLinking)? = SafariChannel(),
         journal: JournalStore? = JournalStore(),
-        observesSystem: Bool = true
+        observesSystem: Bool = true,
+        routes: RouteDependencies = .system
     ) {
         self.store = store
+        self.routes = RouteMonitor(dependencies: routes)
         self.journal = Journal(store: journal)
         self.defaults = defaults
         self.probe = probe
@@ -159,6 +178,9 @@ public final class GuardEngine {
         if let saved = defaults?.stringArray(forKey: Self.manualSitesKey) {
             manualSiteFreezes = saved.filter { SafariSite.site(id: $0) != nil }
         }
+        self.routes.inputs = { [weak self] in self?.routeInputs }
+        self.routes.onOutcome = { [weak self] in self?.applyRouteOutcome($0) }
+        self.routes.onNetworkChange = { [weak self] in self?.releaseRouteFreezes() }
     }
 
     // MARK: Lifecycle
@@ -212,6 +234,9 @@ public final class GuardEngine {
         processes.send(SIGCONT, to: Set(targets).union(frozenPIDs))
         frozenPIDs.removeAll()
         frozenRuleIDs.removeAll()
+        routes.stop()
+        routeFrozenRuleIDs.removeAll()
+        routeOverrides.removeAll()
         // Normal quit: Safari releases every tab (a crash leaves the heartbeat to go stale).
         try? safari?.publish(makeSafariCommand(active: false))
         if !journalFrozen.isEmpty {
@@ -294,7 +319,7 @@ public final class GuardEngine {
                 id: rule.id, name: rule.name, kind: rule.kind, isProtected: true,
                 state: appStates[rule.id] ?? .notRunning,
                 isManuallyFrozen: manualKinds.contains(rule.kind),
-                isOverridden: overrides.contains(rule.id)
+                isOverridden: overrides.contains(rule.id) || routeOverrides.contains(rule.id)
             )
         }
         for entry in manualFreezes where !ruleKinds.contains(entry.kind) {
@@ -381,6 +406,7 @@ public final class GuardEngine {
     /// a pause restored after an update restart then skips even the fail-closed freeze on start.
     public func pause(until date: Date) {
         pausedUntil = date
+        releaseRouteFreezes()
         tick()
     }
 
@@ -409,6 +435,7 @@ public final class GuardEngine {
     public func freezeManually(kind: AppRuleKind, name: String) {
         if let rule = enabledRules.first(where: { $0.kind == kind }) {
             overrides.remove(rule.id)
+            routeOverrides.remove(rule.id)
         }
         if !manualFreezes.contains(where: { $0.kind == kind }) {
             manualFreezes.append(ManualFreeze(id: UUID(), name: name, kind: kind))
@@ -429,6 +456,11 @@ public final class GuardEngine {
         saveManualFreezes()
         if app.isProtected && shouldBlock {
             overrides.insert(app.id)
+        }
+        // Frozen because of a route: runs until the network changes.
+        if routeFrozenRuleIDs.contains(app.id) {
+            routeFrozenRuleIDs.remove(app.id)
+            routeOverrides.insert(app.id)
         }
         reconcile(force: true)
         if app.state == .frozen {
@@ -492,6 +524,126 @@ public final class GuardEngine {
         recordTargets(byUser: true)
     }
 
+    // MARK: User actions: routes
+
+    /// Labels a path of the current network (`nil` removes the label). Labelling it "through VPN"
+    /// releases apps frozen because of a route.
+    public func label(_ key: PathKey, as label: PathLabel?) {
+        do {
+            try routes.setLabel(key, label)
+        } catch {
+            lastError = error.localizedDescription
+        }
+        if label == .vpn { releaseRouteFreezes() }
+        routes.evaluate()
+    }
+
+    public func forgetLabelsOfCurrentNetwork() {
+        do {
+            try routes.forgetLabels()
+        } catch {
+            lastError = error.localizedDescription
+        }
+        routes.evaluate()
+    }
+
+    /// Lets a destination bypass the tunnel: for one app, or for all of them when `app` is nil.
+    public func allowDestination(_ entry: RouteAllowEntry, for app: UUID?) {
+        if let app {
+            guard let index = config.apps.firstIndex(where: { $0.id == app }),
+                  !config.apps[index].routeAllowed.contains(entry) else { return }
+            config.apps[index].routeAllowed.append(entry)
+        } else {
+            guard !config.routeAllowed.contains(entry) else { return }
+            config.routeAllowed.append(entry)
+        }
+    }
+
+    // MARK: Routes
+
+    private var routeInputs: RouteMonitor.Inputs? {
+        guard started else { return nil }
+        return RouteMonitor.Inputs(
+            config: config,
+            referenceAllowed: verdict?.isAllowed == true && !networkChangePending && !sleeping,
+            paused: pausedUntil.map { $0 > Date() } ?? false
+        )
+    }
+
+    /// Journal and notify what the monitor found, then freeze or kill the offending apps.
+    private func applyRouteOutcome(_ outcome: RouteMonitor.Outcome) {
+        guard started else { return }
+        for report in outcome.reports {
+            switch report {
+            case .leak(let app, let host, let remote, let path, let action):
+                journal.record(.routeLeak(target: app, host: host, remote: remote, path: path, action: action))
+                emit(.routeLeak(app: app, host: host, remote: remote, action: action))
+            case .otherPath(let app, let path):
+                journal.record(.routeUnknown(target: app, path: path))
+                emit(.routeUnknownPath(app: app, path: path))
+            case .proxyClient(let name):
+                journal.record(.proxyClient(name: name))
+                emit(.proxyClient(name: name))
+            case .referenceSplit(let paths):
+                journal.record(.referenceSplit(paths: paths))
+            }
+        }
+        if !outcome.kill.isEmpty { killForRoute(outcome.kill) }
+
+        let freeze = outcome.freeze.subtracting(routeOverrides).subtracting(routeFrozenRuleIDs)
+        guard !freeze.isEmpty else { return }
+        routeFrozenRuleIDs.formUnion(freeze)
+        let hit = config.apps.filter { freeze.contains($0.id) }
+        lastHit = EnforcementHit(names: hit.map(\.name), kinds: hit.map(\.kind), at: Date(), kind: .freeze)
+        reconcile(force: true)
+        recordTargets()
+    }
+
+    /// SIGKILL every process of the rules right now. Apps frozen by hand stay frozen.
+    private func killForRoute(_ ids: Set<UUID>) {
+        let manualIDs = manualSubjectIDs
+        let victims = scan().targets.filter { ids.contains($0.value) && !manualIDs.contains($0.value) }
+        guard !victims.isEmpty else { return }
+        processes.send(SIGKILL, to: Set(victims.keys))
+        frozenPIDs.subtract(victims.keys)
+        let killedIDs = Set(victims.values)
+        let killed = config.apps.filter { killedIDs.contains($0.id) }
+        let names = killed.map(\.name)
+        lastHit = EnforcementHit(names: names, kinds: killed.map(\.kind), at: Date(), kind: .shatter)
+        noteKilled(names)
+        journal.record(.killed(targets: names, cause: .routeLeak))
+        emit(.killed(apps: names, cause: .routeLeak))
+        reconcile(force: true)
+    }
+
+    /// Network changed, path labelled "through VPN", action no longer "block", pause:
+    /// apps frozen because of a route run again, and hand-unfreezes of them are forgotten.
+    private func releaseRouteFreezes() {
+        let released = routeFrozenRuleIDs
+        guard !released.isEmpty || !routeOverrides.isEmpty else { return }
+        routeFrozenRuleIDs = []
+        routeOverrides = []
+        if !released.isEmpty, !shouldBlock {
+            let apps = config.apps.filter { released.contains($0.id) }
+            lastHit = EnforcementHit(names: apps.map(\.name), kinds: apps.map(\.kind), at: Date(), kind: .thaw)
+        }
+        reconcile(force: true)
+        recordTargets()
+    }
+
+    /// Tests: scans routes now, regardless of the cadence, and waits until the scan is applied.
+    func scanRoutesNow() async {
+        await routes.waitForScan()
+        routes.resetCadence()
+        reconcile(force: true)
+        await routes.waitForScan()
+    }
+
+    /// Tests: waits until the route monitor has no background work left.
+    func settleRoutes() async {
+        await routes.settle()
+    }
+
     // MARK: Check loop
 
     private func runLoop() async {
@@ -524,6 +676,7 @@ public final class GuardEngine {
         }
         verdict = evaluate(snap, rules: config.allowRules, settings: config.policySettings)
         reportDNSWarningIfNeeded()
+        routes.checkCompleted()
         tick()
     }
 
@@ -548,6 +701,7 @@ public final class GuardEngine {
 
     private func networkChanged() {
         guard started else { return }
+        routes.networkMayHaveChanged()
         if config.freezeOnNetworkChange {
             networkChangePending = true
             tick()
@@ -563,6 +717,7 @@ public final class GuardEngine {
     private func didWake() {
         sleeping = false
         networkChangePending = true
+        routes.networkMayHaveChanged()
         tick()
         requestCheck()
     }
@@ -574,6 +729,8 @@ public final class GuardEngine {
         }
         let enabledIDs = Set(enabledRules.map(\.id))
         overrides.formIntersection(enabledIDs)
+        routeOverrides.formIntersection(enabledIDs)
+        if !routeFrozenRuleIDs.isSubset(of: enabledIDs) { routeFrozenRuleIDs.formIntersection(enabledIDs) }
         siteOverrides.formIntersection(config.safariSites)
         guard started else { return }
         if old.journalDays != config.journalDays {
@@ -583,8 +740,18 @@ public final class GuardEngine {
             || old.minAgree != config.minAgree || old.policySettings.needsDNS != config.policySettings.needsDNS {
             requestCheck()
         }
+        if !config.routeMonitor {
+            if old.routeMonitor { routes.stop() }
+            releaseRouteFreezes()
+        } else if old.routeProbeDepth != config.routeProbeDepth {
+            routes.depthChanged()
+        }
+        if config.routeLeakAction != .block { releaseRouteFreezes() }
         tick()
         reconcile(force: true)
+        // Builds the reference when the monitor was just turned on (or the depth changed), then re-judges.
+        routes.checkCompleted()
+        routes.evaluate()
     }
 
     private func persist() {
@@ -679,6 +846,7 @@ public final class GuardEngine {
         let records = scanned.processes
         let autoIDs = Set(enabledRules.map(\.id)).subtracting(overrides)
         let manualIDs = manualSubjectIDs
+        let routeIDs = routeFrozenRuleIDs.subtracting(routeOverrides)
 
         if action == .kill {
             // Kill what is frozen because of the IP; hand-frozen apps stay frozen.
@@ -705,7 +873,7 @@ public final class GuardEngine {
         var pidsByID: [UUID: [Int32]] = [:]
         for (pid, id) in targets {
             pidsByID[id, default: []].append(pid)
-            if manualIDs.contains(id) || (blocked && autoIDs.contains(id)) {
+            if manualIDs.contains(id) || (blocked && autoIDs.contains(id)) || routeIDs.contains(id) {
                 desired.insert(pid)
             }
         }
@@ -755,6 +923,9 @@ public final class GuardEngine {
             lastHit = EnforcementHit(names: released.map(\.name), kinds: released.map(\.kind), at: Date(), kind: .thaw)
         }
         if frozenRuleIDs != newFrozenRules { frozenRuleIDs = newFrozenRules }
+
+        let ruleIDs = Set(enabledRules.map(\.id))
+        routes.update(owners: targets.filter { ruleIDs.contains($0.value) }, processes: records)
     }
 
     /// Report once per block episode, and only for real verdicts (not the
