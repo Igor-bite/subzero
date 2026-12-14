@@ -114,6 +114,8 @@ final class RouteMonitor {
     }
 
     static let scanInterval: TimeInterval = 1.9
+    /// The gateway is read again this often even without a change notification (a routing table dump each time).
+    static let networkKeyPeriod: TimeInterval = 30
     static let cachePeriod: TimeInterval = 600
     /// A failed probe is retried sooner than a good fingerprint expires.
     static let failedCachePeriod: TimeInterval = 60
@@ -151,6 +153,9 @@ final class RouteMonitor {
     @ObservationIgnored private var adoptedSequence = 0
 
     @ObservationIgnored private var lastScan = Date.distantPast
+    /// The network a scan last read, and when the scans last read it: in between they reuse it.
+    @ObservationIgnored private var lastReadKey: NetworkKey?
+    @ObservationIgnored private var keyReadAt: Date?
     @ObservationIgnored private var scan: Scan?
     @ObservationIgnored private var owners: [Int32: UUID] = [:]
     @ObservationIgnored private var runningClient: String?
@@ -205,8 +210,11 @@ final class RouteMonitor {
         let environment = dependencies.environment
         let source = dependencies.flows
         let pids = Set(owners.keys)
+        let reuseKey = keyReadAt.map { now.timeIntervalSince($0) < Self.networkKeyPeriod } ?? false
+        if !reuseKey { keyReadAt = now }
+        let known = reuseKey ? lastReadKey : nil
         scanTask = launch { [weak self] in
-            let scan = await Self.read(environment: environment, source: source, pids: pids)
+            let scan = await Self.read(environment: environment, source: source, pids: pids, known: known)
             await self?.finishScan(scan, owners: owners, client: client, sequence: number)
         }
     }
@@ -234,6 +242,7 @@ final class RouteMonitor {
     func networkMayHaveChanged() {
         markReferenceStale()
         lastScan = .distantPast
+        keyReadAt = nil
     }
 
     /// Fingerprints of another depth do not compare: drop them and rebuild the reference.
@@ -256,6 +265,8 @@ final class RouteMonitor {
         probing = []
         naming = []
         lastScan = .distantPast
+        lastReadKey = nil
+        keyReadAt = nil
         scan = nil
         owners = [:]
         runningClient = nil
@@ -331,8 +342,11 @@ final class RouteMonitor {
         tasks[id] = nil
     }
 
-    nonisolated private static func read(environment: any RouteEnvironment, source: any FlowSource, pids: Set<Int32>) async -> Scan {
-        let key = environment.networkKey()
+    /// - Parameter known: the network as last read; nil reads it again (a routing table dump).
+    nonisolated private static func read(
+        environment: any RouteEnvironment, source: any FlowSource, pids: Set<Int32>, known: NetworkKey?
+    ) async -> Scan {
+        let key = known ?? environment.networkKey()
         let interfaces = environment.interfaces()
         let flows = pids.isEmpty ? [] : await source.flows(for: pids)
         var routes: [IPAddress: String] = [:]
@@ -411,7 +425,9 @@ final class RouteMonitor {
 
     private func finishScan(_ result: Scan, owners: [Int32: UUID], client: String?, sequence number: Int) {
         scanTask = nil
-        guard !Task.isCancelled, isEnabled, adopt(result.key, sequence: number) else { return }
+        guard !Task.isCancelled, isEnabled else { return }
+        lastReadKey = result.key
+        guard adopt(result.key, sequence: number) else { return }
         scan = result
         scanNumber = number
         self.owners = owners

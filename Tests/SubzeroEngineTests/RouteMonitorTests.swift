@@ -421,6 +421,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(rig.processes.stopped == [9001, 9002])
 
     rig.environment.setNetwork(networkB)
+    rig.engine.routes.networkMayHaveChanged()
     await rig.tick()
 
     #expect(rig.engine.networkKey == networkB)
@@ -491,6 +492,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
 
     rig.environment.setNetwork(networkB)
+    rig.engine.routes.networkMayHaveChanged()
     await rig.tick()
     #expect(rig.engine.controlledApps.first { $0.name == "Cursor" }?.isOverridden == false)
 
@@ -534,6 +536,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(prober.calls == 1)
 
     rig.environment.setNetwork(networkB)
+    rig.engine.routes.networkMayHaveChanged()
     await rig.engine.scanRoutesNow()
     #expect(rig.engine.networkKey == networkB)
 
@@ -940,5 +943,21 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     #expect(rig.routeEvents.count == 2)
     await moveTo(networkA, rig)
     #expect(rig.routeEvents.count == 2)
+    rig.engine.shutdown()
+}
+
+/// I6. The gateway is not read on every scan: once, then on a reported network change (or every 30 s).
+@MainActor
+@Test func networkKeyIsNotReadEveryScan() async {
+    let rig = Rig(flows: [leakFlow()])
+    await rig.start()
+    let reads = rig.environment.keyReads
+    for _ in 0..<5 { await rig.tick() }
+    #expect(rig.environment.keyReads == reads)
+
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    await rig.tick()
+    #expect(rig.environment.keyReads == reads + 1)
     rig.engine.shutdown()
 }
