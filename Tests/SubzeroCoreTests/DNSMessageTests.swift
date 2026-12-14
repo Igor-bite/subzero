@@ -93,7 +93,7 @@ private func aResponse() -> [UInt8] {
     let msg2 = header(flags: 0x8180, qd: 1, an: 1) + q
         + [0xC0, UInt8(loopAt + 2), 0xC0, UInt8(loopAt)]
         + u16(5) + u16(1) + u32(1) + u16(2) + [0xC0, UInt8(loopAt)]
-    _ = DNSMessage.answers(in: msg2, overTCP: false)
+    #expect(DNSMessage.answers(in: msg2, overTCP: false).isEmpty)
 }
 
 @Test func dnsSurvivesTruncation() {
@@ -108,4 +108,53 @@ private func aResponse() -> [UInt8] {
         var x = m; x[i] = 0xFF
         _ = DNSMessage.answers(in: x, overTCP: false)
     }
+}
+
+@Test func dnsForeignOwnerIsIgnored() {
+    let msg = header(flags: 0x8180, qd: 1, an: 2)
+        + question("www.example.com", type: 1)
+        + record(name: ptrToQuestion, type: 1, ttl: 5, rdata: [192, 0, 2, 1])
+        + record(name: labels("other.net"), type: 1, ttl: 5, rdata: [192, 0, 2, 9])
+    let r = DNSMessage.answers(in: msg, overTCP: false)
+    #expect(r.map(\.address.description) == ["192.0.2.1"])
+}
+
+@Test func dnsUnorderedCNAMEChain() {
+    let q = question("www.example.com", type: 1)
+    let msg = header(flags: 0x8180, qd: 1, an: 2) + q
+        + record(name: labels("edge.example.net"), type: 1, ttl: 5, rdata: [192, 0, 2, 7])
+        + record(name: ptrToQuestion, type: 5, ttl: 5, rdata: labels("edge.example.net"))
+    #expect(DNSMessage.answers(in: msg, overTCP: false).map(\.address.description) == ["192.0.2.7"])
+}
+
+@Test func dnsNonASCIILabelIsRejected() {
+    // KELVIN SIGN (E2 84 AA) in the question name.
+    let kelvin: [UInt8] = [3, 0xE2, 0x84, 0xAA, 3] + Array("com".utf8) + [0]
+    let msg = header(flags: 0x8180, qd: 1, an: 1) + kelvin + u16(1) + u16(1)
+        + record(name: ptrToQuestion, type: 1, ttl: 5, rdata: [192, 0, 2, 1])
+    #expect(DNSMessage.answers(in: msg, overTCP: false).isEmpty)
+
+    // A '.' byte inside a label.
+    let dotted: [UInt8] = [3, 0x61, 0x2E, 0x62, 3] + Array("com".utf8) + [0]
+    let msg2 = header(flags: 0x8180, qd: 1, an: 1) + dotted + u16(1) + u16(1)
+        + record(name: ptrToQuestion, type: 1, ttl: 5, rdata: [192, 0, 2, 1])
+    #expect(DNSMessage.answers(in: msg2, overTCP: false).isEmpty)
+}
+
+@Test func dnsClassOpcodeQdcountAndTTL() {
+    var m = aResponse()
+    m[2] = 0x88   // OPCODE 1
+    #expect(DNSMessage.answers(in: m, overTCP: false).isEmpty)
+
+    var two = aResponse()
+    two[5] = 2    // qdcount 2
+    #expect(DNSMessage.answers(in: two, overTCP: false).isEmpty)
+
+    let chaos = header(flags: 0x8180, qd: 1, an: 1) + question("example.com", type: 1)
+        + ptrToQuestion + u16(1) + u16(3) + u32(5) + u16(4) + [192, 0, 2, 1]
+    #expect(DNSMessage.answers(in: chaos, overTCP: false).isEmpty)
+
+    let hi = header(flags: 0x8180, qd: 1, an: 1) + question("example.com", type: 1)
+        + record(name: ptrToQuestion, type: 1, ttl: 0x8000_0001, rdata: [192, 0, 2, 1])
+    #expect(DNSMessage.answers(in: hi, overTCP: false).first?.ttl == 0)
 }
