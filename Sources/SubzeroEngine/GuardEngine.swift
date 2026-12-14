@@ -88,6 +88,8 @@ public final class GuardEngine {
     public var proxyClient: String? { routes.proxyClient }
     /// The network the monitor last saw; nil while it is off.
     public var networkKey: NetworkKey? { routes.networkKey }
+    /// The content filter's link; `.unavailable` when this build has no extension.
+    public var filterState: FilterLinkState { routes.filterState }
 
     /// Called on the main actor for every `GuardEvent`.
     @ObservationIgnored
@@ -220,6 +222,7 @@ public final class GuardEngine {
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
 
+        if config.routeMonitor { routes.enableFilter() }
         tick()
         requestCheck()
     }
@@ -227,6 +230,8 @@ public final class GuardEngine {
     /// Unfreezes everything we stopped (manual freezes come back on next start). Call on quit.
     public func shutdown() {
         guard started else { return }
+        // The filter passes everything from now on; the last minute's drops are written first.
+        routes.finishFilter()
         let targets = currentTargets().keys
         started = false
         loopTask?.cancel()
@@ -570,6 +575,25 @@ public final class GuardEngine {
         // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
+    // MARK: User actions: filter
+
+    /// Turns the content filter on (again), e.g. after the user allowed it in System Settings.
+    /// Only while the route monitor is on: the filter has nothing to go by otherwise.
+    public func enableFilter() {
+        guard config.routeMonitor else { return }
+        routes.enableFilter()
+    }
+
+    /// Turns the content filter off; the monitor goes on with libproc.
+    public func disableFilter() {
+        routes.disableFilter()
+    }
+
+    /// Removes the filter configuration and the extension.
+    public func uninstallFilter() async {
+        await routes.uninstallFilter()
+    }
+
     // MARK: Routes
 
     private var routeInputs: RouteMonitor.Inputs? {
@@ -598,6 +622,9 @@ public final class GuardEngine {
             case .referenceSplit(let paths):
                 journal.record(.referenceSplit(paths: paths))
             }
+        }
+        for dropped in outcome.dropped {
+            journal.record(.routeDropped(target: dropped.target, host: dropped.host, count: dropped.count))
         }
         if !outcome.kill.isEmpty { killForRoute(outcome.kill) }
 
@@ -773,10 +800,14 @@ public final class GuardEngine {
             requestCheck()
         }
         if !config.routeMonitor {
-            if old.routeMonitor { routes.stop() }
+            if old.routeMonitor {
+                routes.disableFilter()
+                routes.stop()
+            }
             releaseRouteFreezes()
-        } else if old.routeProbeDepth != config.routeProbeDepth {
-            routes.depthChanged()
+        } else {
+            if !old.routeMonitor { routes.enableFilter() }
+            if old.routeProbeDepth != config.routeProbeDepth { routes.depthChanged() }
         }
         if config.routeLeakAction != .block { releaseRouteFreezes() }
         tick()
@@ -867,6 +898,7 @@ public final class GuardEngine {
         recordStatus()
         recordTargets()
         journal.heartbeat(now: now, keepDays: config.journalDays)
+        routes.heartbeat()
     }
 
     private func reconcile(action: EnforcementAction = .none, force: Bool) {

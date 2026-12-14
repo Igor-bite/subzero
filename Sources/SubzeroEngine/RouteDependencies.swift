@@ -83,6 +83,24 @@ public struct SystemRouteEnvironment: RouteEnvironment {
     }
 }
 
+/// The app's side of the content filter, as the route monitor drives it. `FilterLink` is the real one.
+@MainActor
+public protocol FilterControlling: AnyObject, Sendable {
+    var state: FilterLinkState { get }
+    var onStateChange: (@MainActor (FilterLinkState) -> Void)? { get set }
+    var onFlowEvents: (@MainActor ([FilterFlowEvent]) -> Void)? { get set }
+    var onHostEvents: (@MainActor ([FilterHostEvent]) -> Void)? { get set }
+    var onProbeRequest: (@MainActor (ProbeRequest) -> Void)? { get set }
+    func enable()
+    func disable()
+    func uninstall() async
+    /// Also the heartbeat: the extension takes a silent app for a crashed one.
+    func send(_ snapshot: FilterSnapshot)
+    func sendProbeResult(_ request: ProbeRequest, _ state: FingerprintState)
+}
+
+extension FilterLink: FilterControlling {}
+
 /// Everything the route monitor talks to. Tests plug in fakes.
 public struct RouteDependencies: Sendable {
     public var flows: any FlowSource
@@ -90,17 +108,28 @@ public struct RouteDependencies: Sendable {
     public var environment: any RouteEnvironment
     /// Where path labels are kept; `nil` keeps them in memory only.
     public var labels: PathLabelStore?
+    /// The content filter; `nil` when this build has no extension (connections come from libproc only).
+    public var filter: (any FilterControlling)?
 
-    public init(flows: any FlowSource, prober: any PathProbing, environment: any RouteEnvironment, labels: PathLabelStore?) {
+    public init(
+        flows: any FlowSource, prober: any PathProbing, environment: any RouteEnvironment, labels: PathLabelStore?,
+        filter: (any FilterControlling)? = nil
+    ) {
         self.flows = flows
         self.prober = prober
         self.environment = environment
         self.labels = labels
+        self.filter = filter
     }
 
-    /// libproc sockets, ICMP probes, the system's tables and the default label file.
+    /// libproc sockets, ICMP probes, the system's tables and the default label file; the content
+    /// filter when the extension is embedded in the app.
+    @MainActor
     public static var system: RouteDependencies {
-        RouteDependencies(flows: SocketScanner(), prober: HopProber(), environment: SystemRouteEnvironment(), labels: PathLabelStore())
+        RouteDependencies(
+            flows: SocketScanner(), prober: HopProber(), environment: SystemRouteEnvironment(), labels: PathLabelStore(),
+            filter: FilterConfiguration.fromMainBundle().map { FilterLink(configuration: $0) }
+        )
     }
 }
 

@@ -108,6 +108,9 @@ public enum JournalEvent: Codable, Equatable, Sendable {
     case routeLeak(target: String, host: String?, remote: String, path: String, action: RouteLeakAction)
     /// A protected app used a network path not seen before.
     case routeUnknown(target: String, path: String)
+    /// The filter dropped `count` connections of a protected app to one domain (or address)
+    /// within a minute: one entry per app and destination, not one per connection.
+    case routeDropped(target: String, host: String, count: Int)
     /// A VPN/proxy client was detected.
     case proxyClient(name: String)
     /// The IP check services' reference paths disagree.
@@ -118,7 +121,7 @@ public enum JournalEvent: Codable, Equatable, Sendable {
         switch self {
         case .frozen(let targets, _, _), .thawed(let targets, _, _), .killed(let targets, _), .exited(let targets):
             return targets
-        case .routeLeak(let target, _, _, _, _), .routeUnknown(let target, _):
+        case .routeLeak(let target, _, _, _, _), .routeUnknown(let target, _), .routeDropped(let target, _, _):
             return [target]
         default:
             return []

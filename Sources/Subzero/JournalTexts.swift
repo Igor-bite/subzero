@@ -138,6 +138,7 @@ extension JournalEvent {
         case .exited(let targets): return "Закрылось, пока было заморожено: \(targets.joined(separator: ", "))"
         case .routeLeak(let target, _, _, _, _): return "Мимо VPN: \(target)"
         case .routeUnknown(let target, _): return "Новый путь: \(target)"
+        case .routeDropped(let target, _, _): return "Сброшено: \(target)"
         case .proxyClient(let name): return RouteTexts.proxyClientTitle(name, separator: ": ")
         case .referenceSplit: return "Разные пути у сервисов проверки IP"
         }
@@ -172,6 +173,8 @@ extension JournalEvent {
             return "\(what) через \(path)." + (RouteTexts.outcome(action).map { " \($0)" } ?? "")
         case .routeUnknown(_, let path):
             return "\(path) — не как у проверки IP и не размечен."
+        case .routeDropped(_, let host, let count):
+            return "\(host): соединений за минуту — \(count)."
         case .proxyClient(let name): return RouteTexts.proxyClient(name)
         case .referenceSplit(let paths):
             return "Сервисы проверки IP доступны разными путями — похоже на раздельную маршрутизацию: \(paths.joined(separator: "; "))."
@@ -191,6 +194,7 @@ extension JournalEvent {
         case .exited: "xmark"
         case .routeLeak: "arrow.triangle.branch"
         case .routeUnknown: "questionmark.circle"
+        case .routeDropped: "xmark.circle"
         case .proxyClient: "point.3.connected.trianglepath.dotted"
         case .referenceSplit: "arrow.triangle.split"
         }
@@ -207,7 +211,7 @@ extension JournalEvent {
         case .thawed: Palette.running
         case .killed: Palette.danger
         case .exited: .secondary
-        case .routeLeak: Palette.danger
+        case .routeLeak, .routeDropped: Palette.danger
         case .routeUnknown, .referenceSplit: Palette.warning
         case .proxyClient: .secondary
         }
