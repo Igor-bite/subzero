@@ -558,8 +558,7 @@ public final class GuardEngine {
             guard !config.routeAllowed.contains(entry) else { return }
             config.routeAllowed.append(entry)
         }
-        // The config change has re-judged the connections already.
-        releaseResolvedRouteFreezes()
+        // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
     // MARK: Routes
@@ -769,6 +768,10 @@ public final class GuardEngine {
         // Builds the reference when the monitor was just turned on (or the depth changed), then re-judges.
         routes.checkCompleted()
         routes.evaluate()
+        // An allow-list edit, from `allowDestination` or straight in the config, thaws apps that no longer leak.
+        if old.routeAllowed != config.routeAllowed || old.apps.map(\.routeAllowed) != config.apps.map(\.routeAllowed) {
+            releaseResolvedRouteFreezes()
+        }
     }
 
     private func persist() {

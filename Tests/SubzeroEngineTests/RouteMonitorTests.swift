@@ -678,6 +678,37 @@ private func twoLeakingApps() -> Rig {
     rig.engine.shutdown()
 }
 
+/// The «Маршруты» list writes the config directly: the frozen app thaws all the same.
+@MainActor
+@Test func editingAllowListInConfigThawsTheApp() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.config.routeAllowed.append(RouteAllowEntry(parsing: "77.88.0.0/16")!)
+
+    #expect(rig.status(9001, leakRemote)?.status == .allowed)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// Same for the app's own list (its card under «Программы»).
+@MainActor
+@Test func editingAppAllowListInConfigThawsTheApp() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    let index = rig.engine.config.apps.firstIndex { $0.id == rig.cursor }!
+    rig.engine.config.apps[index].routeAllowed.append(RouteAllowEntry(parsing: "77.88.0.0/16")!)
+
+    #expect(rig.status(9001, leakRemote)?.status == .allowed)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
 @MainActor
 @Test func noProxyClientEventWithoutAllowedReference() async {
     let singBox = ProcessRecord(pid: 700, ppid: 1, name: "sing-box", path: "/opt/homebrew/bin/sing-box")
