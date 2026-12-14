@@ -13,20 +13,48 @@ import SubzeroCore
         await SocketScanner().flows(for: [getpid()])
     }
 
+    /// Scans until `ready` holds or 2 s pass, and returns the last scan.
+    private func ownFlows(until ready: ([Flow]) -> Bool) async -> [Flow] {
+        let deadline = ContinuousClock.now + .seconds(2)
+        var flows = await ownFlows()
+        while !ready(flows), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+            flows = await ownFlows()
+        }
+        return flows
+    }
+
+    /// The kernel's TCP state of one of our fds (`TSI_S_*`), nil if it is not a TCP socket.
+    private func tcpState(_ fd: Int32) -> Int32? {
+        var info = socket_fdinfo()
+        let size = Int32(MemoryLayout<socket_fdinfo>.size)
+        guard proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, size) == size,
+              Int(info.psi.soi_kind) == SOCKINFO_TCP
+        else { return nil }
+        return info.psi.soi_proto.pri_tcp.tcpsi_state
+    }
+
     @Test func scannerSeesOwnTCPConnection() async throws {
         let listener = try await LoopbackListener.start()
         defer { listener.cancel() }
         let connection = try await listener.connect()
         defer { connection.cancel() }
 
-        let flows = await ownFlows()
-        let flow = try #require(flows.first { $0.proto == .tcp && $0.remotePort == listener.port })
+        // Our end exists once connect() returns; the accepted end appears when the listener takes it.
+        func clientEnd(_ flows: [Flow]) -> Flow? {
+            flows.first { $0.proto == .tcp && $0.remotePort == listener.port }
+        }
+        func hasAcceptedEnd(_ flows: [Flow], of client: Flow) -> Bool {
+            flows.contains { $0.proto == .tcp && $0.localPort == listener.port && $0.remotePort == client.localPort }
+        }
+        let flows = await ownFlows { flows in clientEnd(flows).map { hasAcceptedEnd(flows, of: $0) } ?? false }
+        let flow = try #require(clientEnd(flows))
         #expect(flow.remote == ip("127.0.0.1"))
         #expect(flow.local == ip("127.0.0.1"))
         #expect(flow.pid == getpid())
         #expect(flow.host == nil && flow.hostSource == nil)
         // The accepted end shows up too, as its own 4-tuple.
-        #expect(flows.contains { $0.proto == .tcp && $0.localPort == listener.port && $0.remotePort == flow.localPort })
+        #expect(hasAcceptedEnd(flows, of: flow))
     }
 
     @Test func scannerSkipsListeningSockets() async throws {
@@ -46,7 +74,13 @@ import SubzeroCore
         defer { client.close() }
         try client.connectV4(port: server.port)
         try server.accept().close()
-        try await Task.sleep(for: .milliseconds(50))   // let the FIN arrive: the client is in CLOSE_WAIT
+
+        // Wait for the FIN: only then is the client in CLOSE_WAIT, the state under test.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while tcpState(client.fd) != TSI_S__CLOSE_WAIT, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(tcpState(client.fd) == TSI_S__CLOSE_WAIT)
 
         let flows = await ownFlows()
         let flow = try #require(flows.first { $0.proto == .tcp && $0.remotePort == server.port })
@@ -181,8 +215,6 @@ private final class LoopbackListener: @unchecked Sendable {
             }
             connection.start(queue: queue)
         }
-        // Give the listener a moment to accept its end.
-        try await Task.sleep(for: .milliseconds(100))
         return connection
     }
 
