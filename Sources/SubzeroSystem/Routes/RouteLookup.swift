@@ -6,9 +6,11 @@ public enum RouteLookup {
     ///
     /// Asks the kernel to pick a source address for a connected UDP socket
     /// (`connect` on UDP sends nothing), then maps that address to its interface.
-    public static func interfaceName(for remote: IPAddress) -> String? {
+    /// - Parameter interfaces: the interface table to map it with; read afresh when nil.
+    ///   A caller that looks up many addresses passes one table for all of them.
+    public static func interfaceName(for remote: IPAddress, in interfaces: [NetInterface]? = nil) -> String? {
         guard let local = localAddress(towards: remote) else { return nil }
-        return InterfaceTable.interface(owning: local, in: InterfaceTable.current())?.name
+        return InterfaceTable.interface(owning: local, in: interfaces ?? InterfaceTable.current())?.name
     }
 
     static func localAddress(towards remote: IPAddress) -> IPAddress? {

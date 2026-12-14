@@ -36,6 +36,13 @@ import SubzeroCore
         #expect(RouteLookup.interfaceName(for: ip("127.0.0.1")) == "lo0")
     }
 
+    /// A scan passes its own interface table: no getifaddrs per address.
+    @Test func routeLookupUsesGivenInterfaces() {
+        let loopback = NetInterface(name: "lo-scan", kind: .physical, addresses: [ip("127.0.0.1")], networks: [])
+        #expect(RouteLookup.interfaceName(for: ip("127.0.0.1"), in: [loopback]) == "lo-scan")
+        #expect(RouteLookup.interfaceName(for: ip("127.0.0.1"), in: []) == nil)
+    }
+
     @Test func routeLookupForIPv6Loopback() {
         #expect(RouteLookup.interfaceName(for: ip("::1")) == "lo0")
     }

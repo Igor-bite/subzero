@@ -150,7 +150,7 @@ private final class FakeEnvironment: RouteEnvironment {
 
     func interfaces() -> [NetInterface] { [utun10, en0] }
 
-    func routeInterface(for remote: IPAddress) -> String? {
+    func routeInterface(for remote: IPAddress, in interfaces: [NetInterface]) -> String? {
         state.withLock { $0.routes[remote] ?? "utun10" }
     }
 

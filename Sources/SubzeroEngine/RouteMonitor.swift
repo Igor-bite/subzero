@@ -311,7 +311,7 @@ final class RouteMonitor {
         let flows = pids.isEmpty ? [] : await source.flows(for: pids)
         var routes: [IPAddress: String] = [:]
         for remote in Set(flows.map(\.remote)) {
-            if let name = environment.routeInterface(for: remote) { routes[remote] = name }
+            if let name = environment.routeInterface(for: remote, in: interfaces) { routes[remote] = name }
         }
         return Scan(key: key, interfaces: interfaces, flows: flows, routes: routes)
     }
@@ -329,7 +329,7 @@ final class RouteMonitor {
         }
         let interfaces = environment.interfaces()
         let routed: [(IPAddress, NetInterface)] = resolved.compactMap { address in
-            guard let name = environment.routeInterface(for: address),
+            guard let name = environment.routeInterface(for: address, in: interfaces),
                   let interface = interfaces.first(where: { $0.name == name }) else { return nil }
             return (address, interface)
         }

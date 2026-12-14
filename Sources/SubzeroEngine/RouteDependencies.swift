@@ -21,8 +21,8 @@ extension HopProber: PathProbing {}
 /// The synchronous calls make syscalls: the monitor runs them off the main actor.
 public protocol RouteEnvironment: Sendable {
     func interfaces() -> [NetInterface]
-    /// BSD name of the interface the system routes `remote` through.
-    func routeInterface(for remote: IPAddress) -> String?
+    /// BSD name of the interface the system routes `remote` through, one of `interfaces`.
+    func routeInterface(for remote: IPAddress, in interfaces: [NetInterface]) -> String?
     func networkKey() -> NetworkKey
     /// IPv4 addresses of `host`; empty when it does not resolve in time.
     func resolve(_ host: String) async -> [IPAddress]
@@ -39,7 +39,9 @@ public struct SystemRouteEnvironment: RouteEnvironment {
 
     public func interfaces() -> [NetInterface] { InterfaceTable.current() }
 
-    public func routeInterface(for remote: IPAddress) -> String? { RouteLookup.interfaceName(for: remote) }
+    public func routeInterface(for remote: IPAddress, in interfaces: [NetInterface]) -> String? {
+        RouteLookup.interfaceName(for: remote, in: interfaces)
+    }
 
     public func networkKey() -> NetworkKey { NetworkIdentity.current() }
 
