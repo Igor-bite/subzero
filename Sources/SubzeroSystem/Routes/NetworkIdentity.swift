@@ -33,9 +33,11 @@ public enum NetworkIdentity {
         let anyV4 = IPAddress(bytes: [0, 0, 0, 0])
         var scoped: IPAddress?
         for message in RouteMessage.parse(buffer) {
-            guard message.flags & required == required, isPhysical(message.index),
+            // Cheap checks first: the interface name is a syscall, asked for default routes only.
+            guard message.flags & required == required,
                   let dst = message.address(RTAX_DST), SocketAddress.ip(dst) == anyV4,
                   message.address(RTAX_NETMASK).map(isZeroMask) ?? true,
+                  isPhysical(message.index),
                   let gatewaySA = message.address(RTAX_GATEWAY), let gateway = SocketAddress.ip(gatewaySA),
                   gateway.isV4
             else { continue }

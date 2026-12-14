@@ -43,10 +43,14 @@ public struct NetworkKey: Hashable, Codable, Sendable {
     public let gateway: String?
     public let gatewayMAC: String?
 
+    /// The MAC is kept lowercase, so the same gateway always gives the same key.
     public init(gateway: String?, gatewayMAC: String?) {
         self.gateway = gateway
-        self.gatewayMAC = gatewayMAC
+        self.gatewayMAC = gatewayMAC?.lowercased()
     }
+
+    /// No default gateway: the Mac is offline or between networks.
+    public var isNone: Bool { gateway == nil }
 
     /// `gw:<ip>@<mac>`, `gw:<ip>` when the MAC is unknown, `none` without a gateway.
     public var id: String {

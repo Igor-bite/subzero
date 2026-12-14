@@ -149,6 +149,25 @@ import SubzeroCore
         #expect(gateway(routes) == nil)
     }
 
+    /// The interface name lookup is a syscall: only default-route candidates get one, not every route.
+    @Test func interfaceAskedOnlyForDefaultRoutes() {
+        let routes = (0..<50).map { route(dst: "198.51.100.\($0)", gateway: "192.0.2.20", mask: .address("255.255.255.255"), interface: 4) }
+            + [route(dst: "0.0.0.0", gateway: "192.0.2.1", interface: 4)]
+        var asked = 0
+        let found = NetworkIdentity.parseDefaultGateway(routes.flatMap { $0 }) { index in
+            asked += 1
+            return isPhysical(index)
+        }
+        #expect(found == ip("192.0.2.1"))
+        #expect(asked == 1)
+    }
+
+    @Test func networkKeyMACIsLowercase() {
+        let upper = NetworkKey(gateway: "192.0.2.1", gatewayMAC: "AA:BB:CC:DD:EE:FF")
+        #expect(upper.gatewayMAC == "aa:bb:cc:dd:ee:ff")
+        #expect(upper == NetworkKey(gateway: "192.0.2.1", gatewayMAC: "aa:bb:cc:dd:ee:ff"))
+    }
+
     @Test func networkKeyIDIsStable() throws {
         let a = NetworkKey(gateway: "192.0.2.1", gatewayMAC: "aa:bb:cc:dd:ee:ff")
         let b = NetworkKey(gateway: "192.0.2.1", gatewayMAC: "aa:bb:cc:dd:ee:ff")
