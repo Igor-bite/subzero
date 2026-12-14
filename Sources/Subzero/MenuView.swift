@@ -576,9 +576,12 @@ private struct AppsCard: View {
                         AppControls(app: app, engine: engine)
                     }
                     if expanded {
-                        ProcessList(processes: processes)
-                            .padding(.leading, 34)   // under the name: icon 26 + spacing 8
-                            .transition(.opacity)
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProcessList(processes: processes)
+                            FlowList(ruleID: app.id, processes: processes, engine: engine)
+                        }
+                        .padding(.leading, 34)   // under the name: icon 26 + spacing 8
+                        .transition(.opacity)
                     }
                 }
             }

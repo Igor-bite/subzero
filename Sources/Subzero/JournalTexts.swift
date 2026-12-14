@@ -163,10 +163,14 @@ extension JournalEvent {
         case .thawed(_, let manual): return manual ? "Вручную" : "IP снова в порядке"
         case .killed(_, let cause): return cause.text
         case .exited: return "Программа завершилась или вкладки закрыты в Safari."
-        case .routeLeak(_, let host, let remote, let path, _): return "\(host ?? remote) через \(path)"
-        case .routeUnknown(_, let path): return "Путь \(path)"
-        case .proxyClient: return nil
-        case .referenceSplit(let paths): return paths.joined(separator: ", ")
+        case .routeLeak(_, let host, let remote, let path, let action):
+            let what = host.map { "\($0) (\(remote))" } ?? remote
+            return "\(what) через \(path)." + (RouteTexts.outcome(action).map { " \($0)" } ?? "")
+        case .routeUnknown(_, let path):
+            return "\(path) — не как у проверки IP и не размечен."
+        case .proxyClient(let name): return RouteTexts.proxyClient(name)
+        case .referenceSplit(let paths):
+            return "Сервисы проверки IP доступны разными путями — похоже на раздельную маршрутизацию: \(paths.joined(separator: "; "))."
         }
     }
 

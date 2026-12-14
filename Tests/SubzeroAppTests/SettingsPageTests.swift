@@ -19,4 +19,13 @@ struct SettingsPageTests {
         #expect(defaults.string(forKey: "settingsPage") == "photos")
         #expect(SettingsNavigation(defaults: defaults).page == .photos)
     }
+
+    @Test func routesPageInSidebar() {
+        #expect(SettingsPage.allCases == [.apps, .allow, .behavior, .routes, .journal, .stats, .photos, .updates])
+        #expect(SettingsPage.routes.title == "Маршруты")
+        #expect(SettingsPage.routes.symbol == "point.3.connected.trianglepath.dotted")
+        let defaults = UserDefaults(suiteName: "subzero-tests-\(UUID().uuidString)")!
+        defaults.set("routes", forKey: "settingsPage")
+        #expect(SettingsNavigation(defaults: defaults).page == .routes)
+    }
 }

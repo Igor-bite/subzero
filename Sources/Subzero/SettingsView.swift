@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 /// Pages of the settings window, in sidebar order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case apps, allow, behavior, journal, stats, photos, updates
+    case apps, allow, behavior, routes, journal, stats, photos, updates
 
     var id: Self { self }
 
@@ -17,6 +17,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .apps: "Программы"
         case .allow: "Разрешено"
         case .behavior: "Поведение"
+        case .routes: "Маршруты"
         case .journal: "Журнал"
         case .stats: "Статистика"
         case .photos: "Фото"
@@ -29,6 +30,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .apps: "square.stack.3d.up.fill"
         case .allow: "globe.europe.africa.fill"
         case .behavior: "slider.horizontal.3"
+        case .routes: "point.3.connected.trianglepath.dotted"
         case .journal: "list.bullet.rectangle.fill"
         case .stats: "chart.bar.xaxis"
         case .photos: "location.slash.fill"
@@ -41,6 +43,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .apps: .blue
         case .allow: .teal
         case .behavior: .gray
+        case .routes: .indigo
         case .journal: .orange
         case .stats: .purple
         case .photos: .pink
@@ -121,6 +124,7 @@ struct SettingsView: View {
         case .apps: AppsTab(engine: engine)
         case .allow: AllowTab(engine: engine)
         case .behavior: BehaviorTab(engine: engine)
+        case .routes: RoutesTab(engine: engine)
         case .journal: JournalTab(engine: engine)
         case .stats: StatsTab(engine: engine)
         case .photos: PhotosTab(model: photos)
@@ -419,6 +423,10 @@ private struct RuleRow: View {
             .help(AppCatalog.subtitle(for: rule))
             processes.list
                 .padding(.leading, 76)   // under the name: switch + icon
+            if !rule.routeAllowed.isEmpty {
+                AppRouteAllowed(entries: $rule.routeAllowed)
+                    .padding(.leading, 76)
+            }
         }
     }
 }
@@ -455,9 +463,12 @@ private struct AppProcesses {
     }
 
     @ViewBuilder var list: some View {
-        if expanded {
-            ProcessList(processes: processes)
-                .transition(.opacity)
+        if let app, expanded {
+            VStack(alignment: .leading, spacing: 6) {
+                ProcessList(processes: processes)
+                FlowList(ruleID: app.id, processes: processes, engine: engine)
+            }
+            .transition(.opacity)
         }
     }
 }

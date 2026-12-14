@@ -51,6 +51,45 @@ enum SnapshotRenderer {
         ]
     }
 
+    /// Cursor's connections on a network whose router carries the VPN (the IP check goes `en0` with a silent tunnel):
+    /// one like the IP check, one on a path labelled «напрямую», one on a new path close to it, one still checked
+    /// (named by PTR only) and one in the local network.
+    private static func applyRoutes(_ engine: GuardEngine, cursor: UUID) {
+        let gateway = Hop.address(IPAddress("192.168.88.1")!)
+        let reference = PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [gateway, .silent, .silent]))
+        let direct = PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [
+            gateway, .address(IPAddress("10.222.11.254")!), .address(IPAddress("10.11.12.163")!),
+        ]))
+        let other = PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [
+            gateway, .address(IPAddress("10.222.11.254")!), .address(IPAddress("10.11.12.99")!),
+        ]))
+        func flow(_ pid: Int32, _ remote: String, _ port: UInt16, host: String? = nil, source: HostSource? = nil,
+                  key: PathKey?, status: RouteStatus, ptr: String? = nil) -> FlowStatus {
+            let flow = Flow(pid: pid, proto: .tcp, local: IPAddress("192.168.88.20"), localPort: 50000 + port,
+                            remote: IPAddress(remote)!, remotePort: port, host: host, hostSource: source)
+            return FlowStatus(id: "\(pid)/\(remote):\(port)", flow: flow, interface: "en0", key: key, status: status, ptrName: ptr)
+        }
+        engine.debugApplyRoutes(
+            appFlows: [cursor: [
+                1201: [flow(1201, "192.168.88.10", 8080, key: nil, status: .local)],
+                1215: [
+                    flow(1215, "104.18.32.47", 443, host: "api2.cursor.sh", source: .system, key: reference, status: .asReference),
+                    flow(1215, "77.88.55.88", 443, host: "mc.yandex.ru", source: .dns, key: direct, status: .leak(auto: false)),
+                ],
+                1233: [
+                    flow(1233, "140.82.112.21", 443, host: "github.com", source: .sni, key: other, status: .otherPath),
+                    flow(1233, "140.82.121.4", 443, key: nil, status: .checking, ptr: "lb-140-82-121-4-fra.github.com"),
+                ],
+            ]],
+            knownPaths: [
+                KnownPath(id: reference, label: nil, isReference: true, autoLeak: false, apps: ["Cursor"]),
+                KnownPath(id: direct, label: .direct, isReference: false, autoLeak: false, apps: ["Cursor"]),
+                KnownPath(id: other, label: nil, isReference: false, autoLeak: false, apps: ["Cursor"]),
+            ],
+            networkKey: NetworkKey(gateway: "192.168.88.1", gatewayMAC: "aa:bb:cc:dd:ee:01")
+        )
+    }
+
     private static func safari(claude: (open: Int, frozen: Int), chatgpt: (open: Int, frozen: Int), access: Bool = true) -> SafariReport {
         SafariReport(at: Date().timeIntervalSince1970, extensionVersion: "1.0", blocksNetwork: true, sites: [
             .init(id: "claude", open: claude.open, frozen: claude.frozen, access: true),
@@ -101,6 +140,19 @@ enum SnapshotRenderer {
                 safariReport: safari(claude: (0, 3), chatgpt: (0, 1))
             )
             scenarios.append(("menu-blocked", engine))
+        }
+        do {
+            let (engine, cursor, chrome, claude) = makeEngine()
+            engine.config.routeMonitor = true
+            engine.debugApply(
+                snapshot: NetworkSnapshot(ipv4: .agreed(nl, votes: 4), ipv6: .none, countries: [nl: "NL"]),
+                verdict: .allowed(nl),
+                appStates: [cursor: .running, chrome: .running, claude: .notRunning],
+                appProcesses: [cursor: cursorProcesses(stopped: false)],
+                expandedApps: [cursor]
+            )
+            applyRoutes(engine, cursor: cursor)
+            scenarios.append(("menu-routes", engine))
         }
         // Throw frames are built right before capture: the animation is time-based.
         func thawEngine(age: TimeInterval) -> GuardEngine {
@@ -212,6 +264,15 @@ enum SnapshotRenderer {
             expandedApps: [cursor],
             safariReport: safari(claude: (1, 0), chatgpt: (0, 0))
         )
+        engine.config.routeMonitor = true
+        engine.config.routeAllowed = [RouteAllowEntry(parsing: "*.yandex.ru")!, RouteAllowEntry(parsing: "203.0.113.0/24")!]
+        if let index = engine.config.apps.firstIndex(where: { $0.id == cursor }) {
+            engine.config.apps[index].routeAllowed = [RouteAllowEntry(parsing: "*.cursor.sh")!]
+        }
+        applyRoutes(engine, cursor: cursor)
+        for (suffix, appearance) in appearances {
+            save(RoutesTab(engine: engine), width: 600, height: 900, appearance: appearance, to: dir.appendingPathComponent("settings-routes-\(suffix).png"))
+        }
         for (suffix, appearance) in appearances {
             save(AppsTab(engine: engine), width: 600, height: 1100, appearance: appearance, to: dir.appendingPathComponent("settings-apps-\(suffix).png"))
             save(AllowTab(engine: engine), width: 600, height: 540, appearance: appearance, to: dir.appendingPathComponent("settings-allow-\(suffix).png"))

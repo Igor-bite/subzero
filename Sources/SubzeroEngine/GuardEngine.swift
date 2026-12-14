@@ -1112,5 +1112,12 @@ public final class GuardEngine {
         self.killDeadline = killDeadline
         self.now = Date()
     }
+
+    /// Puts the route monitor's published state into a fixed shape for UI snapshots.
+    public func debugApplyRoutes(
+        appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String? = nil, networkKey: NetworkKey?
+    ) {
+        routes.debugApply(appFlows: appFlows, knownPaths: knownPaths, proxyClient: proxyClient, networkKey: networkKey)
+    }
     #endif
 }

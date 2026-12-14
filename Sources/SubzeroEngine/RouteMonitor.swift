@@ -251,6 +251,16 @@ final class RouteMonitor {
         if networkKey != nil { networkKey = nil }
     }
 
+    #if DEBUG
+    /// Fixed published state for UI snapshots.
+    func debugApply(appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String?, networkKey: NetworkKey?) {
+        self.appFlows = appFlows
+        self.knownPaths = knownPaths
+        self.proxyClient = proxyClient
+        self.networkKey = networkKey
+    }
+    #endif
+
     // MARK: Labels
 
     func setLabel(_ key: PathKey, _ label: PathLabel?) throws {

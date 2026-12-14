@@ -50,12 +50,14 @@ extension GuardEvent {
                 "Возможна утечка DNS",
                 "DNS-запросы идут через резолвер в \(CountryInfo.flag(leak.country)) \(CountryInfo.name(leak.country)), а не через страну VPN."
             )
-        case .routeLeak(let app, let host, let remote, _):
-            return ("Соединение мимо VPN", "\(app) → \(host ?? remote)")
+        case .routeLeak(let app, let host, let remote, let action):
+            let what = host.map { "\($0) (\(remote))" } ?? remote
+            let outcome = RouteTexts.outcome(action).map { " \($0)" } ?? ""
+            return ("Мимо VPN: \(app)", "Соединение с \(what) идёт мимо VPN.\(outcome)")
         case .routeUnknownPath(let app, let path):
-            return ("Новый путь", "\(app): \(path)")
+            return ("Новый путь: \(app)", "\(path) — не как у проверки IP и не размечен. Разметьте его в «Маршрутах».")
         case .proxyClient(let name):
-            return ("VPN-клиент \(name)", "Пути внутри него Subzero не проверить")
+            return ("VPN-клиент \(name)", RouteTexts.proxyClient(name))
         }
     }
 }
