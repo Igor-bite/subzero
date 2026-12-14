@@ -141,6 +141,17 @@ public struct ProbeRequest: Codable, Hashable, Sendable {
     }
 }
 
+/// App → extension: the fingerprint taken for a `ProbeRequest` (`.failed` when the probe got nothing).
+public struct ProbeResult: Codable, Equatable, Sendable {
+    public let request: ProbeRequest
+    public let state: FingerprintState
+
+    public init(request: ProbeRequest, state: FingerprintState) {
+        self.request = request
+        self.state = state
+    }
+}
+
 /// The app's view of its link to the filter extension.
 public enum FilterLinkState: Equatable, Sendable {
     /// The system cannot run the extension here.

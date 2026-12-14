@@ -12,6 +12,8 @@ import PackageDescription
 //   SubzeroEngine  UI-free orchestrator (`GuardEngine`): check loop + enforcement.
 //                  Talks to the system through injectable protocols.
 //   Subzero        the menu bar app (SwiftUI/AppKit), not part of the public API.
+//   SubzeroFilter  the content-filter system extension (NEFilterDataProvider), embedded in
+//                  the app bundle only by signed builds. Runs as root: kept minimal.
 let package = Package(
     name: "Subzero",
     platforms: [
@@ -22,6 +24,7 @@ let package = Package(
         .library(name: "SubzeroSystem", targets: ["SubzeroSystem"]),
         .library(name: "SubzeroEngine", targets: ["SubzeroEngine"]),
         .executable(name: "Subzero", targets: ["Subzero"]),
+        .executable(name: "SubzeroFilter", targets: ["SubzeroFilter"]),
     ],
     targets: [
         .target(
@@ -42,6 +45,13 @@ let package = Package(
             name: "Subzero",
             dependencies: ["SubzeroCore", "SubzeroSystem", "SubzeroEngine"],
             path: "Sources/Subzero"
+        ),
+        .executableTarget(
+            name: "SubzeroFilter",
+            dependencies: ["SubzeroCore", "SubzeroSystem"],
+            path: "Sources/SubzeroFilter",
+            // audit_token_to_pid / audit_token_to_pidversion live in libbsm.
+            linkerSettings: [.linkedLibrary("bsm")]
         ),
         .testTarget(
             name: "SubzeroCoreTests",
