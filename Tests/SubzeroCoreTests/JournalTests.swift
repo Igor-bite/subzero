@@ -160,3 +160,24 @@ private let ru = JournalBlock(kind: .notAllowed, ip: "95.165.10.20", country: "R
     #expect(stats.protectedShare == nil)
     #expect(stats.blocks == 0)
 }
+
+@Test func routeEventsRoundTripAndHaveTargets() throws {
+    let leak = JournalEvent.routeLeak(target: "Cursor", host: "api.example.com", remote: "1.2.3.4:443", path: "en0", action: .drop)
+    let unknown = JournalEvent.routeUnknown(target: "Cursor", path: "utun4")
+    let proxy = JournalEvent.proxyClient(name: "Clash")
+    let split = JournalEvent.referenceSplit(paths: ["en0", "utun4"])
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .secondsSince1970
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+    for event in [leak, unknown, proxy, split] {
+        let item = entry(0, event)
+        #expect(try decoder.decode(JournalEntry.self, from: encoder.encode(item)) == item)
+    }
+    #expect(leak.targets == ["Cursor"])
+    #expect(unknown.targets == ["Cursor"])
+    #expect(proxy.targets.isEmpty)
+    #expect(split.targets.isEmpty)
+    let kill = JournalEvent.killed(targets: ["Cursor"], cause: .routeLeak)
+    #expect(try decoder.decode(JournalEvent.self, from: encoder.encode(kill)) == kill)
+}

@@ -5,12 +5,25 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
     public var name: String
     public var kind: AppRuleKind
     public var enabled: Bool
+    /// Route allow-list entries that apply to this app only.
+    public var routeAllowed: [RouteAllowEntry]
 
-    public init(id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true) {
+    public init(id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true, routeAllowed: [RouteAllowEntry] = []) {
         self.id = id
         self.name = name
         self.kind = kind
         self.enabled = enabled
+        self.routeAllowed = routeAllowed
+    }
+
+    // Tolerates a missing `routeAllowed` so older config files keep loading.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(AppRuleKind.self, forKey: .kind)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        routeAllowed = try c.decodeIfPresent([RouteAllowEntry].self, forKey: .routeAllowed) ?? []
     }
 }
 
@@ -50,6 +63,19 @@ public struct GuardConfig: Codable, Equatable, Sendable {
     /// How many days the journal keeps.
     public var journalDays: Int = 30
 
+    /// Watch which network path each protected app's connections take.
+    public var routeMonitor: Bool = false
+    /// What to do with a connection that bypasses the VPN.
+    public var routeLeakAction: RouteLeakAction = .warn
+    /// Hold new connections until their path is known.
+    public var routeHoldUntilKnown: Bool = true
+    /// How many hops deep the path probe goes (2...6).
+    public var routeProbeDepth: Int = 3
+    /// Destinations that may go outside the VPN for every app.
+    public var routeAllowed: [RouteAllowEntry] = []
+    /// Names of VPN/proxy clients whose own traffic is not judged.
+    public var routeProxyClients: [String] = []
+
     public init() {}
 
     public var allowRules: AllowRules {
@@ -86,6 +112,12 @@ extension GuardConfig {
         notifications = try c.decodeIfPresent(Bool.self, forKey: .notifications) ?? d.notifications
         menuBarText = (try? c.decodeIfPresent(MenuBarText.self, forKey: .menuBarText)) ?? d.menuBarText
         journalDays = (try? c.decodeIfPresent(Int.self, forKey: .journalDays)) ?? d.journalDays
+        routeMonitor = try c.decodeIfPresent(Bool.self, forKey: .routeMonitor) ?? d.routeMonitor
+        routeLeakAction = (try? c.decodeIfPresent(RouteLeakAction.self, forKey: .routeLeakAction)) ?? d.routeLeakAction
+        routeHoldUntilKnown = try c.decodeIfPresent(Bool.self, forKey: .routeHoldUntilKnown) ?? d.routeHoldUntilKnown
+        routeProbeDepth = min(6, max(2, try c.decodeIfPresent(Int.self, forKey: .routeProbeDepth) ?? d.routeProbeDepth))
+        routeAllowed = try c.decodeIfPresent([RouteAllowEntry].self, forKey: .routeAllowed) ?? d.routeAllowed
+        routeProxyClients = try c.decodeIfPresent([String].self, forKey: .routeProxyClients) ?? d.routeProxyClients
     }
 }
 

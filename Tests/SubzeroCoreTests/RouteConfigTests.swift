@@ -1,0 +1,39 @@
+import Foundation
+import Testing
+import SubzeroCore
+
+@Test func oldConfigDecodesWithRouteDefaults() throws {
+    let json = #"{"allowedCountries":["NL"],"apps":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Cursor","kind":{"bundle":{"path":"/Applications/Cursor.app"}},"enabled":true}]}"#
+    let config = try JSONDecoder().decode(GuardConfig.self, from: Data(json.utf8))
+    #expect(config.routeMonitor == false)
+    #expect(config.routeLeakAction == .warn)
+    #expect(config.routeHoldUntilKnown == true)
+    #expect(config.routeProbeDepth == 3)
+    #expect(config.routeAllowed.isEmpty)
+    #expect(config.routeProxyClients.isEmpty)
+    #expect(config.apps.count == 1)
+    #expect(config.apps[0].routeAllowed == [])
+}
+
+@Test func routeConfigRoundTrips() throws {
+    var config = GuardConfig()
+    config.routeMonitor = true
+    config.routeLeakAction = .kill
+    config.routeHoldUntilKnown = false
+    config.routeProbeDepth = 5
+    config.routeAllowed = [RouteAllowEntry(kind: .domainSuffix, value: "example.com")]
+    config.routeProxyClients = ["Clash"]
+    config.apps = [AppRule(name: "Cursor", kind: .bundle(path: "/Applications/Cursor.app"),
+                           routeAllowed: [RouteAllowEntry(kind: .network, value: "10.0.0.0/8")])]
+    let back = try JSONDecoder().decode(GuardConfig.self, from: JSONEncoder().encode(config))
+    #expect(back == config)
+}
+
+@Test func probeDepthIsClamped() throws {
+    func depth(_ value: Int) throws -> Int {
+        try JSONDecoder().decode(GuardConfig.self, from: Data(#"{"routeProbeDepth":\#(value)}"#.utf8)).routeProbeDepth
+    }
+    #expect(try depth(1) == 2)
+    #expect(try depth(9) == 6)
+    #expect(try depth(4) == 4)
+}

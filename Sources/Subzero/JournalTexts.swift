@@ -90,6 +90,7 @@ extension JournalKillCause {
         case .dnsLeak: "Утечка DNS с правилом «убивать сразу»"
         case .graceExpired: "Разрешённый IP не вернулся вовремя"
         case .manual: "Закрыто вручную"
+        case .routeLeak: "Соединение мимо VPN"
         }
     }
 }
@@ -135,6 +136,10 @@ extension JournalEvent {
         case .thawed(let targets, _): return "Разморожено: \(targets.joined(separator: ", "))"
         case .killed(let targets, _): return "K.O.: \(targets.joined(separator: ", "))"
         case .exited(let targets): return "Закрылось, пока было заморожено: \(targets.joined(separator: ", "))"
+        case .routeLeak(let target, _, _, _, _): return "Мимо VPN: \(target)"
+        case .routeUnknown(let target, _): return "Новый путь: \(target)"
+        case .proxyClient(let name): return "VPN-клиент: \(name)"
+        case .referenceSplit: return "Разные пути у сервисов проверки IP"
         }
     }
 
@@ -158,6 +163,10 @@ extension JournalEvent {
         case .thawed(_, let manual): return manual ? "Вручную" : "IP снова в порядке"
         case .killed(_, let cause): return cause.text
         case .exited: return "Программа завершилась или вкладки закрыты в Safari."
+        case .routeLeak(_, let host, let remote, let path, _): return "\(host ?? remote) через \(path)"
+        case .routeUnknown(_, let path): return "Путь \(path)"
+        case .proxyClient: return nil
+        case .referenceSplit(let paths): return paths.joined(separator: ", ")
         }
     }
 
@@ -172,6 +181,10 @@ extension JournalEvent {
         case .thawed: "play.fill"
         case .killed: "xmark.octagon.fill"
         case .exited: "xmark"
+        case .routeLeak: "arrow.triangle.branch"
+        case .routeUnknown: "questionmark.circle"
+        case .proxyClient: "point.3.connected.trianglepath.dotted"
+        case .referenceSplit: "arrow.triangle.split"
         }
     }
 
@@ -186,6 +199,9 @@ extension JournalEvent {
         case .thawed: Palette.running
         case .killed: Palette.danger
         case .exited: .secondary
+        case .routeLeak: Palette.danger
+        case .routeUnknown, .referenceSplit: Palette.warning
+        case .proxyClient: .secondary
         }
     }
 }

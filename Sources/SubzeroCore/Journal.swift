@@ -73,6 +73,8 @@ public enum JournalKillCause: String, Codable, Sendable {
     case graceExpired
     /// The user pressed ✕.
     case manual
+    /// A connection went around the VPN and the route rule says "kill".
+    case routeLeak
 }
 
 public enum JournalEvent: Codable, Equatable, Sendable {
@@ -95,12 +97,22 @@ public enum JournalEvent: Codable, Equatable, Sendable {
     case killed(targets: [String], cause: JournalKillCause)
     /// Frozen apps or tabs went away without Subzero killing them (quit, Safari closed).
     case exited(targets: [String])
+    /// A connection of a protected app went outside the VPN.
+    case routeLeak(target: String, host: String?, remote: String, path: String, action: RouteLeakAction)
+    /// A protected app used a network path not seen before.
+    case routeUnknown(target: String, path: String)
+    /// A VPN/proxy client was detected.
+    case proxyClient(name: String)
+    /// The IP check services' reference paths disagree.
+    case referenceSplit(paths: [String])
 
     /// Targets (apps, "X в Safari") the event is about.
     public var targets: [String] {
         switch self {
         case .frozen(let targets, _), .thawed(let targets, _), .killed(let targets, _), .exited(let targets):
             return targets
+        case .routeLeak(let target, _, _, _, _), .routeUnknown(let target, _):
+            return [target]
         default:
             return []
         }
