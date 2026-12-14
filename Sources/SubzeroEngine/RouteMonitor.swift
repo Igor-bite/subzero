@@ -77,8 +77,11 @@ final class RouteMonitor {
         var freeze: Set<UUID> = []
         /// Rules with a new leaking connection while the action is "kill".
         var kill: Set<UUID> = []
+        /// The judgement can be trusted again (reference rebuilt or changed, IP allowed again):
+        /// route freezes whose app no longer leaks should be released.
+        var resolve = false
 
-        var isEmpty: Bool { reports.isEmpty && freeze.isEmpty && kill.isEmpty }
+        var isEmpty: Bool { reports.isEmpty && freeze.isEmpty && kill.isEmpty && !resolve }
     }
 
     struct ProbeKey: Hashable, Sendable {
@@ -154,7 +157,18 @@ final class RouteMonitor {
 
     @ObservationIgnored private var references: [PathKey] = []
     @ObservationIgnored private var referenceAt: Date?
+    /// The reference may no longer hold (network or tunnel changed, depth changed): it is not used
+    /// until a build that started after the change ends.
     @ObservationIgnored private var referenceStale = false
+    /// Bumped whenever the reference goes stale; a build clears staleness only if none came during it.
+    @ObservationIgnored private var staleGeneration = 0
+    /// Background reads that produced the current scan and the current reference.
+    @ObservationIgnored private var scanNumber = 0
+    @ObservationIgnored private var referenceNumber = 0
+    /// The last evaluation judged against a usable reference with the IP allowed.
+    @ObservationIgnored private(set) var referenceReady = false
+    /// The reference changed: the next ready evaluation asks the engine to release resolved freezes.
+    @ObservationIgnored private var resolvePending = false
 
     @ObservationIgnored private var fingerprints: [ProbeKey: (state: FingerprintState, at: Date)] = [:]
     @ObservationIgnored private var probing: Set<ProbeKey> = []
@@ -201,29 +215,35 @@ final class RouteMonitor {
     func checkCompleted() {
         guard let inputs = inputs?(), inputs.config.routeMonitor, inputs.referenceAllowed, referenceTask == nil else { return }
         if let at = referenceAt, !referenceStale, Date().timeIntervalSince(at) < Self.referencePeriod { return }
-        referenceStale = false
         sequence += 1
         let number = sequence
+        let generation = staleGeneration
         let depth = inputs.config.routeProbeDepth
         let environment = dependencies.environment
         let prober = dependencies.prober
         let limiter = probeLimiter
         referenceTask = launch { [weak self] in
             let probes = await Self.probeReferences(environment: environment, prober: prober, limiter: limiter, depth: depth)
-            await self?.finishReference(probes.key, probes.results, sequence: number)
+            await self?.finishReference(probes.key, probes.results, sequence: number, generation: generation)
         }
     }
 
     /// The system reported a network change: look again soon and rebuild the reference after the next check.
+    /// Until then nothing is judged against the old reference.
     func networkMayHaveChanged() {
-        referenceStale = true
+        markReferenceStale()
         lastScan = .distantPast
     }
 
     /// Fingerprints of another depth do not compare: drop them and rebuild the reference.
     func depthChanged() {
         fingerprints = [:]
+        markReferenceStale()
+    }
+
+    private func markReferenceStale() {
         referenceStale = true
+        staleGeneration += 1
     }
 
     /// Monitor turned off or engine stopped: forget everything, cancel background work.
@@ -241,6 +261,11 @@ final class RouteMonitor {
         references = []
         referenceAt = nil
         referenceStale = false
+        staleGeneration += 1
+        scanNumber = 0
+        referenceNumber = 0
+        referenceReady = false
+        resolvePending = false
         fingerprints = [:]
         reported = []
         killedFlows = []
@@ -387,15 +412,19 @@ final class RouteMonitor {
         scanTask = nil
         guard !Task.isCancelled, isEnabled, adopt(result.key, sequence: number) else { return }
         scan = result
+        scanNumber = number
         self.owners = owners
         runningClient = client
         for interface in result.interfaces { interfaceNames[interface.key] = interface.name }
         evaluate()
     }
 
-    private func finishReference(_ key: NetworkKey, _ probes: [ReferenceProbe], sequence number: Int) {
+    private func finishReference(_ key: NetworkKey, _ probes: [ReferenceProbe], sequence number: Int, generation: Int) {
         referenceTask = nil
         guard !Task.isCancelled, isEnabled, adopt(key, sequence: number) else { return }
+        // A change during the build leaves the reference stale: the next allowed check builds it again.
+        if generation == staleGeneration { referenceStale = false }
+        referenceNumber = number
         let now = Date()
         var paths: [PathKey] = []
         for probe in probes where probe.state != .unknown {
@@ -405,6 +434,7 @@ final class RouteMonitor {
             let path = PathKey(interface: probe.interface.key, fingerprint: fingerprint)
             if !paths.contains(path) { paths.append(path) }
         }
+        if paths != references { resolvePending = true }
         references = paths
         // Without a single reference the next allowed check tries again.
         referenceAt = paths.isEmpty ? nil : now
@@ -471,11 +501,30 @@ final class RouteMonitor {
     /// publishes the result and hands new findings to the engine.
     func evaluate(adding pending: Outcome = Outcome()) {
         guard let inputs = inputs?(), inputs.config.routeMonitor else { return }
+        var outcome = pending
         let config = inputs.config
         let now = Date()
         let network = networkKey?.id ?? NetworkKey(gateway: nil, gatewayMAC: nil).id
         let labels = networkKey.map { labelBook().networks[$0.id] ?? [:] } ?? [:]
         let interfaces = scan?.interfaces ?? []
+
+        // A reference on an interface that is gone (the tunnel went down, the VPN reconnected with
+        // another address) says nothing about the connections now: it is dropped from judgement and
+        // rebuilt after the next allowed check. Only a scan newer than the reference can tell.
+        var live = references
+        if let scan, scanNumber > referenceNumber {
+            let present = Set(scan.interfaces.map(\.key))
+            live = references.filter { present.contains($0.interface) }
+            if live.count < references.count, !referenceStale { markReferenceStale() }
+        }
+        // While the reference is stale or being rebuilt, connections are «checking»: no leak, no other path.
+        let active = referenceStale ? [] : live
+        let ready = inputs.referenceAllowed && !active.isEmpty
+        if ready, !referenceReady || resolvePending {
+            outcome.resolve = true
+            resolvePending = false
+        }
+        referenceReady = ready
 
         // Proxy clients: a known process owns every tunnel; a userspace stack answers for the reference.
         var client = runningClient
@@ -483,28 +532,27 @@ final class RouteMonitor {
         if let client {
             for interface in interfaces where interface.kind == .tunnel { proxyInterfaces[interface.key] = client }
         }
-        for reference in references
+        for reference in live
         where proxyInterfaces[reference.interface] == nil && ProxyClients.looksLikeUserspaceStack(reference.fingerprint) {
             proxyInterfaces[reference.interface] = Self.unnamedClient
             client = client ?? Self.unnamedClient
         }
         let context = RouteContext(
-            references: references, referenceAllowed: inputs.referenceAllowed, labels: labels,
+            references: active, referenceAllowed: inputs.referenceAllowed, labels: labels,
             allowed: config.routeAllowed, proxyInterfaces: proxyInterfaces
         )
         let rules = Dictionary(config.apps.filter(\.enabled).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let action = config.routeLeakAction
 
-        var outcome = pending
         var grouped: [UUID: [Int32: [FlowStatus]]] = [:]
         var paths: [PathKey: (apps: Set<String>, autoLeak: Bool)] = [:]
-        var live = Set<String>()
+        var liveFlows = Set<String>()
         var leaking = Set<UUID>()
 
         for flow in scan?.flows ?? [] {
             guard let ruleID = owners[flow.pid], let rule = rules[ruleID] else { continue }
             let id = Self.flowID(flow)
-            live.insert(id)
+            liveFlows.insert(id)
             let interface = flow.local.flatMap { InterfaceTable.interface(owning: $0, in: interfaces) }
             let routeMatches = interface != nil && scan?.routes[flow.remote] == interface?.name
             let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
@@ -556,7 +604,7 @@ final class RouteMonitor {
                 break
             }
         }
-        killedFlows.formIntersection(live)
+        killedFlows.formIntersection(liveFlows)
         leakingRules = leaking
 
         if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy).inserted {
@@ -572,10 +620,10 @@ final class RouteMonitor {
         }
         if appFlows != grouped { appFlows = grouped }
 
-        for reference in references where paths[reference] == nil { paths[reference] = ([], false) }
+        for reference in live where paths[reference] == nil { paths[reference] = ([], false) }
         for key in labels.keys where paths[key] == nil { paths[key] = ([], false) }
         let known = paths.map { key, value in
-            KnownPath(id: key, label: labels[key], isReference: references.contains(key), autoLeak: value.autoLeak, apps: value.apps.sorted())
+            KnownPath(id: key, label: labels[key], isReference: live.contains(key), autoLeak: value.autoLeak, apps: value.apps.sorted())
         }.sorted { lhs, rhs in
             if lhs.isReference != rhs.isReference { return lhs.isReference }
             return (interfaceNames[lhs.id.interface] ?? lhs.id.interface, lhs.id.fingerprint.display)

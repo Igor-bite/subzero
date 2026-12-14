@@ -593,12 +593,15 @@ public final class GuardEngine {
         if !outcome.kill.isEmpty { killForRoute(outcome.kill) }
 
         let freeze = outcome.freeze.subtracting(routeOverrides).subtracting(routeFrozenRuleIDs)
-        guard !freeze.isEmpty else { return }
-        routeFrozenRuleIDs.formUnion(freeze)
-        let hit = config.apps.filter { freeze.contains($0.id) }
-        lastHit = EnforcementHit(names: hit.map(\.name), kinds: hit.map(\.kind), at: Date(), kind: .freeze)
-        reconcile(force: true)
-        recordTargets()
+        if !freeze.isEmpty {
+            routeFrozenRuleIDs.formUnion(freeze)
+            let hit = config.apps.filter { freeze.contains($0.id) }
+            lastHit = EnforcementHit(names: hit.map(\.name), kinds: hit.map(\.kind), at: Date(), kind: .freeze)
+            reconcile(force: true)
+            recordTargets()
+        }
+        // The reference was rebuilt or the IP is allowed again: edits made meanwhile take effect now.
+        if outcome.resolve { releaseResolvedRouteFreezes() }
     }
 
     /// SIGKILL every process of the rules right now. Apps frozen by hand stay frozen.
@@ -633,9 +636,13 @@ public final class GuardEngine {
         recordTargets()
     }
 
-    /// After a label or allow-list change: only apps without any connection around the VPN run again;
-    /// the others stay frozen without a blink, and hand-unfreezes are kept.
+    /// After a label or allow-list change, or a rebuilt reference: only apps without any connection around
+    /// the VPN run again; the others stay frozen without a blink, and hand-unfreezes are kept.
+    /// Nothing is released while the judgement cannot be trusted (IP not allowed, network change pending,
+    /// reference stale or being rebuilt): no connection is "around the VPN" then, which proves nothing.
+    /// The monitor asks again (`Outcome.resolve`) once it can judge.
     private func releaseResolvedRouteFreezes() {
+        guard routeInputs?.referenceAllowed == true, routes.referenceReady else { return }
         let resolved = routeFrozenRuleIDs.subtracting(routes.leakingRules)
         guard !resolved.isEmpty else { return }
         routeFrozenRuleIDs.subtract(resolved)

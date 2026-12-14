@@ -66,6 +66,10 @@ private final class FakeFlows: FlowSource {
         state.withLock { $0.flows = flows }
     }
 
+    func set(_ flows: [Flow]) {
+        state.withLock { $0.flows = flows }
+    }
+
     func flows(for pids: Set<Int32>) async -> [Flow] {
         state.withLock { state in
             state.calls += 1
@@ -142,19 +146,35 @@ private final class GatedProber: PathProbing {
 }
 
 private final class FakeEnvironment: RouteEnvironment {
-    private let state: Mutex<(network: NetworkKey, routes: [IPAddress: String], resolves: Int, lookups: Int)>
+    private struct State {
+        var network: NetworkKey
+        var routes: [IPAddress: String]
+        var interfaces: [NetInterface] = [utun10, en0]
+        /// Where addresses without their own route go: the tunnel holds the default route.
+        var defaultRoute = "utun10"
+        var resolves = 0
+        var lookups = 0
+        var keyReads = 0
+    }
+
+    private let state: Mutex<State>
 
     init(routes: [IPAddress: String] = [:]) {
-        state = Mutex((networkA, routes, 0, 0))
+        state = Mutex(State(network: networkA, routes: routes))
     }
 
-    func interfaces() -> [NetInterface] { [utun10, en0] }
+    func interfaces() -> [NetInterface] { state.withLock { $0.interfaces } }
 
     func routeInterface(for remote: IPAddress, in interfaces: [NetInterface]) -> String? {
-        state.withLock { $0.routes[remote] ?? "utun10" }
+        state.withLock { $0.routes[remote] ?? $0.defaultRoute }
     }
 
-    func networkKey() -> NetworkKey { state.withLock { $0.network } }
+    func networkKey() -> NetworkKey {
+        state.withLock { state in
+            state.keyReads += 1
+            return state.network
+        }
+    }
 
     func resolve(_ host: String) async -> [IPAddress] {
         state.withLock { $0.resolves += 1 }
@@ -167,7 +187,20 @@ private final class FakeEnvironment: RouteEnvironment {
     }
 
     func setNetwork(_ key: NetworkKey) { state.withLock { $0.network = key } }
+
+    /// The VPN goes down (or up): another set of interfaces, another default route.
+    func setInterfaces(_ interfaces: [NetInterface], defaultRoute: String) {
+        state.withLock {
+            $0.interfaces = interfaces
+            $0.defaultRoute = defaultRoute
+        }
+    }
+
+    func setDefaultRoute(_ name: String) { state.withLock { $0.defaultRoute = name } }
+
     var resolves: Int { state.withLock { $0.resolves } }
+    var lookups: Int { state.withLock { $0.lookups } }
+    var keyReads: Int { state.withLock { $0.keyReads } }
     var calls: Int { state.withLock { $0.resolves + $0.lookups } }
 }
 
@@ -745,5 +778,109 @@ private func twoLeakingApps() -> Rig {
     #expect(remotes.allSatisfy { rig.status(9001, $0)?.status == .leak(auto: true) })
     #expect(rig.routeEvents.count == 1)
     #expect(rig.routeJournal.count == 1)
+    rig.engine.shutdown()
+}
+
+// MARK: - Final review fixes
+
+/// C1. The VPN goes down on the same physical network (the network key does not change):
+/// the old tunnel reference must not judge the connections that now go through en0.
+@MainActor
+@Test(arguments: [RouteLeakAction.block, .kill])
+func tunnelGoneOnSameNetworkNeitherFreezesNorKills(action: RouteLeakAction) async {
+    let remote = IPAddress("140.82.112.21")!
+    let rig = Rig(flows: [flow(9001, to: remote)], action: action, routes: [:])
+    await rig.start()
+    #expect(rig.status(9001, remote)?.status == .asReference)
+    let mark = rig.processes.mark
+
+    rig.environment.setInterfaces([en0], defaultRoute: "en0")
+    rig.flows.set([flow(9001, to: remote, via: en0)])
+    await rig.tick()
+    await rig.tick()
+    #expect(rig.status(9001, remote)?.status == .checking)
+    #expect(rig.processes.pids(sent: SIGSTOP, since: mark).isEmpty)
+    #expect(rig.processes.count(SIGKILL) == 0)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+
+    // The next allowed check builds the reference on en0: the app goes the IP check's way.
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    await rig.tick()
+    #expect(rig.engine.knownPaths.contains { $0.isReference && $0.id.interface == en0.key })
+    #expect(!rig.engine.knownPaths.contains { $0.isReference && $0.id.interface == utun10.key })
+    #expect(rig.status(9001, remote)?.status == .asReference)
+    #expect(rig.processes.pids(sent: SIGSTOP, since: mark).isEmpty)
+    #expect(rig.processes.count(SIGKILL) == 0)
+    #expect(rig.processes.stopped.isEmpty)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.routeEvents.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// C1 (c). The reference moves onto the frozen app's path: once rebuilt, the app runs again.
+@MainActor
+@Test func referenceMovingOntoTheAppsPathThawsIt() async {
+    let rig = Rig(flows: [leakFlow()], action: .block)
+    await rig.start()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    // The VPN client's routes change: the IP check goes through en0 as well now.
+    rig.environment.setDefaultRoute("en0")
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    // Nothing is decided while the reference is being rebuilt.
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    #expect(rig.status(9001, leakRemote)?.status == .asReference)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// I2. With the IP blocked nothing is judged: a label, allow-list or "forget" edit must not thaw a route freeze.
+@MainActor
+@Test func noRouteThawWhileIPIsBlocked() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), action: .block)
+    await rig.start()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    rig.engine.config.allowedCountries = []
+    #expect(rig.engine.phase != .protected)
+    rig.engine.forgetLabelsOfCurrentNetwork()
+    rig.engine.label(PathKey(interface: en0.key, fingerprint: otherDirectPath), as: .vpn)
+    rig.engine.allowDestination(RouteAllowEntry(parsing: "203.0.113.0/24")!, for: nil)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    // The IP is fine again and the connection still goes around the VPN: still frozen.
+    rig.engine.config.allowedCountries = ["NL"]
+    await rig.tick()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+    rig.engine.shutdown()
+}
+
+/// I2. A label set while the reference is being rebuilt takes effect once it is rebuilt, not before.
+@MainActor
+@Test func labelDuringReferenceRebuildThawsAfterIt() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), action: .block)
+    await rig.start()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    rig.engine.forgetLabelsOfCurrentNetwork()
+    rig.engine.label(PathKey(interface: en0.key, fingerprint: directPath), as: .vpn)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    #expect(rig.status(9001, leakRemote)?.status == .labeledVPN)
+    #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
+    #expect(rig.processes.stopped.isEmpty)
     rig.engine.shutdown()
 }
