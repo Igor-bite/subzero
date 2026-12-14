@@ -56,6 +56,15 @@ public struct NetworkKey: Hashable, Codable, Sendable {
     }
 }
 
+/// The user's verdicts on paths, per network (`NetworkKey.id`).
+public struct PathLabelBook: Codable, Equatable, Sendable {
+    public var networks: [String: [PathKey: PathLabel]]
+
+    public init(networks: [String: [PathKey: PathLabel]] = [:]) {
+        self.networks = networks
+    }
+}
+
 public enum FlowProtocol: String, Codable, Sendable {
     case tcp
     case udp
