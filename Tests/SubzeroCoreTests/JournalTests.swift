@@ -192,3 +192,16 @@ private let ru = JournalBlock(kind: .notAllowed, ip: "95.165.10.20", country: "R
     let kill = JournalEvent.killed(targets: ["Cursor"], cause: .routeLeak)
     #expect(try decoder.decode(JournalEvent.self, from: encoder.encode(kill)) == kill)
 }
+
+@Test func servicesDisagreedRoundTripsAndCounts() throws {
+    let event = JournalEvent.servicesDisagreed(ips: ["185.10.10.10", "185.20.20.20"], countries: ["NL", nil])
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .secondsSince1970
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .secondsSince1970
+    let item = entry(10, event)
+    #expect(try decoder.decode(JournalEntry.self, from: encoder.encode(item)) == item)
+    #expect(event.targets.isEmpty)
+    let stats = JournalStats(entries: [entry(0, .started), item], interval: DateInterval(start: at(0), end: at(60)), now: at(60), calendar: utc)
+    #expect(stats.ipWarnings == 1)
+}

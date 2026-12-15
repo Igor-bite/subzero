@@ -23,16 +23,17 @@ public enum Consensus: Equatable, Sendable {
     case none
     /// Everyone who answered named the same address.
     case agreed(IPAddress, votes: Int)
-    /// Services named different addresses: looks like a leak or split routing.
-    case disagreement([IPAddress])
+    /// Services named different addresses (votes per address): a leak or split routing,
+    /// unless every one of them is allowed.
+    case disagreement([IPAddress: Int])
 
     public init(answers: [IPAddress]) {
         guard !answers.isEmpty else { self = .none; return }
-        let unique = Set(answers).sorted()
-        if unique.count > 1 {
-            self = .disagreement(unique)
+        let votes = answers.reduce(into: [IPAddress: Int]()) { $0[$1, default: 0] += 1 }
+        if votes.count > 1 {
+            self = .disagreement(votes)
         } else {
-            self = .agreed(unique[0], votes: answers.count)
+            self = .agreed(answers[0], votes: answers.count)
         }
     }
 
@@ -40,26 +41,123 @@ public enum Consensus: Equatable, Sendable {
         if case .agreed(let ip, _) = self { return ip }
         return nil
     }
+
+    /// Every address named, sorted.
+    public var addresses: [IPAddress] {
+        switch self {
+        case .none: []
+        case .agreed(let ip, _): [ip]
+        case .disagreement(let votes): votes.keys.sorted()
+        }
+    }
+
+    /// How many services answered with an address.
+    public var answerCount: Int {
+        switch self {
+        case .none: 0
+        case .agreed(_, let votes): votes
+        case .disagreement(let votes): votes.values.reduce(0, +)
+        }
+    }
+
+    /// The agreed address, or the one most services named (a tie goes to the first in sorted order).
+    public var primaryIP: IPAddress? {
+        switch self {
+        case .none: return nil
+        case .agreed(let ip, _): return ip
+        case .disagreement(let votes):
+            let most = votes.values.max() ?? 0
+            return votes.keys.sorted().first { votes[$0] == most }
+        }
+    }
+}
+
+/// Address family of an IP check service.
+public enum IPFamily: String, Sendable, CaseIterable {
+    case v4, v6
+}
+
+/// What one "what is my IP" service answered in one check.
+public struct ServiceAnswer: Equatable, Sendable {
+    /// Why a service gave no usable address. The texts live in the app.
+    public enum Failure: Equatable, Sendable {
+        /// No answer in time.
+        case timeout
+        /// Answered with an HTTP status other than 200.
+        case http(Int)
+        /// The body is not an IP address.
+        case notAnIP
+        /// An address of the other family (IPv6 from an IPv4 service, or the reverse): not counted.
+        case wrongFamily(IPAddress)
+        /// The request failed (`URLError` code: no host, no connection, TLS…).
+        case network(code: Int)
+    }
+
+    /// Service host, e.g. "api.ipify.org".
+    public var service: String
+    public var family: IPFamily
+    /// The address it named; nil on failure.
+    public var ip: IPAddress?
+    public var failure: Failure?
+    /// How long the request took, seconds.
+    public var duration: TimeInterval
+
+    public init(service: String, family: IPFamily, ip: IPAddress?, failure: Failure? = nil, duration: TimeInterval) {
+        self.service = service
+        self.family = family
+        self.ip = ip
+        self.failure = failure
+        self.duration = duration
+    }
 }
 
 public struct NetworkSnapshot: Equatable, Sendable {
     public var ipv4: Consensus
     public var ipv6: Consensus
-    /// Country codes resolved for the agreed addresses and the DNS resolver.
+    /// Country codes resolved for every answered address and the DNS resolver.
     public var countries: [IPAddress: String]
     /// Address the DNS resolver uses to reach the internet (as seen by
     /// `whoami.akamai.net`), or nil if not checked / not determined.
     public var dnsResolver: IPAddress?
+    /// What each service answered, IPv4 services first; empty when not recorded.
+    public var services: [ServiceAnswer]
 
-    public init(ipv4: Consensus, ipv6: Consensus, countries: [IPAddress: String], dnsResolver: IPAddress? = nil) {
+    public init(
+        ipv4: Consensus, ipv6: Consensus, countries: [IPAddress: String], dnsResolver: IPAddress? = nil,
+        services: [ServiceAnswer] = []
+    ) {
         self.ipv4 = ipv4
         self.ipv6 = ipv6
         self.countries = countries
         self.dnsResolver = dnsResolver
+        self.services = services
     }
 
-    /// Main external address: agreed IPv4, else agreed IPv6.
-    public var primaryIP: IPAddress? { ipv4.agreedIP ?? ipv6.agreedIP }
+    /// Main external address: IPv4, else IPv6; when services disagree, the address most of them named.
+    public var primaryIP: IPAddress? { ipv4.primaryIP ?? ipv6.primaryIP }
+}
+
+/// Services named different addresses, and every one of them is allowed: a warning, not a block.
+public struct IPDisagreement: Equatable, Sendable {
+    /// The addresses named: IPv4 first, then IPv6, each sorted.
+    public var addresses: [IPAddress]
+    /// Their countries, where known.
+    public var countries: [IPAddress: String]
+
+    public init(addresses: [IPAddress], countries: [IPAddress: String]) {
+        self.addresses = addresses
+        self.countries = countries
+    }
+}
+
+/// The disagreement to warn about: services named different addresses, yet the verdict is "allowed"
+/// (every address is allowed and nothing else blocks). Nil when services agree or apps are blocked.
+public func allowedDisagreement(in snapshot: NetworkSnapshot, rules: AllowRules, settings: PolicySettings) -> IPDisagreement? {
+    var addresses: [IPAddress] = []
+    if case .disagreement = snapshot.ipv4 { addresses += snapshot.ipv4.addresses }
+    if settings.checkIPv6, case .disagreement = snapshot.ipv6 { addresses += snapshot.ipv6.addresses }
+    guard !addresses.isEmpty, evaluate(snapshot, rules: rules, settings: settings).isAllowed else { return nil }
+    return IPDisagreement(addresses: addresses, countries: snapshot.countries.filter { addresses.contains($0.key) })
 }
 
 /// What to do about a DNS leak.
@@ -205,11 +303,21 @@ public func evaluate(_ snapshot: NetworkSnapshot, rules: AllowRules, settings: P
         return .notAllowed(ip, country: country)
     }
 
+    /// Different addresses are fine only when every one of them is allowed.
+    func allAllowed(_ consensus: Consensus) -> Bool {
+        consensus.addresses.allSatisfy { problem(with: $0) == nil }
+    }
+
     var primary: IPAddress?
 
     switch snapshot.ipv4 {
-    case .disagreement(let ips):
-        return .blocked(.servicesDisagree(ips))
+    case .disagreement:
+        guard allAllowed(snapshot.ipv4) else { return .blocked(.servicesDisagree(snapshot.ipv4.addresses)) }
+        let answers = snapshot.ipv4.answerCount
+        guard answers >= max(1, settings.minAgree) else {
+            return .blocked(.notEnoughAnswers(got: answers, need: settings.minAgree))
+        }
+        primary = snapshot.ipv4.primaryIP
     case .agreed(let ip, let votes):
         guard votes >= max(1, settings.minAgree) else {
             return .blocked(.notEnoughAnswers(got: votes, need: settings.minAgree))
@@ -224,8 +332,9 @@ public func evaluate(_ snapshot: NetworkSnapshot, rules: AllowRules, settings: P
         switch snapshot.ipv6 {
         case .none:
             break
-        case .disagreement(let ips):
-            return .blocked(.ipv6Disagree(ips))
+        case .disagreement:
+            guard allAllowed(snapshot.ipv6) else { return .blocked(.ipv6Disagree(snapshot.ipv6.addresses)) }
+            if primary == nil { primary = snapshot.ipv6.primaryIP }
         case .agreed(let ip, _):
             if problem(with: ip) != nil {
                 if primary == nil {

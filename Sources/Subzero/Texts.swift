@@ -9,7 +9,7 @@ extension BlockReason {
         case .offline:
             return "Сервисы IP не отвечают: нет интернета или запросы блокируются."
         case .servicesDisagree(let ips):
-            return "Сервисы видят разные IP (\(ips.map(\.description).joined(separator: ", "))) — похоже на утечку."
+            return "Сервисы видят разные IP (\(ips.map(\.description).joined(separator: ", "))), и не все они разрешены — похоже на утечку."
         case .notEnoughAnswers(let got, let need):
             return "IP подтвердили \(got) из \(need) нужных сервисов."
         case .countryUnknown(let ip):
@@ -19,7 +19,7 @@ extension BlockReason {
         case .ipv6Leak(let ip, let country):
             return "Утечка IPv6: \(ip)\(country.map { " (\(CountryInfo.flag($0)) \($0))" } ?? "") идёт мимо VPN."
         case .ipv6Disagree:
-            return "Сервисы IPv6 видят разные адреса — похоже на утечку."
+            return "Сервисы IPv6 видят разные адреса, и не все они разрешены — похоже на утечку."
         case .dnsLeak(let resolver, let country):
             return "Утечка DNS: запросы идут через резолвер \(resolver) в \(CountryInfo.flag(country)) \(CountryInfo.name(country))."
         }

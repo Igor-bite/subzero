@@ -73,12 +73,12 @@ extension JournalBlock {
         let address = ip ?? "?"
         switch kind {
         case .offline: return "Сервисы IP не отвечают: нет интернета или запросы блокируются."
-        case .servicesDisagree: return "Сервисы видят разные IP (\(address)) — похоже на утечку."
+        case .servicesDisagree: return "Сервисы видят разные IP (\(address)), и не все они разрешены — похоже на утечку."
         case .notEnoughAnswers: return "IP подтвердило слишком мало сервисов."
         case .countryUnknown: return "Не удалось определить страну для \(address)."
         case .notAllowed: return "IP \(address)\(place) не разрешён."
         case .ipv6Leak: return "Утечка IPv6: \(address)\(place) идёт мимо VPN."
-        case .ipv6Disagree: return "Сервисы IPv6 видят разные адреса (\(address))."
+        case .ipv6Disagree: return "Сервисы IPv6 видят разные адреса (\(address)), и не все они разрешены."
         case .dnsLeak: return "Утечка DNS: резолвер \(address)\(place)."
         }
     }
@@ -132,6 +132,7 @@ extension JournalEvent {
             }
         case .ipChanged(let ip, _): return "Внешний IP: \(ip)"
         case .dnsWarning: return "Возможна утечка DNS"
+        case .servicesDisagreed: return "Сервисы видят разные IP"
         case .frozen(let targets, _, _): return "Заморожено: \(targets.joined(separator: ", "))"
         case .thawed(let targets, _, _): return "Разморожено: \(targets.joined(separator: ", "))"
         case .killed(let targets, _): return "K.O.: \(targets.joined(separator: ", "))"
@@ -160,6 +161,8 @@ extension JournalEvent {
             return country.map { CountryInfo.label($0) } ?? "Страна не определена"
         case .dnsWarning(let resolver, let country):
             return "Резолвер \(resolver) в \(CountryInfo.label(country)); программы работают."
+        case .servicesDisagreed(let ips, let countries):
+            return "\(IPCheckTexts.addresses(ips, countries: countries)). Все они разрешены, программы не замораживались."
         case .frozen(_, let manual, let reason):
             if manual { return "Вручную" }
             return reason == .route ? "Мимо VPN" : "Из-за IP"
@@ -188,6 +191,7 @@ extension JournalEvent {
         case .status(let status, _, _): status.symbol
         case .ipChanged: "network"
         case .dnsWarning: "drop.fill"
+        case .servicesDisagreed: "exclamationmark.triangle.fill"
         case .frozen: "snowflake"
         case .thawed: "play.fill"
         case .killed: "xmark.octagon.fill"
@@ -206,7 +210,7 @@ extension JournalEvent {
         case .stopped(let clean): clean ? .secondary : Palette.warning
         case .status(let status, _, _): status.color
         case .ipChanged: Color.teal
-        case .dnsWarning: Palette.warning
+        case .dnsWarning, .servicesDisagreed: Palette.warning
         case .frozen(_, let manual, _): manual ? Palette.manual : Palette.frozen
         case .thawed: Palette.running
         case .killed: Palette.danger

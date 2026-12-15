@@ -47,6 +47,8 @@ public struct JournalStats: Equatable, Sendable {
     public let kills: Int
     public let ipChanges: Int
     public let dnsWarnings: Int
+    /// Times IP check services named different addresses that were all allowed.
+    public let ipWarnings: Int
     /// Status time per bucket, in time order. Asleep time is left out.
     public let buckets: [Bucket]
     public let bucketUnit: Calendar.Component
@@ -128,7 +130,7 @@ public struct JournalStats: Equatable, Sendable {
         let inside = entries.filter { interval.contains($0.at) && $0.at < interval.end }
         var targets: [String: Target] = [:]
         func target(_ name: String) -> Target { targets[name] ?? Target(name: name, frozenSeconds: 0, freezes: 0, kills: 0) }
-        var kills = 0, ipChanges = 0, dnsWarnings = 0
+        var kills = 0, ipChanges = 0, dnsWarnings = 0, ipWarnings = 0
         var previousIP: String?
         for entry in entries where entry.at < interval.end {
             // An IP change counts when it differs from the IP before it (restarts log the same IP again).
@@ -146,6 +148,8 @@ public struct JournalStats: Equatable, Sendable {
                 for name in names { targets[name] = { var t = target(name); t.kills += 1; return t }() }
             case .dnsWarning:
                 dnsWarnings += 1
+            case .servicesDisagreed:
+                ipWarnings += 1
             default:
                 break
             }
@@ -160,6 +164,7 @@ public struct JournalStats: Equatable, Sendable {
         self.kills = kills
         self.ipChanges = ipChanges
         self.dnsWarnings = dnsWarnings
+        self.ipWarnings = ipWarnings
 
         // Buckets: split spans at hour/day boundaries.
         var buckets: [Date: [JournalStatus: TimeInterval]] = [:]

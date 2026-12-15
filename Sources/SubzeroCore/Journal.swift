@@ -95,6 +95,9 @@ public enum JournalEvent: Codable, Equatable, Sendable {
     case ipChanged(ip: String, country: String?)
     /// DNS goes through a resolver in another country; apps keep running.
     case dnsWarning(resolver: String, country: String)
+    /// IP check services named different addresses, all of them allowed; apps keep running.
+    /// `countries` follows `ips` (nil where unknown).
+    case servicesDisagreed(ips: [String], countries: [String?])
     /// Apps or Safari sites froze. `manual`: frozen by hand, not because of the IP.
     /// `reason`: why, when not the IP; nil for the IP (and in entries written before reasons existed).
     case frozen(targets: [String], manual: Bool, reason: JournalFreezeReason? = nil)

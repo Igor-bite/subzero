@@ -56,7 +56,23 @@ import Testing
     let b = IPAddress("2.2.2.2")!
     #expect(Consensus(answers: []) == .none)
     #expect(Consensus(answers: [a, a, a]) == .agreed(a, votes: 3))
-    #expect(Consensus(answers: [a, b, a]) == .disagreement([a, b]))
+    #expect(Consensus(answers: [a, b, a]) == .disagreement([a: 2, b: 1]))
+}
+
+@Test func consensusAddressesAndMajority() {
+    let a = IPAddress("1.1.1.1")!
+    let b = IPAddress("2.2.2.2")!
+    let split = Consensus(answers: [b, a, b])
+    #expect(split.addresses == [a, b])
+    #expect(split.answerCount == 3)
+    #expect(split.primaryIP == b)
+    #expect(split.agreedIP == nil)
+    // A tie goes to the first address in sorted order, whatever the answer order.
+    #expect(Consensus(answers: [b, a]).primaryIP == a)
+    #expect(Consensus(answers: [a, a]).primaryIP == a)
+    #expect(Consensus(answers: [a, a]).answerCount == 2)
+    #expect(Consensus.none.primaryIP == nil)
+    #expect(Consensus.none.addresses.isEmpty)
 }
 
 // MARK: - Policy
@@ -94,8 +110,112 @@ private let settings = PolicySettings(minAgree: 2, checkIPv6: true, blockWhenOff
 }
 
 @Test func blocksWhenServicesDisagree() {
-    let snap = NetworkSnapshot(ipv4: .disagreement([nl, ru]), ipv6: .none, countries: [:])
-    #expect(evaluate(snap, rules: rulesNL, settings: settings) == .blocked(.servicesDisagree([nl, ru])))
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 2, ru: 1]), ipv6: .none, countries: [:])
+    #expect(evaluate(snap, rules: rulesNL, settings: settings) == .blocked(.servicesDisagree([ru, nl])))
+}
+
+// MARK: - Services disagree, every address allowed
+
+private let de = IPAddress("185.20.20.20")!
+private let rulesNLDE = AllowRules(countries: ["NL", "DE"], networks: [])
+
+@Test func allowedDisagreementIsNotABlock() {
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 1, de: 2]), ipv6: .none, countries: [nl: "NL", de: "DE"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .allowed(de))
+    #expect(snap.primaryIP == de)
+}
+
+@Test func allowedDisagreementTieTakesFirstSortedAddress() {
+    let snap = NetworkSnapshot(ipv4: .disagreement([de: 1, nl: 1]), ipv6: .none, countries: [nl: "NL", de: "DE"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .allowed(nl))
+}
+
+@Test func disagreementAllowedByNetworkIsNotABlock() {
+    let rules = AllowRules(countries: ["NL"], networks: ["95.10.10.0/24"])
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 2, ru: 2]), ipv6: .none, countries: [nl: "NL", ru: "RU"])
+    #expect(evaluate(snap, rules: rules, settings: settings) == .allowed(ru))
+}
+
+@Test func disagreementWithOneForeignIPBlocks() {
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 3, ru: 1]), ipv6: .none, countries: [nl: "NL", ru: "RU"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .blocked(.servicesDisagree([ru, nl])))
+}
+
+@Test func disagreementWithUnknownCountryBlocks() {
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 3, de: 1]), ipv6: .none, countries: [nl: "NL"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .blocked(.servicesDisagree([nl, de])))
+}
+
+@Test func allowedDisagreementBelowMinAgreeIsNotEnoughAnswers() {
+    var strict = settings
+    strict.minAgree = 3
+    let snap = NetworkSnapshot(ipv4: .disagreement([nl: 1, de: 1]), ipv6: .none, countries: [nl: "NL", de: "DE"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: strict) == .blocked(.notEnoughAnswers(got: 2, need: 3)))
+    // A foreign address still names the disagreement, as before.
+    let foreign = NetworkSnapshot(ipv4: .disagreement([nl: 1, ru: 1]), ipv6: .none, countries: [nl: "NL", ru: "RU"])
+    #expect(evaluate(foreign, rules: rulesNLDE, settings: strict) == .blocked(.servicesDisagree([ru, nl])))
+}
+
+private let v6b = IPAddress("2a02:6b8::2")!
+
+@Test func allowedIPv6DisagreementIsNotABlock() {
+    let snap = NetworkSnapshot(
+        ipv4: .agreed(nl, votes: 3), ipv6: .disagreement([v6: 1, v6b: 1]), countries: [nl: "NL", v6: "NL", v6b: "DE"]
+    )
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .allowed(nl))
+}
+
+@Test func ipv6DisagreementWithForeignAddressBlocks() {
+    let snap = NetworkSnapshot(
+        ipv4: .agreed(nl, votes: 3), ipv6: .disagreement([v6: 1, v6b: 1]), countries: [nl: "NL", v6: "NL", v6b: "RU"]
+    )
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .blocked(.ipv6Disagree([v6, v6b])))
+    let unknown = NetworkSnapshot(ipv4: .agreed(nl, votes: 3), ipv6: .disagreement([v6: 1, v6b: 1]), countries: [nl: "NL", v6: "NL"])
+    #expect(evaluate(unknown, rules: rulesNLDE, settings: settings) == .blocked(.ipv6Disagree([v6, v6b])))
+}
+
+@Test func ipv6OnlyAllowedDisagreementUsesMajority() {
+    let snap = NetworkSnapshot(ipv4: .none, ipv6: .disagreement([v6: 1, v6b: 2]), countries: [v6: "NL", v6b: "DE"])
+    #expect(evaluate(snap, rules: rulesNLDE, settings: settings) == .allowed(v6b))
+}
+
+@Test func allowedDisagreementIsReportedAsAWarning() {
+    let split = NetworkSnapshot(ipv4: .disagreement([nl: 1, de: 2]), ipv6: .none, countries: [nl: "NL", de: "DE"])
+    #expect(allowedDisagreement(in: split, rules: rulesNLDE, settings: settings)
+        == IPDisagreement(addresses: [nl, de], countries: [nl: "NL", de: "DE"]))
+
+    // Both families: IPv4 first, then IPv6; countries only for these addresses.
+    let both = NetworkSnapshot(
+        ipv4: .disagreement([nl: 1, de: 2]), ipv6: .disagreement([v6: 1, v6b: 1]),
+        countries: [nl: "NL", de: "DE", v6: "NL", v6b: "DE", resolverNL: "NL"], dnsResolver: resolverNL
+    )
+    #expect(allowedDisagreement(in: both, rules: rulesNLDE, settings: settings)?.addresses == [nl, de, v6, v6b])
+    #expect(allowedDisagreement(in: both, rules: rulesNLDE, settings: settings)?.countries[resolverNL] == nil)
+    var noV6 = settings
+    noV6.checkIPv6 = false
+    #expect(allowedDisagreement(in: both, rules: rulesNLDE, settings: noV6)?.addresses == [nl, de])
+
+    // No warning when services agree or when the disagreement blocks.
+    let agreed = NetworkSnapshot(ipv4: .agreed(nl, votes: 3), ipv6: .none, countries: [nl: "NL"])
+    #expect(allowedDisagreement(in: agreed, rules: rulesNLDE, settings: settings) == nil)
+    let foreign = NetworkSnapshot(ipv4: .disagreement([nl: 1, ru: 2]), ipv6: .none, countries: [nl: "NL", ru: "RU"])
+    #expect(allowedDisagreement(in: foreign, rules: rulesNLDE, settings: settings) == nil)
+    // Nor when something else blocks (here an IPv6 leak): the warning promises apps keep running.
+    let leaking = NetworkSnapshot(
+        ipv4: .disagreement([nl: 1, de: 2]), ipv6: .agreed(v6, votes: 2), countries: [nl: "NL", de: "DE", v6: "RU"]
+    )
+    #expect(allowedDisagreement(in: leaking, rules: rulesNLDE, settings: settings) == nil)
+}
+
+@Test func dnsResolverIsComparedWithTheMajorityExit() {
+    var block = settings
+    block.dnsCheck = .block
+    // DE is allowed only through the exit's own address; the resolver sits in the majority's country: not a leak.
+    let rules = AllowRules(countries: ["NL"], networks: ["185.20.20.20"])
+    let snap = NetworkSnapshot(
+        ipv4: .disagreement([nl: 1, de: 2]), ipv6: .none, countries: [nl: "NL", de: "DE", resolverDE: "DE"], dnsResolver: resolverDE
+    )
+    #expect(evaluate(snap, rules: rules, settings: block) == .allowed(de))
 }
 
 @Test func offlineHandling() {

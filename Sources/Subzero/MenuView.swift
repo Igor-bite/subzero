@@ -468,10 +468,10 @@ private struct NetworkCard: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .help("Столько сервисов назвали этот адрес")
-            case .disagreement(let ips):
+            case .disagreement:
                 StatusDot(color: Palette.danger)
                 rowLabel(label)
-                Text("разные: \(ips.map(\.description).joined(separator: ", "))")
+                Text("разные: \(consensus.addresses.map(\.description).joined(separator: ", "))")
                     .foregroundStyle(Palette.danger)
                     .lineLimit(1)
                     .truncationMode(.middle)
