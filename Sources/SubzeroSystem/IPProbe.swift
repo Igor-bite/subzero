@@ -17,36 +17,49 @@ public actor IPProbe {
     ].map { URL(string: $0)! }
 
     private var countryCache: [IPAddress: String] = [:]
+    private let services4: [URL]
+    private let services6: [URL]
+    private let makeSession: @Sendable () -> URLSession
 
-    public init() {}
+    public init() {
+        self.init(ipv4Services: Self.ipv4Services, ipv6Services: Self.ipv6Services, makeSession: Self.makeSession)
+    }
+
+    /// Tests: other services and a session that does not touch the network.
+    init(ipv4Services: [URL], ipv6Services: [URL], makeSession: @escaping @Sendable () -> URLSession) {
+        self.services4 = ipv4Services
+        self.services6 = ipv6Services
+        self.makeSession = makeSession
+    }
 
     /// Hostname whose A record is the address of the recursive resolver that asked for it.
     public static let dnsWhoamiHost = "whoami.akamai.net"
 
     public func snapshot(includeIPv6: Bool, includeDNS: Bool) async -> NetworkSnapshot {
         // A fresh session per round: no connection reuse across network changes.
-        let session = Self.makeSession()
+        let session = makeSession()
         defer { session.invalidateAndCancel() }
 
-        async let v4 = Self.fetchAll(Self.ipv4Services, wantV4: true, session: session)
-        async let v6: [IPAddress] = includeIPv6
-            ? Self.fetchAll(Self.ipv6Services, wantV4: false, session: session)
+        async let v4 = Self.fetchAll(services4, family: .v4, session: session)
+        async let v6: [ServiceAnswer] = includeIPv6
+            ? Self.fetchAll(services6, family: .v6, session: session)
             : []
         async let dns: IPAddress? = includeDNS
             ? Self.resolveIPv4(Self.dnsWhoamiHost, timeout: 5)
             : nil
         let (answers4, answers6, resolver) = await (v4, v6, dns)
 
-        let c4 = Consensus(answers: answers4)
-        let c6 = Consensus(answers: answers6)
+        let c4 = Consensus(answers: answers4.compactMap(\.ip))
+        let c6 = Consensus(answers: answers6.compactMap(\.ip))
 
+        // Every address any service named, so a disagreement can be judged address by address.
         var countries: [IPAddress: String] = [:]
-        for ip in [c4.agreedIP, c6.agreedIP, resolver].compactMap({ $0 }) where countries[ip] == nil {
+        for ip in c4.addresses + c6.addresses + [resolver].compactMap({ $0 }) where countries[ip] == nil {
             if let code = await country(for: ip, session: session) {
                 countries[ip] = code
             }
         }
-        return NetworkSnapshot(ipv4: c4, ipv6: c6, countries: countries, dnsResolver: resolver)
+        return NetworkSnapshot(ipv4: c4, ipv6: c6, countries: countries, dnsResolver: resolver, services: answers4 + answers6)
     }
 
     // MARK: - DNS
@@ -113,20 +126,39 @@ public actor IPProbe {
         }
     }
 
-    static func fetchAll(_ urls: [URL], wantV4: Bool, session: URLSession) async -> [IPAddress] {
-        await withTaskGroup(of: IPAddress?.self) { group in
-            for url in urls {
-                group.addTask {
-                    guard let text = await fetchText(url, session: session),
-                          let ip = IPAddress(text), ip.isV4 == wantV4 else { return nil }
-                    return ip
-                }
+    /// Asks one service for the address, timing the request and saying why it gave none.
+    static func answer(from url: URL, family: IPFamily, session: URLSession) async -> ServiceAnswer {
+        let clock = ContinuousClock()
+        let start = clock.now
+        func done(_ ip: IPAddress?, _ failure: ServiceAnswer.Failure?) -> ServiceAnswer {
+            let elapsed = clock.now - start
+            let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+            return ServiceAnswer(service: url.host() ?? url.absoluteString, family: family, ip: ip, failure: failure, duration: seconds)
+        }
+        do {
+            let (data, response) = try await session.data(from: url)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 { return done(nil, .http(http.statusCode)) }
+            guard let text = String(data: data, encoding: .utf8), let ip = IPAddress(text) else { return done(nil, .notAnIP) }
+            guard ip.isV4 == (family == .v4) else { return done(nil, .wrongFamily(ip)) }
+            return done(ip, nil)
+        } catch let error as URLError where error.code == .timedOut {
+            return done(nil, .timeout)
+        } catch let error as URLError {
+            return done(nil, .network(code: error.code.rawValue))
+        } catch {
+            return done(nil, .network(code: URLError.Code.unknown.rawValue))
+        }
+    }
+
+    /// One answer per service, in the order of `urls`.
+    static func fetchAll(_ urls: [URL], family: IPFamily, session: URLSession) async -> [ServiceAnswer] {
+        await withTaskGroup(of: (Int, ServiceAnswer).self) { group in
+            for (index, url) in urls.enumerated() {
+                group.addTask { (index, await answer(from: url, family: family, session: session)) }
             }
-            var result: [IPAddress] = []
-            for await ip in group {
-                if let ip { result.append(ip) }
-            }
-            return result
+            var result = [ServiceAnswer?](repeating: nil, count: urls.count)
+            for await (index, answer) in group { result[index] = answer }
+            return result.compactMap { $0 }
         }
     }
 
