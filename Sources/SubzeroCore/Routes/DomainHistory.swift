@@ -34,7 +34,9 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         firstSeen = try container.decode(Date.self, forKey: .firstSeen)
         lastSeen = try container.decode(Date.self, forKey: .lastSeen)
         connections = try container.decode(Int.self, forKey: .connections)
-        sources = try container.decodeIfPresent(Set<HostSource>.self, forKey: .sources) ?? []
+        // One by one: a source a newer Subzero knows does not cost the whole record.
+        let names = try container.decodeIfPresent([String].self, forKey: .sources) ?? []
+        sources = Set(names.compactMap(HostSource.init(rawValue:)))
         wentAround = try container.decodeIfPresent(Bool.self, forKey: .wentAround) ?? false
         local = try container.decodeIfPresent(Bool.self, forKey: .local) ?? false
     }
@@ -91,6 +93,17 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         }
     }
 
+    /// What a sighting changed, by how soon it is worth writing down.
+    public enum Change: Int, Comparable, Sendable {
+        case none
+        /// Only `lastSeen` moved.
+        case lastSeen
+        /// A new app, name or domain, a counted connection, a source or a mark.
+        case content
+
+        public static func < (lhs: Change, rhs: Change) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
     public var apps: [UUID: AppDomains]
 
     public init(apps: [UUID: AppDomains] = [:]) {
@@ -121,7 +134,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         return local ? Entry(name: flow.remote.description, source: nil, local: true) : nil
     }
 
-    /// Notes a sighting. Returns whether anything changed.
+    /// Notes a sighting, changing the stored records in place. Returns what changed.
     /// - Parameters:
     ///   - name: the rule's current name.
     ///   - newConnection: a connection not counted yet (the caller keeps the window).
@@ -129,42 +142,84 @@ public struct DomainHistory: Codable, Equatable, Sendable {
     @discardableResult
     public mutating func record(
         app: UUID, name: String, entry: Entry, newConnection: Bool, wentAround: Bool, at date: Date
-    ) -> Bool {
-        var group = apps[app] ?? AppDomains(name: name)
-        var changed = apps[app] == nil || group.name != name
-        group.name = name
-        if var record = group.domains[entry.name] {
-            var news = false
-            if newConnection {
-                record.connections += 1
-                news = true
-            }
-            if let source = entry.source, record.sources.insert(source).inserted { news = true }
-            if wentAround, !record.wentAround {
-                record.wentAround = true
-                news = true
-            }
-            if entry.local, !record.local {
-                record.local = true
-                news = true
-            }
-            if date > record.lastSeen, news || date.timeIntervalSince(record.lastSeen) >= Self.lastSeenStep {
-                record.lastSeen = date
-                news = true
-            }
-            if news {
-                group.domains[entry.name] = record
-                changed = true
-            }
-        } else {
-            group.domains[entry.name] = DomainRecord(
+    ) -> Change {
+        var change = Change.none
+        if apps[app] == nil {
+            apps[app] = AppDomains(name: name)
+            change = .content
+        } else if apps[app]?.name != name {
+            apps[app]?.name = name
+            change = .content
+        }
+        let (record, recordChange) = Self.updated(
+            apps[app]?.domains[entry.name], entry: entry, newConnection: newConnection, wentAround: wentAround, at: date
+        )
+        if recordChange != .none { apps[app]?.domains[entry.name] = record }
+        return max(change, recordChange)
+    }
+
+    /// What `record` with the same arguments would change, without changing anything.
+    public func change(app: UUID, name: String, entry: Entry, newConnection: Bool, wentAround: Bool, at date: Date) -> Change {
+        guard let group = apps[app] else { return .content }
+        let renamed: Change = group.name != name ? .content : .none
+        let recordChange = Self.updated(
+            group.domains[entry.name], entry: entry, newConnection: newConnection, wentAround: wentAround, at: date
+        ).change
+        return max(renamed, recordChange)
+    }
+
+    private static func updated(
+        _ existing: DomainRecord?, entry: Entry, newConnection: Bool, wentAround: Bool, at date: Date
+    ) -> (record: DomainRecord, change: Change) {
+        guard var record = existing else {
+            let new = DomainRecord(
                 firstSeen: date, lastSeen: date, connections: 1, sources: entry.source.map { [$0] } ?? [],
                 wentAround: wentAround, local: entry.local
             )
-            changed = true
+            return (new, .content)
         }
-        if changed { apps[app] = group }
-        return changed
+        var change = Change.none
+        if newConnection {
+            record.connections += 1
+            change = .content
+        }
+        if let source = entry.source, record.sources.insert(source).inserted { change = .content }
+        if wentAround, !record.wentAround {
+            record.wentAround = true
+            change = .content
+        }
+        if entry.local, !record.local {
+            record.local = true
+            change = .content
+        }
+        if date > record.lastSeen, change != .none || date.timeIntervalSince(record.lastSeen) >= lastSeenStep {
+            record.lastSeen = date
+            change = max(change, .lastSeen)
+        }
+        return (record, change)
+    }
+
+    /// Adds `other` (newer sightings) to this history: counts add up, sources and marks join, the
+    /// first and last sightings widen, names come from `other`.
+    public mutating func merge(_ other: DomainHistory) {
+        for (id, app) in other.apps {
+            guard apps[id] != nil else {
+                apps[id] = app
+                continue
+            }
+            apps[id]?.name = app.name
+            for (name, theirs) in app.domains {
+                guard let mine = apps[id]?.domains[name] else {
+                    apps[id]?.domains[name] = theirs
+                    continue
+                }
+                apps[id]?.domains[name] = DomainRecord(
+                    firstSeen: min(mine.firstSeen, theirs.firstSeen), lastSeen: max(mine.lastSeen, theirs.lastSeen),
+                    connections: mine.connections + theirs.connections, sources: mine.sources.union(theirs.sources),
+                    wentAround: mine.wentAround || theirs.wentAround, local: mine.local || theirs.local
+                )
+            }
+        }
     }
 
     /// Forgets one app's domains, or everything when `app` is nil. Returns whether anything was there.
@@ -209,5 +264,38 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             .map { StoredApp(id: $0.key, name: $0.value.name, domains: $0.value.domains) }
             .sorted { ($0.name, $0.id.uuidString) < ($1.name, $1.id.uuidString) }
         try container.encode(stored, forKey: .apps)
+    }
+}
+
+/// What reading the history file gave, and whether this run may write it.
+public struct DomainHistoryLoad: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case loaded
+        /// No file yet.
+        case missing
+        /// Written by a newer Subzero: left as it is.
+        case newer
+        /// Could not be read (permissions, I/O): left as it is.
+        case unreadable
+        /// Not a history; moved aside under this file name, a new one is started.
+        case movedAside(String)
+        /// Not a history, and it could not be moved aside: left as it is.
+        case corruptKept
+    }
+
+    public let history: DomainHistory
+    public let status: Status
+
+    public init(history: DomainHistory = DomainHistory(), status: Status) {
+        self.history = history
+        self.status = status
+    }
+
+    /// The file may be (over)written. Otherwise the history of this run stays in memory only.
+    public var writable: Bool {
+        switch status {
+        case .loaded, .missing, .movedAside: true
+        case .newer, .unreadable, .corruptKept: false
+        }
     }
 }

@@ -193,22 +193,41 @@ private final class FakeEnvironment: RouteEnvironment {
     func reverseName(_ ip: IPAddress) async -> String? { names[ip] }
 }
 
-/// Keeps the domain history in memory and counts the saves.
+/// Keeps the domain history in memory and counts the saves. Its read can be held until `open()`,
+/// can report a file this run must not write, and its writes can fail.
 private final class FakeDomainStore: DomainHistoryStoring {
-    private let state: Mutex<(history: DomainHistory, saves: Int)>
-
-    init(_ history: DomainHistory = DomainHistory()) {
-        state = Mutex((history, 0))
+    private struct State {
+        var history: DomainHistory
+        var saves = 0
+        var failing = false
     }
 
-    func load() -> DomainHistory { state.withLock { $0.history } }
+    private let state: Mutex<State>
+    private let status: DomainHistoryLoad.Status
+    private let gate: DispatchSemaphore?
+
+    init(_ history: DomainHistory = DomainHistory(), status: DomainHistoryLoad.Status = .loaded, held: Bool = false) {
+        state = Mutex(State(history: history))
+        self.status = status
+        gate = held ? DispatchSemaphore(value: 0) : nil
+    }
+
+    func load() -> DomainHistoryLoad {
+        gate?.wait()
+        return DomainHistoryLoad(history: state.withLock { $0.history }, status: status)
+    }
 
     func save(_ history: DomainHistory) throws {
-        state.withLock {
+        try state.withLock {
+            if $0.failing { throw CocoaError(.fileWriteNoPermission) }
             $0.history = history
             $0.saves += 1
         }
     }
+
+    /// Lets the held read through.
+    func open() { gate?.signal() }
+    func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
 
     var saved: DomainHistory { state.withLock { $0.history } }
     var saves: Int { state.withLock { $0.saves } }
@@ -276,7 +295,7 @@ private final class Rig {
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
         filter: FakeFilter = FakeFilter(), routes: [IPAddress: String] = [leakRemote: "en0"],
-        names: [IPAddress: String] = [:], domains: FakeDomainStore? = nil
+        names: [IPAddress: String] = [:], domains: (any DomainHistoryStoring)? = nil
     ) {
         processes = FakeProcesses(cursorProcesses)
         self.filter = filter
@@ -932,10 +951,32 @@ func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
 private let routerAddress = IPAddress("192.168.1.1")!
 private let printerAddress = IPAddress("192.168.1.20")!
 private let cdnRemote = IPAddress("151.101.1.1")!
+private let removedApp = UUID()
+
+/// A history with one group of a rule removed since.
+private func telegramHistory() -> DomainHistory {
+    var history = DomainHistory()
+    history.record(
+        app: removedApp, name: "Telegram", entry: .init(name: "telegram.org", source: .sni, local: false),
+        newConnection: true, wentAround: false, at: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    return history
+}
 
 extension Rig {
     func domains(_ app: UUID? = nil) -> [String: DomainRecord] {
         engine.domainHistory.apps[app ?? cursor]?.domains ?? [:]
+    }
+
+    /// The filter decided a flow to `remote` named `host`, routed through the tunnel.
+    func named(_ pid: Int32, _ remote: IPAddress, _ host: String, _ source: HostSource = .system) {
+        decided(newFlow(pid, to: remote, host: host, source: source), .checking, .allow, via: "utun10")
+    }
+
+    /// One engine tick's worth of the monitor's housekeeping, then the writes it queued.
+    func heartbeat() async {
+        engine.routes.heartbeat()
+        await engine.settleDomainHistory()
     }
 }
 
@@ -947,8 +988,8 @@ extension Rig {
     #expect(rig.engine.domainHistory.isEmpty)
 
     rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "API.GitHub.com.", source: .sni)])
-    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
-    rig.decided(newFlow(9002, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    rig.named(9002, cdnRemote, "cdn.example.com", .dns)
 
     let group = try #require(rig.engine.domainHistory.apps[rig.cursor])
     #expect(group.name == "Cursor")
@@ -976,7 +1017,8 @@ extension Rig {
     rig.engine.shutdown()
 }
 
-/// Only a reverse DNS name known: recorded under it, as a `.ptr` hint (the filter's or the monitor's own lookup).
+/// Only a reverse DNS name known: recorded under it as a `.ptr` hint (the filter's or the monitor's own
+/// lookup). With the filter running, only after 2 s without a better name.
 @MainActor
 @Test func reverseDNSOnlyConnectionsRecordedAsPTR() async throws {
     let rig = Rig(
@@ -986,10 +1028,41 @@ extension Rig {
     await rig.start()
     rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "lb-140-82-112-21.github.com", source: .ptr)])
     await rig.tick()
+    #expect(rig.engine.domainHistory.isEmpty)
 
+    rig.offset += 2.5
+    await rig.tick()
     let domains = rig.domains()
     #expect(Set(domains.keys) == ["lb-140-82-112-21.github.com", "edge-151-101-1-1.fastly.net"])
     #expect(domains.values.allSatisfy { $0.sources == [.ptr] && $0.isHint })
+    rig.engine.shutdown()
+}
+
+/// Without the filter no better name can come: the reverse DNS name is recorded at once.
+@MainActor
+@Test func reverseDNSRecordedAtOnceWithoutFilter() async throws {
+    let rig = Rig(flows: [flow(9001, to: cdnRemote)], filter: FakeFilter(whenOn: .needsApproval), names: [cdnRemote: "edge.fastly.net"])
+    await rig.start()
+    await rig.tick()
+    #expect(rig.domains()["edge.fastly.net"]?.sources == [.ptr])
+    rig.engine.shutdown()
+}
+
+/// The PTR name is cached by address and the scan comes before the filter's host event: the
+/// connection is still recorded under its SNI name alone.
+@MainActor
+@Test func lateSNIBeatsCachedPTR() async throws {
+    let rig = Rig(flows: [flow(9001, to: githubRemote)], names: [githubRemote: "lb-140-82-112-21.github.com"])
+    await rig.start()
+    await rig.tick()
+    #expect(rig.status(9001, githubRemote)?.ptrName == "lb-140-82-112-21.github.com")
+    #expect(rig.engine.domainHistory.isEmpty)
+
+    rig.offset += 1
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "github.com", source: .sni)])
+    rig.offset += 3
+    await rig.tick()
+    #expect(Array(rig.domains().keys) == ["github.com"])
     rig.engine.shutdown()
 }
 
@@ -1013,23 +1086,22 @@ extension Rig {
 /// Seen on every scan, a connection counts once; it counts again only after ten minutes out of sight.
 @MainActor
 @Test func connectionCountedOncePerWindow() async throws {
-    let named = newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system)
     let rig = Rig(flows: [])
     await rig.start()
 
-    rig.decided(named, .checking, .allow, via: "utun10")
-    rig.decided(named, .checking, .allow, via: "utun10")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
     await rig.tick()
     rig.offset += 30
     await rig.tick()
     #expect(rig.domains()["mc.yandex.ru"]?.connections == 1)
 
-    // Another connection to it (another process, another port) is another one.
-    rig.decided(newFlow(9002, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    // Another connection to it (another process) is another one.
+    rig.named(9002, otherRemote, "mc.yandex.ru")
     #expect(rig.domains()["mc.yandex.ru"]?.connections == 2)
 
     rig.offset += 601
-    rig.decided(named, .checking, .allow, via: "utun10")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
     let record = try #require(rig.domains()["mc.yandex.ru"])
     #expect(record.connections == 3)
     #expect(record.lastSeen > record.firstSeen)
@@ -1067,89 +1139,201 @@ extension Rig {
 @Test func historySurvivesMonitorOffAndOn() async throws {
     let rig = Rig(flows: [])
     await rig.start()
-    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
     #expect(rig.domains().keys.contains("mc.yandex.ru"))
 
     rig.engine.config.routeMonitor = false
     #expect(rig.engine.appFlows.isEmpty)
     #expect(rig.domains().keys.contains("mc.yandex.ru"))
     // Nothing is recorded while it is off.
-    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    rig.named(9001, cdnRemote, "cdn.example.com", .dns)
     #expect(rig.domains()["cdn.example.com"] == nil)
 
     rig.engine.config.routeMonitor = true
     await rig.engine.checkNow()
     await rig.engine.settleRoutes()
-    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    rig.named(9001, cdnRemote, "cdn.example.com", .dns)
     #expect(Set(rig.domains().keys) == ["mc.yandex.ru", "cdn.example.com"])
     rig.engine.shutdown()
 }
 
-/// The saved history is there at launch, before anything runs, including groups of rules removed since.
+/// The saved history comes from the file read off the main actor, groups of removed rules included;
+/// clearing writes at once.
 @MainActor
-@Test func historyLoadedAtLaunchAndClearedByHand() async throws {
-    let removed = UUID()
-    var saved = DomainHistory()
-    saved.record(
-        app: removed, name: "Telegram", entry: .init(name: "telegram.org", source: .sni, local: false),
-        newConnection: true, wentAround: false, at: Date(timeIntervalSince1970: 1_800_000_000)
-    )
-    let store = FakeDomainStore(saved)
+@Test func historyLoadedAndClearedByHand() async throws {
+    let store = FakeDomainStore(telegramHistory())
     let rig = Rig(flows: [], domains: store)
-    #expect(rig.engine.domainHistory == saved)
+    await rig.engine.settleDomainHistory()
+    #expect(rig.engine.domainHistory == telegramHistory())
+    #expect(rig.engine.domainHistoryStatus == .loaded)
 
     await rig.start()
-    let named = newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system)
-    rig.decided(named, .checking, .allow, via: "utun10")
-    #expect(Set(rig.engine.domainHistory.apps.keys) == [removed, rig.cursor])
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    #expect(Set(rig.engine.domainHistory.apps.keys) == [removedApp, rig.cursor])
 
-    // One app: gone from memory and from disk at once.
+    // One app: gone from memory at once, from the file right after.
+    await rig.heartbeat()
     let saves = store.saves
     rig.engine.clearDomainHistory(app: rig.cursor)
-    #expect(Set(rig.engine.domainHistory.apps.keys) == [removed])
+    let cleared = rig.engine.domainHistory
+    #expect(Set(cleared.apps.keys) == [removedApp])
+    await rig.engine.settleDomainHistory()
     #expect(store.saves == saves + 1)
-    #expect(store.saved == rig.engine.domainHistory)
+    // As it was at the clear: the flow still open may already be back in memory.
+    #expect(store.saved == cleared)
 
     // A connection still open is news again after the clear.
-    rig.decided(named, .checking, .allow, via: "utun10")
+    rig.named(9001, otherRemote, "mc.yandex.ru")
     #expect(rig.domains()["mc.yandex.ru"]?.connections == 1)
 
     rig.engine.clearDomainHistory(app: nil)
     #expect(rig.engine.domainHistory.isEmpty)
-    #expect(store.saved.isEmpty)
+    await rig.engine.settleDomainHistory()
+    #expect(store.saved.apps[removedApp] == nil)
     rig.engine.shutdown()
 }
 
-/// Saved at most once per 10 s while it changes, and once more on quit.
+/// What is recorded or cleared before the file is read is merged into it, and nothing is written before.
 @MainActor
-@Test func historySavedDebouncedAndOnQuit() async throws {
-    let store = FakeDomainStore()
+@Test func recordingBeforeLoadIsMerged() async throws {
+    var saved = telegramHistory()
+    let chromeApp = UUID()
+    saved.record(
+        app: chromeApp, name: "Chrome", entry: .init(name: "google.com", source: .sni, local: false),
+        newConnection: true, wentAround: false, at: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    let store = FakeDomainStore(saved, held: true)
     let rig = Rig(flows: [], domains: store)
     await rig.start()
+    #expect(rig.engine.domainHistoryStatus == nil)
+
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    rig.engine.clearDomainHistory(app: chromeApp)
+    #expect(Set(rig.engine.domainHistory.apps.keys) == [rig.cursor])
     rig.engine.routes.heartbeat()
     #expect(store.saves == 0)
 
-    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
-    rig.engine.routes.heartbeat()
+    store.open()
+    await rig.engine.settleDomainHistory()
+    #expect(rig.engine.domainHistoryStatus == .loaded)
+    #expect(Set(rig.engine.domainHistory.apps.keys) == [removedApp, rig.cursor])
+    #expect(rig.domains()["mc.yandex.ru"]?.connections == 1)
+
+    await rig.heartbeat()
     #expect(store.saves == 1)
     #expect(store.saved == rig.engine.domainHistory)
-
-    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
-    rig.offset += 5
-    rig.engine.routes.heartbeat()
-    #expect(store.saves == 1)
-    rig.offset += 5
-    rig.engine.routes.heartbeat()
-    #expect(store.saves == 2)
-    #expect(store.saved == rig.engine.domainHistory)
-
-    // Nothing new: nothing written.
-    rig.offset += 20
-    rig.engine.routes.heartbeat()
-    #expect(store.saves == 2)
-
-    rig.decided(newFlow(9002, to: githubRemote, host: "github.com", source: .sni), .checking, .allow, via: "utun10")
     rig.engine.shutdown()
+}
+
+/// New names and marks are written within 10 s, `lastSeen` alone within a minute, and once more on quit.
+@MainActor
+@Test func historySavedDebouncedAndOnQuit() async throws {
+    let store = FakeDomainStore()
+    let rig = Rig(flows: [flow(9001, to: githubRemote)], domains: store)
+    await rig.start()
+    await rig.heartbeat()
+    #expect(store.saves == 0)
+
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "github.com", source: .sni)])
+    await rig.heartbeat()
+    #expect(store.saves == 1)
+    #expect(store.saved == rig.engine.domainHistory)
+
+    // A new name 5 s later waits for the 10 s; nothing new is not written at all.
+    rig.offset += 5
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    await rig.heartbeat()
+    #expect(store.saves == 1)
+    rig.offset += 5
+    await rig.heartbeat()
+    #expect(store.saves == 2)
+    #expect(store.saved == rig.engine.domainHistory)
+    rig.offset += 20
+    await rig.heartbeat()
+    #expect(store.saves == 2)
+
+    // The scan sees github.com again a minute after the first sighting: only `lastSeen` moved.
+    rig.offset += 35
+    await rig.tick()
+    #expect(rig.domains()["github.com"]?.lastSeen ?? .distantPast > rig.domains()["github.com"]?.firstSeen ?? .distantFuture)
+    await rig.heartbeat()
+    #expect(store.saves == 2)
+    rig.offset += 10
+    await rig.heartbeat()
     #expect(store.saves == 3)
-    #expect(store.saved.apps[rig.cursor]?.domains.keys.contains("github.com") == true)
+
+    rig.named(9002, cdnRemote, "cdn.example.com", .dns)
+    rig.engine.shutdown()
+    #expect(store.saves == 4)
+    #expect(store.saved.apps[rig.cursor]?.domains.keys.contains("cdn.example.com") == true)
+}
+
+/// A failed write is retried at the next due tick, and reported.
+@MainActor
+@Test func failedSaveIsRetried() async throws {
+    let store = FakeDomainStore()
+    store.setFailing(true)
+    let rig = Rig(flows: [], domains: store)
+    await rig.start()
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    await rig.heartbeat()
+    await rig.engine.settleDomainHistory()
+    #expect(store.saves == 0)
+    #expect(rig.engine.lastError != nil)
+
+    store.setFailing(false)
+    rig.offset += 10
+    await rig.heartbeat()
+    #expect(store.saves == 1)
+    #expect(store.saved == rig.engine.domainHistory)
+    rig.engine.shutdown()
+}
+
+/// A file this run must not write: the history lives in memory only, whatever happens.
+@MainActor
+@Test(arguments: [DomainHistoryLoad.Status.newer, .unreadable, .corruptKept])
+func historyKeptInMemoryWhenTheFileIsNotOurs(status: DomainHistoryLoad.Status) async throws {
+    let store = FakeDomainStore(status: status)
+    let rig = Rig(flows: [], domains: store)
+    await rig.start()
+    await rig.engine.settleDomainHistory()
+    #expect(rig.engine.domainHistoryStatus == status)
+
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    #expect(rig.domains()["mc.yandex.ru"] != nil)
+    await rig.heartbeat()
+    rig.offset += 61
+    await rig.heartbeat()
+    rig.engine.clearDomainHistory(app: rig.cursor)
+    rig.named(9001, cdnRemote, "cdn.example.com", .dns)
+    rig.engine.shutdown()
+    #expect(store.saves == 0)
+}
+
+/// The same with the real file: a newer, an unreadable or an unmovable broken file is left byte for byte.
+@MainActor
+@Test(arguments: ["newer", "unreadable", "unmovable"])
+func realFileUntouched(case kind: String) async throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-domains-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("domain-history.json")
+    let contents = Data((kind == "newer" ? #"{"version": 99, "apps": []}"# : kind == "unreadable" ? #"{"version": 1, "apps": []}"# : "broken").utf8)
+    try contents.write(to: url)
+    let locked = kind == "unreadable" ? url : dir
+    try FileManager.default.setAttributes([.posixPermissions: kind == "unreadable" ? 0o000 : 0o555], ofItemAtPath: locked.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: kind == "unreadable" ? 0o644 : 0o755], ofItemAtPath: locked.path) }
+
+    let rig = Rig(flows: [], domains: DomainHistoryStore(url: url))
+    await rig.start()
+    await rig.engine.settleDomainHistory()
+    #expect(rig.engine.domainHistoryStatus == (kind == "newer" ? .newer : kind == "unreadable" ? .unreadable : .corruptKept))
+    rig.named(9001, otherRemote, "mc.yandex.ru")
+    await rig.heartbeat()
+    rig.engine.clearDomainHistory(app: nil)
+    rig.named(9001, cdnRemote, "cdn.example.com", .dns)
+    rig.engine.shutdown()
+
+    try FileManager.default.setAttributes([.posixPermissions: kind == "unreadable" ? 0o644 : 0o755], ofItemAtPath: locked.path)
+    #expect(try Data(contentsOf: url) == contents)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["domain-history.json"])
 }

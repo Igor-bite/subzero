@@ -69,7 +69,7 @@ struct DomainHistoryTests {
             app: cursor, name: "Cursor", entry: .init(name: "api2.cursor.sh", source: .system, local: false),
             newConnection: true, wentAround: false, at: t0
         )
-        #expect(changed)
+        #expect(changed == .content)
         let app = try #require(history.apps[cursor])
         #expect(app.name == "Cursor")
         #expect(app.domains["api2.cursor.sh"] == DomainRecord(
@@ -83,15 +83,15 @@ struct DomainHistoryTests {
         history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0)
 
         // The same connection seen again a moment later: nothing new.
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 5); #expect(!changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 5); #expect(changed == .none) }
         // Another connection counts and moves lastSeen.
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0 + 10); #expect(changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0 + 10); #expect(changed == .content) }
         // A new source and going around the VPN are news.
         let dns = DomainHistory.Entry(name: "github.com", source: .dns, local: false)
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: dns, newConnection: false, wentAround: false, at: t0 + 20); #expect(changed) }
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: true, at: t0 + 30); #expect(changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: dns, newConnection: false, wentAround: false, at: t0 + 20); #expect(changed == .content) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: true, at: t0 + 30); #expect(changed == .content) }
         // Once around stays around.
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 35); #expect(!changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 35); #expect(changed == .none) }
 
         let record = try #require(history.apps[cursor]?.domains["github.com"])
         #expect(record.firstSeen == t0)
@@ -106,12 +106,12 @@ struct DomainHistoryTests {
         var history = DomainHistory()
         let entry = DomainHistory.Entry(name: "github.com", source: .sni, local: false)
         history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0)
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 59); #expect(!changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 59); #expect(changed == .none) }
         #expect(history.apps[cursor]?.domains["github.com"]?.lastSeen == t0)
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 60); #expect(changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: false, wentAround: false, at: t0 + 60); #expect(changed == .lastSeen) }
         #expect(history.apps[cursor]?.domains["github.com"]?.lastSeen == t0 + 60)
         // A clock that went back never moves it back.
-        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0 - 600); #expect(changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0 - 600); #expect(changed == .content) }
         #expect(history.apps[cursor]?.domains["github.com"]?.lastSeen == t0 + 60)
         #expect(history.apps[cursor]?.domains["github.com"]?.connections == 2)
     }
@@ -120,7 +120,7 @@ struct DomainHistoryTests {
         var history = DomainHistory()
         let entry = DomainHistory.Entry(name: "github.com", source: .sni, local: false)
         history.record(app: cursor, name: "Cursor", entry: entry, newConnection: true, wentAround: false, at: t0)
-        do { let changed = history.record(app: cursor, name: "Cursor IDE", entry: entry, newConnection: false, wentAround: false, at: t0 + 1); #expect(changed) }
+        do { let changed = history.record(app: cursor, name: "Cursor IDE", entry: entry, newConnection: false, wentAround: false, at: t0 + 1); #expect(changed == .content) }
         #expect(history.apps[cursor]?.name == "Cursor IDE")
         #expect(history.apps.count == 1)
     }
@@ -186,5 +186,74 @@ struct DomainHistoryTests {
     @Test func newerVersionDoesNotDecode() throws {
         let json = #"{"version": 99, "apps": []}"#
         #expect(throws: DecodingError.self) { try JSONDecoder().decode(DomainHistory.self, from: Data(json.utf8)) }
+    }
+
+    /// `change` predicts `record` without touching the history.
+    @Test func changePredictsRecord() {
+        var history = DomainHistory()
+        let entry = DomainHistory.Entry(name: "github.com", source: .sni, local: false)
+        let cases: [(name: String, entry: DomainHistory.Entry, new: Bool, around: Bool, at: TimeInterval)] = [
+            ("Cursor", entry, true, false, 0),
+            ("Cursor", entry, false, false, 5),
+            ("Cursor", entry, false, false, 70),
+            ("Cursor", .init(name: "github.com", source: .dns, local: false), false, false, 80),
+            ("Cursor", entry, false, true, 90),
+            ("Cursor IDE", entry, false, false, 95),
+            ("Cursor IDE", entry, true, false, 96),
+        ]
+        for item in cases {
+            let before = history
+            let predicted = history.change(
+                app: cursor, name: item.name, entry: item.entry, newConnection: item.new, wentAround: item.around, at: t0 + item.at
+            )
+            #expect(history == before)
+            let actual = history.record(
+                app: cursor, name: item.name, entry: item.entry, newConnection: item.new, wentAround: item.around, at: t0 + item.at
+            )
+            #expect(predicted == actual, "\(item)")
+        }
+    }
+
+    /// Sightings made before the saved history was read are added to it, not lost.
+    @Test func mergeAddsNewerSightings() {
+        var saved = DomainHistory()
+        saved.record(app: cursor, name: "Cursor", entry: .init(name: "github.com", source: .sni, local: false),
+                     newConnection: true, wentAround: false, at: t0)
+        saved.record(app: cursor, name: "Cursor", entry: .init(name: "old.example", source: .dns, local: false),
+                     newConnection: true, wentAround: false, at: t0)
+        var fresh = DomainHistory()
+        fresh.record(app: cursor, name: "Cursor IDE", entry: .init(name: "github.com", source: .dns, local: false),
+                     newConnection: true, wentAround: true, at: t0 + 100)
+        fresh.record(app: chrome, name: "Chrome", entry: .init(name: "google.com", source: .sni, local: false),
+                     newConnection: true, wentAround: false, at: t0 + 100)
+
+        saved.merge(fresh)
+        #expect(saved.apps[cursor]?.name == "Cursor IDE")
+        #expect(saved.apps[cursor]?.domains["old.example"]?.connections == 1)
+        #expect(saved.apps[cursor]?.domains["github.com"] == DomainRecord(
+            firstSeen: t0, lastSeen: t0 + 100, connections: 2, sources: [.sni, .dns], wentAround: true, local: false
+        ))
+        #expect(saved.apps[chrome] == fresh.apps[chrome])
+    }
+
+    /// A source only a newer Subzero knows is skipped, the record is kept.
+    @Test func unknownSourceIsSkipped() throws {
+        let id = UUID()
+        let json = """
+            {"version": 1, "apps": [{"id": "\(id.uuidString)", "name": "Cursor", "domains": {"github.com":
+            {"firstSeen": 0, "lastSeen": 10, "connections": 2, "sources": ["sni", "quic"], "wentAround": false, "local": false}}}]}
+            """
+        let history = try JSONDecoder().decode(DomainHistory.self, from: Data(json.utf8))
+        #expect(history.apps[id]?.domains["github.com"]?.sources == [.sni])
+        #expect(history.apps[id]?.domains["github.com"]?.connections == 2)
+    }
+
+    @Test func onlyAFileThisRunUnderstandsIsWritten() {
+        #expect(DomainHistoryLoad(status: .loaded).writable)
+        #expect(DomainHistoryLoad(status: .missing).writable)
+        #expect(DomainHistoryLoad(status: .movedAside("domain-history.corrupt-1.json")).writable)
+        #expect(!DomainHistoryLoad(status: .newer).writable)
+        #expect(!DomainHistoryLoad(status: .unreadable).writable)
+        #expect(!DomainHistoryLoad(status: .corruptKept).writable)
     }
 }

@@ -15,8 +15,9 @@ public protocol PathProbing: Sendable {
 }
 
 /// Where the domain history is kept. `DomainHistoryStore` is the real one.
+/// Both are called off the main actor, one at a time.
 public protocol DomainHistoryStoring: Sendable {
-    func load() -> DomainHistory
+    func load() -> DomainHistoryLoad
     func save(_ history: DomainHistory) throws
 }
 

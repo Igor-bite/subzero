@@ -170,16 +170,6 @@ final class RouteMonitor {
         let remotePort: UInt16
     }
 
-    /// A connection as the domain history counts it: once per window, per app and name.
-    private struct DomainConnectionKey: Hashable {
-        let rule: UUID
-        let name: String
-        let pid: Int32
-        let proto: FlowProtocol
-        let remote: IPAddress
-        let remotePort: UInt16
-    }
-
     private struct DropKey: Hashable {
         let target: String
         let host: String
@@ -222,8 +212,6 @@ final class RouteMonitor {
     static let dropWindow: TimeInterval = 60
     /// On quit the app waits this long at most for the extension to take the quit snapshot.
     static let quitFlushTimeout: TimeInterval = 1
-    /// The domain history is written at most this often while it changes (and once more on quit).
-    static let domainSaveInterval: TimeInterval = 10
 
     // MARK: Published (GuardEngine forwards these)
 
@@ -234,7 +222,7 @@ final class RouteMonitor {
     /// `.unavailable` when the build has no filter.
     private(set) var filterState: FilterLinkState
     /// Names each protected app connected to, kept until the user clears them: `stop()` leaves it alone.
-    private(set) var domainHistory: DomainHistory
+    @ObservationIgnored let domains: DomainRecorder
 
     // MARK: Wiring
 
@@ -242,8 +230,6 @@ final class RouteMonitor {
     @ObservationIgnored var inputs: (@MainActor () -> Inputs?)?
     @ObservationIgnored var onOutcome: (@MainActor (Outcome) -> Void)?
     @ObservationIgnored var onNetworkChange: (@MainActor () -> Void)?
-    /// Writing the domain history failed.
-    @ObservationIgnored var onSaveError: (@MainActor (any Error) -> Void)?
     /// The monitor's clock. Tests move it.
     @ObservationIgnored var clock: @MainActor () -> Date = { Date() }
     /// Seconds on a clock that never steps back (awake time), for the filter's heartbeat and the
@@ -329,16 +315,6 @@ final class RouteMonitor {
     @ObservationIgnored private var firmLeakingRules: Set<UUID> = []
     /// The quit snapshot (`enabled = false`) went out: nothing may follow it.
     @ObservationIgnored private var finishing = false
-    // MARK: Domain history
-
-    /// Connections the history counted, with when they were last seen: counted again only after
-    /// `DomainHistory.connectionWindow` out of sight.
-    @ObservationIgnored private var domainConnections: [DomainConnectionKey: Date] = [:]
-    /// The history changed since it was last written.
-    @ObservationIgnored private var domainsDirty = false
-    /// `uptime` of the last write; nil before the first.
-    @ObservationIgnored private var domainsSavedAt: TimeInterval?
-
     /// Probes the filter asked for, running out of turn, and the requests waiting for them.
     @ObservationIgnored private var urgentProbing: Set<ProbeKey> = []
     @ObservationIgnored private var probeAnswers: [ProbeKey: Set<ProbeRequest>] = [:]
@@ -347,7 +323,7 @@ final class RouteMonitor {
         self.dependencies = dependencies
         filter = dependencies.filter
         filterState = dependencies.filter?.state ?? .unavailable
-        domainHistory = dependencies.domains?.load() ?? DomainHistory()
+        domains = DomainRecorder(store: dependencies.domains)
         filter?.onStateChange = { [weak self] in self?.filterStateChanged($0) }
         filter?.onFlowEvents = { [weak self] in self?.filterFlows($0) }
         filter?.onHostEvents = { [weak self] in self?.filterHostNames($0) }
@@ -475,7 +451,7 @@ final class RouteMonitor {
 
     /// Fixed domain history for UI snapshots (never saved).
     func debugApply(domainHistory: DomainHistory) {
-        self.domainHistory = domainHistory
+        domains.debugApply(domainHistory)
     }
     #endif
 
@@ -818,8 +794,6 @@ final class RouteMonitor {
         var leaking = Set<UUID>()
         var recentLeaking = Set<UUID>()
         var firmLeaking = Set<UUID>()
-        var history = domainHistory
-        var historyChanged = false
 
         /// The connection's status and path, the same way for a scanned flow and one the filter reported;
         /// takes the fingerprint when it is missing.
@@ -857,9 +831,7 @@ final class RouteMonitor {
                 id: id, flow: flow, interface: interfaceName, key: path, status: status, ptrName: ptr,
                 dropped: dropped, recent: recent
             ))
-            if recordDomain(flow, ptr: ptr, rule: rule, status: status, dropped: dropped, now: now, in: &history) {
-                historyChanged = true
-            }
+            domains.note(flow, ptr: ptr, rule: rule, status: status, dropped: dropped, holdPTR: filterState == .running, now: now)
             if let path {
                 paths[path, default: ([], false)].apps.insert(rule.name)
                 if status == .leak(auto: true) { paths[path]?.autoLeak = true }
@@ -957,10 +929,6 @@ final class RouteMonitor {
             }
         }
         if appFlows != grouped { appFlows = grouped }
-        if historyChanged {
-            domainHistory = history
-            domainsDirty = true
-        }
 
         for reference in live where paths[reference] == nil { paths[reference] = ([], false) }
         for key in labels.keys where paths[key] == nil { paths[key] = ([], false) }
@@ -1058,7 +1026,7 @@ final class RouteMonitor {
     /// Every engine tick: the snapshot goes out when it changed or as the heartbeat, and a minute
     /// of dropped connections goes to the journal.
     func heartbeat() {
-        saveDomainHistory(force: false)
+        domains.saveIfDue(at: uptime(), now: clock())
         guard let inputs = inputs?(), inputs.config.routeMonitor else { return }
         writeDrops(force: false)
         guard filter != nil, !finishing else { return }
@@ -1099,9 +1067,6 @@ final class RouteMonitor {
         return elapsed >= 0 && elapsed < period
     }
 
-    private static func within(_ period: TimeInterval, from: Date, to: Date) -> Bool {
-        within(period, from: from.timeIntervalSinceReferenceDate, to: to.timeIntervalSinceReferenceDate)
-    }
 
     private func filterStateChanged(_ state: FilterLinkState) {
         guard filterState != state else { return }
@@ -1231,49 +1196,9 @@ final class RouteMonitor {
 
     // MARK: Domain history
 
-    /// Notes the connection in `history`. Returns whether it changed.
-    private func recordDomain(
-        _ flow: Flow, ptr: String?, rule: AppRule, status: RouteStatus, dropped: Bool, now: Date, in history: inout DomainHistory
-    ) -> Bool {
-        guard let entry = DomainHistory.entry(for: flow, ptr: ptr, local: status == .local) else { return false }
-        let key = DomainConnectionKey(
-            rule: rule.id, name: entry.name, pid: flow.pid, proto: flow.proto, remote: flow.remote, remotePort: flow.remotePort
-        )
-        let seen = domainConnections.updateValue(now, forKey: key)
-        let newConnection = seen.map { now.timeIntervalSince($0) >= DomainHistory.connectionWindow || now < $0 } ?? true
-        var wentAround = dropped
-        if case .leak = status { wentAround = true }
-        return history.record(app: rule.id, name: rule.name, entry: entry, newConnection: newConnection, wentAround: wentAround, at: now)
-    }
-
-    /// Forgets one app's domains, or all of them when `app` is nil, and writes the history right away.
-    /// Connections still open are news again.
-    func clearDomainHistory(app: UUID?) throws {
-        var updated = domainHistory
-        updated.clear(app: app)
-        domainConnections = app.map { app in domainConnections.filter { $0.key.rule != app } } ?? [:]
-        if updated != domainHistory { domainHistory = updated }
-        domainsDirty = false
-        domainsSavedAt = uptime()
-        try dependencies.domains?.save(updated)
-    }
-
-    /// Writes the history when it changed: at most every `domainSaveInterval`, or now with `force` (quit).
-    func saveDomainHistory(force: Bool) {
-        let now = clock()
-        if domainConnections.contains(where: { !Self.within(DomainHistory.connectionWindow, from: $0.value, to: now) }) {
-            domainConnections = domainConnections.filter { Self.within(DomainHistory.connectionWindow, from: $0.value, to: now) }
-        }
-        guard domainsDirty else { return }
-        let at = uptime()
-        if !force, let last = domainsSavedAt, Self.within(Self.domainSaveInterval, from: last, to: at) { return }
-        domainsDirty = false
-        domainsSavedAt = at
-        do {
-            try dependencies.domains?.save(domainHistory)
-        } catch {
-            onSaveError?(error)
-        }
+    /// Forgets one app's domains, or all of them when `app` is nil; written right away.
+    func clearDomainHistory(app: UUID?) {
+        domains.clear(app: app, at: uptime())
     }
 
     // MARK: Tests

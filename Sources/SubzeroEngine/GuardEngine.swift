@@ -92,7 +92,10 @@ public final class GuardEngine {
     public var filterState: FilterLinkState { routes.filterState }
     /// Names each protected app connected to (per `AppRule.id`), kept until the user clears them.
     /// Filled while the monitor is on; there even while it is off.
-    public var domainHistory: DomainHistory { routes.domainHistory }
+    public var domainHistory: DomainHistory { routes.domains.history }
+    /// What reading the domain history file gave; nil while it is read (and in memory-only setups).
+    /// Unless it is writable (`DomainHistoryLoad.writable`), this run keeps the history in memory only.
+    public var domainHistoryStatus: DomainHistoryLoad.Status? { routes.domains.status }
 
     /// Called on the main actor for every `GuardEvent`.
     @ObservationIgnored
@@ -188,7 +191,7 @@ public final class GuardEngine {
         self.routes.inputs = { [weak self] in self?.routeInputs }
         self.routes.onOutcome = { [weak self] in self?.applyRouteOutcome($0) }
         self.routes.onNetworkChange = { [weak self] in self?.releaseRouteFreezes() }
-        self.routes.onSaveError = { [weak self] in self?.lastError = $0.localizedDescription }
+        self.routes.domains.onSaveError = { [weak self] in self?.lastError = $0.localizedDescription }
     }
 
     // MARK: Lifecycle
@@ -236,7 +239,7 @@ public final class GuardEngine {
         guard started else { return }
         // The filter passes everything from now on; the last minute's drops are written first.
         routes.finishFilter()
-        routes.saveDomainHistory(force: true)
+        routes.domains.finish()
         let targets = currentTargets().keys
         started = false
         loopTask?.cancel()
@@ -582,11 +585,7 @@ public final class GuardEngine {
 
     /// Forgets the domains of one app, or of all of them when `app` is nil. Saved right away.
     public func clearDomainHistory(app: UUID?) {
-        do {
-            try routes.clearDomainHistory(app: app)
-        } catch {
-            lastError = error.localizedDescription
-        }
+        routes.clearDomainHistory(app: app)
     }
 
     // MARK: User actions: filter
@@ -717,6 +716,11 @@ public final class GuardEngine {
         routes.resetCadence()
         reconcile(force: true)
         await routes.waitForScan()
+    }
+
+    /// Tests: waits until the domain history file is read and the writes queued so far are done.
+    func settleDomainHistory() async {
+        await routes.domains.settle()
     }
 
     /// Tests: waits until the route monitor has no background work left.
