@@ -278,8 +278,10 @@ final class RouteMonitor {
     @ObservationIgnored private var book: PathLabelBook?
     /// What was reported, in every network seen during this run.
     @ObservationIgnored private var reported: Set<ReportKey> = []
-    /// Connections already answered with a kill.
-    @ObservationIgnored private var killedFlows: Set<String> = []
+    /// Connections already answered with a kill, by pid and destination (the filter reports one
+    /// before it has a local port), with when they were last seen: kept a minute after that, so
+    /// the filter's report of a connection the scan no longer shows does not kill again.
+    @ObservationIgnored private var killedFlows: [ConnectionKey: Date] = [:]
     /// Rules with at least one connection judged "around the VPN" in the last evaluation.
     @ObservationIgnored private(set) var leakingRules: Set<UUID> = []
 
@@ -298,8 +300,11 @@ final class RouteMonitor {
     @ObservationIgnored private var drops: [DropKey: Int] = [:]
     /// Start of the current drop window; nil while nothing was dropped.
     @ObservationIgnored private var dropsSince: TimeInterval?
-    /// Rules that leaked through connections only the filter reported, in the last evaluation.
+    /// Rules that leaked through connections the filter dropped, in the last evaluation.
     @ObservationIgnored private var recentLeakingRules: Set<UUID> = []
+    /// Rules that leaked through a connection that went through (scanned, or let through by the
+    /// filter) and have leaked ever since: their freeze does not end with a dropped one's minute.
+    @ObservationIgnored private var firmLeakingRules: Set<UUID> = []
     /// The quit snapshot (`enabled = false`) went out: nothing may follow it.
     @ObservationIgnored private var finishing = false
     /// Probes the filter asked for, running out of turn, and the requests waiting for them.
@@ -395,6 +400,7 @@ final class RouteMonitor {
         lastSnapshotAt = nil
         finishing = false
         recentLeakingRules = []
+        firmLeakingRules = []
         recentFlows = [:]
         filterHosts = [:]
         drops = [:]
@@ -415,7 +421,7 @@ final class RouteMonitor {
         resolvePending = false
         fingerprints = [:]
         reported = []
-        killedFlows = []
+        killedFlows = [:]
         leakingRules = []
         if !appFlows.isEmpty { appFlows = [:] }
         if !knownPaths.isEmpty { knownPaths = [] }
@@ -663,10 +669,11 @@ final class RouteMonitor {
             references = []
             referenceAt = nil
             fingerprints = [:]
-            killedFlows = []
+            killedFlows = [:]
             // What the filter decided in the old network says nothing about this one.
             recentFlows = [:]
             recentLeakingRules = []
+            firmLeakingRules = []
             onNetworkChange?()
         }
         return true
@@ -751,9 +758,9 @@ final class RouteMonitor {
 
         var grouped: [UUID: [Int32: [FlowStatus]]] = [:]
         var paths: [PathKey: (apps: Set<String>, autoLeak: Bool)] = [:]
-        var liveFlows = Set<String>()
         var leaking = Set<UUID>()
         var recentLeaking = Set<UUID>()
+        var firmLeaking = Set<UUID>()
 
         /// The connection's status and path, the same way for a scanned flow and one the filter reported;
         /// takes the fingerprint when it is missing.
@@ -781,7 +788,8 @@ final class RouteMonitor {
             _ flow: Flow, id: String, rule: AppRule, interface: NetInterface?, interfaceName: String?, path: PathKey?,
             status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true
         ) {
-            liveFlows.insert(id)
+            let killKey = ConnectionKey(flow, anyLocalPort: true)
+            if killedFlows[killKey] != nil { killedFlows[killKey] = now }
             // A PTR query goes out through the system resolver: only while the IP check passes and protection is on.
             let ptr = flow.host == nil && status != .local
                 ? name(of: flow.remote, now: now, lookUp: inputs.referenceAllowed && !inputs.paused) : nil
@@ -797,10 +805,11 @@ final class RouteMonitor {
             if case .proxyClient(let name) = status, client == nil { client = name }
             if case .leak = status {
                 leaking.insert(rule.id)
-                if recent { recentLeaking.insert(rule.id) }
+                if recent, dropped { recentLeaking.insert(rule.id) } else { firmLeaking.insert(rule.id) }
             }
 
-            let reaction = routeReaction(status, action: action, canDrop: canDrop)
+            // «Dropped» only for what the filter did drop: a live connection is a warning.
+            let reaction = routeReaction(status, action: action, canDrop: canDrop && dropped)
             guard react, !inputs.paused, reaction != .none else { return }
             switch status {
             case .leak(let auto):
@@ -815,7 +824,7 @@ final class RouteMonitor {
                     ))
                 }
                 if reaction == .freeze { outcome.freeze.insert(rule.id) }
-                if reaction == .kill, killedFlows.insert(id).inserted { outcome.kill.insert(rule.id) }
+                if reaction == .kill, killedFlows.updateValue(now, forKey: killKey) == nil { outcome.kill.insert(rule.id) }
             case .otherPath:
                 if let path, reported.insert(.path(rule.id, path, network: network)).inserted {
                     outcome.reports.append(.otherPath(app: rule.name, path: describe(path)))
@@ -863,11 +872,15 @@ final class RouteMonitor {
                 path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready
             )
         }
-        killedFlows.formIntersection(liveFlows)
+        if killedFlows.contains(where: { now.timeIntervalSince($0.value) >= Self.recentPeriod }) {
+            killedFlows = killedFlows.filter { now.timeIntervalSince($0.value) < Self.recentPeriod }
+        }
         leakingRules = leaking
-        // A freeze that rests only on such connections ends with them.
-        outcome.released = recentLeakingRules.subtracting(leaking)
+        // A freeze that rests only on dropped connections ends with them; one a connection that went
+        // through took part in stays until released the usual ways (label, allow list, network, by hand).
+        outcome.released = recentLeakingRules.subtracting(leaking).subtracting(firmLeakingRules)
         recentLeakingRules = recentLeaking
+        firmLeakingRules = firmLeakingRules.intersection(leaking).union(firmLeaking)
 
         if let client, inputs.referenceAllowed, !inputs.paused, action != .off, reported.insert(.proxy(network: network)).inserted {
             outcome.reports.append(.proxyClient(client))

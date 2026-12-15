@@ -112,6 +112,10 @@ private final class FakeFlows: FlowSource {
         state = Mutex(flows)
     }
 
+    func set(_ flows: [Flow]) {
+        state.withLock { $0 = flows }
+    }
+
     func flows(for pids: Set<Int32>) async -> [Flow] {
         state.withLock { $0.filter { pids.contains($0.pid) } }
     }
@@ -239,6 +243,7 @@ private final class Rig {
     let processes: FakeProcesses
     let filter: FakeFilter
     let environment: FakeEnvironment
+    let flows: FakeFlows
     var events: [GuardEvent] = []
     /// Seconds the monitor's clocks (wall and uptime) are ahead of the real ones.
     var offset: TimeInterval = 0
@@ -252,12 +257,13 @@ private final class Rig {
         processes = FakeProcesses(cursorProcesses)
         self.filter = filter
         environment = FakeEnvironment(routes: routes)
+        self.flows = FakeFlows(flows)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-filter-\(UUID())")
         engine = GuardEngine(
             store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: nil,
             probe: FakeProbe(result: allowedIP), processes: processes, safari: nil, journal: nil, observesSystem: false,
             routes: RouteDependencies(
-                flows: FakeFlows(flows), prober: prober, environment: environment,
+                flows: self.flows, prober: prober, environment: environment,
                 labels: PathLabelStore(url: url.appendingPathComponent("labels.json")), filter: filter
             )
         )
@@ -310,6 +316,13 @@ private final class Rig {
             }
         }
     }
+
+    /// Actions of the leaks in the journal: `.drop` reads «Соединение сброшено.».
+    var leakActions: [RouteLeakAction] {
+        engine.journal.entries.compactMap { if case .routeLeak(_, _, _, _, let action) = $0.event { action } else { nil } }
+    }
+
+    var killCount: Int { events.filter { $0 == .killed(apps: ["Cursor"], cause: .routeLeak) }.count }
 
     var dropJournal: [JournalEvent] {
         engine.journal.entries.map(\.event).filter { if case .routeDropped = $0 { true } else { false } }
@@ -502,7 +515,8 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
         #expect(rig.processes.stopped == [9001, 9002])
     default:
         #expect(rig.processes.pids(sent: SIGKILL) == [9001, 9002])
-        #expect(rig.events.filter { $0 == .killed(apps: ["Cursor"], cause: .routeLeak) }.count == 2)
+        // The same connection (pid, destination) reported twice is killed once.
+        #expect(rig.killCount == 1)
     }
     #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: action)])
     rig.engine.shutdown()
@@ -592,10 +606,11 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
     #expect(waiting.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
     waiting.engine.shutdown()
 
+    // A connection the scan sees is alive: nobody dropped it, so even with the filter running it is a warning.
     let running = Rig(flows: [leakFlow()], action: .drop)
     await running.start()
     #expect(running.engine.filterState == .running)
-    #expect(running.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .drop)])
+    #expect(running.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
     #expect(running.engine.routeFrozenRuleIDs.isEmpty)
     #expect(running.processes.stopped.isEmpty)
     #expect(running.processes.pids(sent: SIGKILL).isEmpty)
@@ -805,5 +820,85 @@ func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
     #expect(rig.filter.explicitEnables == [false, true])
     rig.engine.enableFilter()
     #expect(rig.filter.explicitEnables == [false, true, true])
+    rig.engine.shutdown()
+}
+
+/// I2. «Соединение сброшено.» only for what the filter really dropped: a live connection from the
+/// scan, or one the filter let through, is reported as a warning.
+@MainActor
+@Test func onlyDroppedConnectionsAreReportedAsDropped() async {
+    let scanned = Rig(flows: [leakFlow()], action: .drop)
+    await scanned.start()
+    #expect(scanned.leakActions == [.warn])
+    #expect(!scanned.leakActions.contains(.drop))
+    scanned.engine.shutdown()
+
+    let allowed = Rig(flows: [], action: .drop)
+    await allowed.start()
+    allowed.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .allow)
+    #expect(allowed.leakActions == [.warn])
+    allowed.engine.shutdown()
+
+    let dropped = Rig(flows: [], action: .drop)
+    await dropped.start()
+    dropped.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .drop)
+    #expect(dropped.leakActions == [.drop])
+    dropped.engine.shutdown()
+}
+
+/// I3. A freeze for a connection that went through (the filter let it through, or the scan saw it)
+/// is not let go when its minute in the list is over: only a dropped one's is.
+@MainActor
+@Test func freezeForAConnectionThatWentThroughOutlivesItsMinute() async {
+    let allowed = Rig(flows: [], action: .block)
+    await allowed.start()
+    allowed.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .allow)
+    #expect(allowed.engine.routeFrozenRuleIDs == [allowed.cursor])
+    allowed.offset += 61
+    await allowed.tick()
+    #expect(allowed.status(9001, leakRemote) == nil)
+    #expect(allowed.engine.routeFrozenRuleIDs == [allowed.cursor])
+    #expect(allowed.processes.stopped == [9001, 9002])
+    allowed.engine.shutdown()
+
+    // Frozen for a scanned leak, then a dropped one too: the scanned connection closes, the
+    // dropped one's minute ends, the freeze stays.
+    let mixed = Rig(flows: [leakFlow()], action: .block)
+    await mixed.start()
+    #expect(mixed.engine.routeFrozenRuleIDs == [mixed.cursor])
+    mixed.decided(newFlow(9001, to: otherRemote), .leak(auto: true), .drop)
+    mixed.flows.set([])
+    await mixed.tick()
+    mixed.offset += 61
+    await mixed.tick()
+    await mixed.tick()
+    #expect(mixed.engine.appFlows[mixed.cursor] == nil)
+    #expect(mixed.engine.routeFrozenRuleIDs == [mixed.cursor])
+    #expect(mixed.processes.stopped == [9001, 9002])
+    mixed.engine.shutdown()
+}
+
+/// M3. One connection is killed for once, whether the scan or the filter reports it, and even
+/// when the filter's report comes after the scan stopped showing it.
+@MainActor
+@Test func sameConnectionIsKilledOnce() async {
+    let rig = Rig(flows: [leakFlow()], action: .kill)
+    await rig.start()
+    #expect(rig.killCount == 1)
+
+    // The filter's report of the same connection: no local port yet.
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .allow)
+    #expect(rig.killCount == 1)
+    rig.flows.set([])
+    await rig.tick()
+    #expect(rig.killCount == 1)
+    rig.offset += 30
+    await rig.tick()
+    rig.decided(newFlow(9001, to: leakRemote), .leak(auto: true), .allow)
+    #expect(rig.killCount == 1)
+
+    // Another connection is news.
+    rig.decided(newFlow(9001, to: otherRemote), .leak(auto: true), .allow)
+    #expect(rig.killCount == 2)
     rig.engine.shutdown()
 }
