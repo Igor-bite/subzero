@@ -281,10 +281,14 @@ struct PermissionsView: View {
 /// «⚠️» after an app's name: some of its domains went around the VPN.
 struct DomainsAroundMark: View {
     static let help = "Хотя бы один домен этой программы шёл мимо VPN — см. «Маршруты» → «Домены программ». Отметка уходит после очистки истории доменов."
+    /// Inside «Домены программ» itself: the domains are right below.
+    static let groupHelp = "Хотя бы один домен этой программы шёл мимо VPN — такие домены отмечены «мимо VPN». Отметка уходит после очистки истории доменов."
+
+    var help = Self.help
 
     var body: some View {
         Text("⚠️")
-            .help(Self.help)
+            .help(help)
             .accessibilityLabel("Домен мимо VPN")
     }
 }

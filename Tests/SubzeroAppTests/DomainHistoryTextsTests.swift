@@ -128,13 +128,13 @@ struct DomainHistoryTextsTests {
     @Test func groupsFollowTheRulesThenRemovedOnes() {
         var history = DomainHistory()
         let removed = UUID()
-        func add(_ app: UUID, _ name: String, _ domain: String, at offset: TimeInterval) {
+        func add(_ app: UUID, _ name: String, _ domain: String, at offset: TimeInterval, wentAround: Bool = false) {
             history.record(
                 app: app, name: name, entry: .init(name: domain, source: .sni, local: false),
-                newConnection: true, wentAround: false, at: t0 + offset
+                newConnection: true, wentAround: wentAround, at: t0 + offset
             )
         }
-        add(removed, "Telegram", "telegram.org", at: 0)
+        add(removed, "Telegram", "telegram.org", at: 0, wentAround: true)
         add(chrome.id, "Chrome", "google.com", at: 0)
         add(cursor.id, "Cursor", "api2.cursor.sh", at: 0)
         add(cursor.id, "Cursor", "github.com", at: 10)
@@ -149,6 +149,8 @@ struct DomainHistoryTextsTests {
         #expect(groups[2].rows.isEmpty)
         #expect(groups[0].name == "Cursor")
         #expect(groups[2].name == "Telegram")
+        // The group is marked when any of its domains went around the VPN, open or not.
+        #expect(groups.map(\.wentAround) == [false, false, true])
 
         // A search opens every group it finds something in.
         let found = DomainHistoryList.groups(history, rules: [cursor, chrome], query: "GOO", expanded: [])

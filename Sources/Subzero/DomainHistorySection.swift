@@ -11,6 +11,8 @@ enum DomainHistoryList {
         /// The rule's current name, or the stored one for a removed rule.
         let name: String
         let title: String
+        /// At least one of its domains went around the VPN or was dropped.
+        let wentAround: Bool
         /// Open: expanded by the user, or anything is searched for.
         let isOpen: Bool
         /// Latest first, only those matching the search; empty for a closed group (not worth sorting).
@@ -31,7 +33,9 @@ enum DomainHistoryList {
                 let rule = current[id]
                 let name = rule?.name ?? app.name
                 let title = RouteTexts.domainGroupTitle(name, count: app.domains.count, removed: rule == nil)
-                return (order[id] ?? Int.max, Group(id: id, name: name, title: title, isOpen: isOpen, rows: rows))
+                return (order[id] ?? Int.max, Group(
+                    id: id, name: name, title: title, wentAround: app.wentAround, isOpen: isOpen, rows: rows
+                ))
             }
             .sorted { ($0.0, $0.1.name, $0.1.id.uuidString) < ($1.0, $1.1.name, $1.1.id.uuidString) }
             .map(\.1)
@@ -79,7 +83,10 @@ struct DomainHistorySection: View {
                             Button("Очистить…", role: .destructive) { clearing = group }
                         }
                     } label: {
-                        Text(group.title)
+                        HStack(spacing: 6) {
+                            Text(group.title)
+                            if group.wentAround { DomainsAroundMark(help: DomainsAroundMark.groupHelp) }
+                        }
                     }
                 }
                 HStack {
