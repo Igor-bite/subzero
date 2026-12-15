@@ -177,13 +177,15 @@ if [[ -d "$APP_RESOURCES_DIR" ]]; then
   cp -R "$APP_RESOURCES_DIR/." "$APP/Contents/Resources/"
 fi
 
-# SwiftPM resource bundles are emitted next to the built binary.
+# SwiftPM resource bundles are emitted next to the built binary. Test targets'
+# bundles (fixtures of `swift test`) land there too: they are not the app's.
 PREFERRED_BUILD_DIR="$(dirname "$(build_product_path "$APP_PRODUCT")")"
 shopt -s nullglob
 SWIFTPM_BUNDLES=("${PREFERRED_BUILD_DIR}/"*.bundle)
 shopt -u nullglob
 if [[ ${#SWIFTPM_BUNDLES[@]} -gt 0 ]]; then
   for bundle in "${SWIFTPM_BUNDLES[@]}"; do
+    [[ "$(basename "$bundle")" == *Tests.bundle ]] && continue
     cp -R "$bundle" "$APP/Contents/Resources/"
   done
 fi
