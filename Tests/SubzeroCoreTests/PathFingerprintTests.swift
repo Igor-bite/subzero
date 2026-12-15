@@ -61,7 +61,7 @@ import Testing
     @Test func display() {
         let fp = PathFingerprint(hops: [ip("192.168.88.1"), .silent, ip("10.11.12.163")])
         #expect(fp.display == "192.168.88.1 → * → 10.11.12.163")
-        #expect(PathFingerprint(hops: [.silent, .silent]).display == "тишина")
-        #expect(PathFingerprint(hops: [ip("10.0.0.1"), .destination]).display == "10.0.0.1 → назначение")
+        #expect(PathFingerprint(hops: [.silent, .silent]).display == "нет ответа")
+        #expect(PathFingerprint(hops: [ip("10.0.0.1"), .destination]).display == "10.0.0.1 → сервер")
     }
 }

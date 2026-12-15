@@ -56,6 +56,13 @@ struct SubzeroApp: App {
         .defaultSize(width: 880, height: 720)
         .defaultLaunchBehavior(.suppressed)
         .commands { SubzeroCommands(updates: appDelegate.updates) }
+
+        Window(PermissionTexts.windowTitle, id: PermissionsView.windowID) {
+            PermissionsView(engine: appDelegate.engine)
+        }
+        .windowResizability(.contentSize)
+        .defaultSize(width: 520, height: 520)
+        .defaultLaunchBehavior(.suppressed)
     }
 }
 
@@ -66,6 +73,10 @@ struct SubzeroCommands: Commands {
     var body: some Commands {
         CommandGroup(after: .appInfo) {
             Button("Проверить обновления…") { updates.checkFromMenu() }
+            Button(PermissionTexts.checkCommand) {
+                openWindow(id: PermissionsView.windowID)
+                NSApp.activate()
+            }
         }
         CommandGroup(replacing: .appSettings) {
             Button("Настройки…") {
@@ -88,6 +99,10 @@ final class WindowOpener {
         NSApp.windows.first { $0.identifier?.rawValue.contains(SettingsView.windowID) == true }
     }
 
+    private var permissionsWindow: NSWindow? {
+        NSApp.windows.first { $0.identifier?.rawValue.contains(PermissionsView.windowID) == true }
+    }
+
     var isSettingsVisible: Bool { settingsWindow?.isVisible == true }
 
     /// Opens (or brings forward) the settings window, on `page` if given.
@@ -98,6 +113,15 @@ final class WindowOpener {
             action(id: SettingsView.windowID)
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Opens (or brings forward) the permissions window.
+    func openPermissions() {
+        NSApp.activate()
+        if let action {
+            action(id: PermissionsView.windowID)
+        }
+        permissionsWindow?.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -239,6 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("Проверить обновления…") { [updates] in updates.checkFromMenu() })
         menu.addItem(ClosureMenuItem("Настройки…") { WindowOpener.shared.openSettings() })
+        menu.addItem(ClosureMenuItem(PermissionTexts.dockItem) { WindowOpener.shared.openPermissions() })
         return menu
     }
 }

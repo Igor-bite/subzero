@@ -8,6 +8,8 @@ struct MenuView: View {
     let engine: GuardEngine
     let updates: UpdateModel
     @Environment(\.openWindow) private var openWindow
+    /// Closes the MenuBarExtra panel: it stays on screen otherwise, covering the window it just opened.
+    @Environment(\.dismiss) private var dismiss
     @State private var contentHeight: CGFloat = 0
 
     /// Tallest the panel may get: the screen under the menu bar, minus a margin.
@@ -48,15 +50,23 @@ struct MenuView: View {
             NetworkCard(engine: engine)
             AppsCard(engine: engine)
             SafariCard(engine: engine)
-            FooterBar(engine: engine, openSettings: openSettings)
+            FooterBar(engine: engine, openSettings: openSettings, openPermissions: openPermissions)
         }
         .padding(12)
         .frame(width: 350)
     }
 
+    // The window is opened before `dismiss()`: dismissing first can tear this view down before `openWindow` runs.
     private func openSettings() {
         openWindow(id: SettingsView.windowID)
         NSApp.activate()
+        dismiss()
+    }
+
+    private func openPermissions() {
+        openWindow(id: PermissionsView.windowID)
+        NSApp.activate()
+        dismiss()
     }
 }
 
@@ -559,6 +569,11 @@ private struct AppsCard: View {
         }
     }
 
+    /// Some domain of the app went around the VPN (see «Маршруты» → «Домены программ»).
+    private func wentAround(_ id: UUID) -> Bool {
+        engine.domainHistory.apps[id]?.wentAround == true
+    }
+
     private func rows(_ apps: [ControlledApp]) -> some View {
         VStack(spacing: 8) {
             ForEach(apps) { app in
@@ -571,6 +586,7 @@ private struct AppsCard: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
                                 Text(app.name).font(.callout.weight(.medium)).lineLimit(1)
+                                if wentAround(app.id) { DomainsAroundMark() }
                                 if !processes.isEmpty {
                                     ProcessToggle(processes: processes, expanded: expanded) {
                                         withAnimation(.snappy(duration: 0.2)) {
@@ -693,6 +709,7 @@ private struct SafariCard: View {
 private struct FooterBar: View {
     let engine: GuardEngine
     let openSettings: () -> Void
+    let openPermissions: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -713,6 +730,7 @@ private struct FooterBar: View {
                 .tint(Palette.warning)
             }
             Spacer()
+            IconButton(symbol: "checkmark.shield", color: .gray, help: PermissionTexts.menuHelp, action: openPermissions)
             IconButton(symbol: "gearshape.fill", color: .gray, help: "Настройки", action: openSettings)
             IconButton(symbol: "power", color: Palette.danger, help: "Выйти (программы разморозятся)") {
                 NSApp.terminate(nil)

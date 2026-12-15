@@ -408,6 +408,9 @@ private struct RuleRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(rule.name)
+                        if engine.domainHistory.apps[rule.id]?.wentAround == true {
+                            DomainsAroundMark()
+                        }
                         processes.toggle
                     }
                     if let app {

@@ -12,21 +12,34 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     public var wentAround: Bool
     /// The connection stayed in the local network.
     public var local: Bool
+    /// The interfaces its connections went through: the BSD name of a physical one (`en0`), `tunnelToken` for any tunnel.
+    public var interfaces: Set<String>
+
+    /// A tunnel's BSD name (`utun4`, `utun7`…) changes on every reconnect and would pile up in the file.
+    public static let tunnelToken = "tunnel"
+
+    /// What the history keeps for an interface: its BSD name, or `tunnelToken` for a tunnel.
+    public static func interfaceToken(forBSDName name: String) -> String {
+        InterfaceKind.of(name: name) == .tunnel ? tunnelToken : name
+    }
 
     /// Known only by its reverse DNS name: who owns the address, not what the app asked for.
     public var isHint: Bool { sources == [.ptr] }
 
-    public init(firstSeen: Date, lastSeen: Date, connections: Int, sources: Set<HostSource>, wentAround: Bool, local: Bool) {
+    public init(firstSeen: Date, lastSeen: Date, connections: Int, sources: Set<HostSource>, wentAround: Bool, local: Bool,
+        interfaces: Set<String> = []
+    ) {
         self.firstSeen = firstSeen
         self.lastSeen = lastSeen
         self.connections = connections
         self.sources = sources
         self.wentAround = wentAround
         self.local = local
+        self.interfaces = interfaces
     }
 
     private enum CodingKeys: String, CodingKey {
-        case firstSeen, lastSeen, connections, sources, wentAround, local
+        case firstSeen, lastSeen, connections, sources, wentAround, local, interfaces
     }
 
     public init(from decoder: any Decoder) throws {
@@ -39,6 +52,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         sources = Set(names.compactMap(HostSource.init(rawValue:)))
         wentAround = try container.decodeIfPresent(Bool.self, forKey: .wentAround) ?? false
         local = try container.decodeIfPresent(Bool.self, forKey: .local) ?? false
+        interfaces = try container.decodeIfPresent(Set<String>.self, forKey: .interfaces) ?? []
     }
 }
 
@@ -57,6 +71,9 @@ public struct AppDomains: Codable, Equatable, Sendable {
         self.name = name
         self.domains = domains
     }
+
+    /// At least one domain went around the VPN or was dropped.
+    public var wentAround: Bool { domains.values.contains { $0.wentAround } }
 
     /// Latest first (then by name); only those containing `query` (case-insensitive) when it is not blank.
     public func rows(matching query: String = "") -> [Row] {
@@ -85,11 +102,14 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         public let name: String
         public let source: HostSource?
         public let local: Bool
+        /// The interface the connection went through, when known, as `DomainRecord.interfaces` keeps it.
+        public let interface: String?
 
-        public init(name: String, source: HostSource?, local: Bool) {
+        public init(name: String, source: HostSource?, local: Bool, interface: String? = nil) {
             self.name = name
             self.source = source
             self.local = local
+            self.interface = interface
         }
     }
 
@@ -98,7 +118,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         case none
         /// Only `lastSeen` moved.
         case lastSeen
-        /// A new app, name or domain, a counted connection, a source or a mark.
+        /// A new app, name or domain, a counted connection, a source, an interface or a mark.
         case content
 
         public static func < (lhs: Change, rhs: Change) -> Bool { lhs.rawValue < rhs.rawValue }
@@ -123,15 +143,15 @@ public struct DomainHistory: Codable, Equatable, Sendable {
     /// What `flow` is recorded under, one name per connection: the name the app asked for (system,
     /// SNI, DNS); without one, the reverse DNS name (`ptr`, or the flow's own PTR name); without any,
     /// the address of a local connection. Nil for a remote connection without a name.
-    public static func entry(for flow: Flow, ptr: String?, local: Bool) -> Entry? {
+    public static func entry(for flow: Flow, ptr: String?, local: Bool, interface: String? = nil) -> Entry? {
         if let host = flow.host, let source = flow.hostSource, source != .ptr, let name = domain(host) {
-            return Entry(name: name, source: source, local: local)
+            return Entry(name: name, source: source, local: local, interface: interface)
         }
         let reverse = flow.hostSource == .ptr ? flow.host : nil
         if let name = (reverse ?? ptr).flatMap(domain) {
-            return Entry(name: name, source: .ptr, local: local)
+            return Entry(name: name, source: .ptr, local: local, interface: interface)
         }
-        return local ? Entry(name: flow.remote.description, source: nil, local: true) : nil
+        return local ? Entry(name: flow.remote.description, source: nil, local: true, interface: interface) : nil
     }
 
     /// Notes a sighting, changing the stored records in place. Returns what changed.
@@ -174,7 +194,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         guard var record = existing else {
             let new = DomainRecord(
                 firstSeen: date, lastSeen: date, connections: 1, sources: entry.source.map { [$0] } ?? [],
-                wentAround: wentAround, local: entry.local
+                wentAround: wentAround, local: entry.local,
+                interfaces: entry.interface.map { [$0] } ?? []
             )
             return (new, .content)
         }
@@ -184,6 +205,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             change = .content
         }
         if let source = entry.source, record.sources.insert(source).inserted { change = .content }
+        if let interface = entry.interface, record.interfaces.insert(interface).inserted { change = .content }
         if wentAround, !record.wentAround {
             record.wentAround = true
             change = .content
@@ -216,7 +238,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
                 apps[id]?.domains[name] = DomainRecord(
                     firstSeen: min(mine.firstSeen, theirs.firstSeen), lastSeen: max(mine.lastSeen, theirs.lastSeen),
                     connections: mine.connections + theirs.connections, sources: mine.sources.union(theirs.sources),
-                    wentAround: mine.wentAround || theirs.wentAround, local: mine.local || theirs.local
+                    wentAround: mine.wentAround || theirs.wentAround, local: mine.local || theirs.local,
+                    interfaces: mine.interfaces.union(theirs.interfaces)
                 )
             }
         }

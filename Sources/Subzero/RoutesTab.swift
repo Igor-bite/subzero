@@ -100,6 +100,8 @@ private struct FilterStatusRow: View {
                 IconTile(symbol: "puzzlepiece.extension.fill", color: .purple)
             }
             Spacer()
+            Button(RouteTexts.checkPermissions) { WindowOpener.shared.openPermissions() }
+                .controlSize(.small)
             if RouteTexts.canEnableFilter(state) {
                 Button("Включить расширение") { engine.enableFilter() }
                     .disabled(!engine.config.routeMonitor || state == .starting || uninstalling)
@@ -140,27 +142,11 @@ private struct NetworkPathsSection: View {
             } else if paths.isEmpty {
                 Text("Пути появятся после проверки IP и первых соединений программ.").foregroundStyle(.secondary)
             }
-            let names = interfaceNames
+            let names = engine.interfaceNames
+            let gateway = engine.networkKey?.gateway
             ForEach(paths) { path in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: "\(RouteTexts.interface(path.id.interface, names: names)) · \(path.id.fingerprint.display)")
-                            .font(.callout.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                        if !path.apps.isEmpty {
-                            Text(path.apps.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                    }
-                    Spacer()
-                    // The IP check's own path takes its verdict: a label on it would mean nothing.
-                    if path.isReference {
-                        Badge(text: "эталон проверки IP", color: Palette.running, symbol: "checkmark")
-                    } else {
-                        PathLabelMenu(key: path.id, label: path.label, engine: engine, title: RouteTexts.label(path))
-                    }
-                }
+                PathRow(path: path, names: names, gateway: gateway, engine: engine)
+                    .opacity(path.isActive ? 1 : 0.55)
             }
             if engine.config.routeMonitor {
                 HStack {
@@ -176,22 +162,65 @@ private struct NetworkPathsSection: View {
                 IconTile(symbol: "network", color: .teal)
             }
         } footer: {
-            Text("Пометки хранятся для каждой сети отдельно. «Через VPN / разрешено» — путь в порядке. «Напрямую (мимо)» — соединения по нему идут мимо VPN, и срабатывает реакция.")
-                .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(RouteTexts.pathsLegend)
+                Text(RouteTexts.pathsLegendLabels)
+                Text(RouteTexts.pathsRetention)
+            }
+            .font(.caption).foregroundStyle(.secondary)
         }
     }
+}
 
-    /// Interface key → BSD name, from the connections seen on it.
-    private var interfaceNames: [String: String] {
-        var names: [String: String] = [:]
-        for byPID in engine.appFlows.values {
-            for flows in byPID.values {
-                for flow in flows {
-                    if let key = flow.key, let name = flow.interface { names[key.interface] = name }
+/// One path: a human summary and its label; expanded, the hops one by one and what the path means.
+private struct PathRow: View {
+    let path: KnownPath
+    let names: [String: String]
+    let gateway: String?
+    let engine: GuardEngine
+
+    var body: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(RouteTexts.hopLines(path, gateway: gateway).enumerated()), id: \.offset) { _, line in
+                        Text(line).textSelection(.enabled)
+                    }
+                }
+                Text(RouteTexts.pathMeaning(path))
+                Text(RouteTexts.pathInterfaceLine(path, names: names))
+                if let apps = RouteTexts.pathApps(path) { Text(apps) }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(RouteTexts.pathSummary(path, names: names, gateway: gateway)).lineLimit(1).truncationMode(.tail)
+                    Text(verbatim: path.id.fingerprint.display)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    // A path kept after its connections closed; the minute hand moves on its own.
+                    if !path.isActive, let lastSeen = path.lastSeen {
+                        TimelineView(.everyMinute) { context in
+                            Text(RouteTexts.lastSeen(lastSeen, now: context.date)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer()
+                // The IP check's own path takes its verdict: a label on it would mean nothing.
+                if path.isReference {
+                    Badge(text: RouteTexts.referenceMark, color: Palette.running, symbol: "checkmark")
+                        .help(RouteTexts.referenceHelp)
+                } else {
+                    PathLabelMenu(key: path.id, label: path.label, engine: engine, title: RouteTexts.label(path))
                 }
             }
         }
-        return names
     }
 }
 

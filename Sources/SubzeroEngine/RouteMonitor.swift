@@ -36,6 +36,9 @@ public struct FlowStatus: Identifiable, Equatable, Sendable {
 
 /// A path of the current network: a reference of the IP check, a labelled one, or one apps use.
 public struct KnownPath: Identifiable, Equatable, Sendable {
+    /// A path stays in the list this long after an app's connection was last seen on it.
+    public static let retention: TimeInterval = 600
+
     public let id: PathKey
     /// The user's label in the current network.
     public let label: PathLabel?
@@ -43,16 +46,34 @@ public struct KnownPath: Identifiable, Equatable, Sendable {
     public let isReference: Bool
     /// Connections on it count as going around the VPN without a label (tunnel reference, physical interface).
     public let autoLeak: Bool
-    /// Protected apps with connections on it right now.
+    /// Protected apps seen on it, now or within `retention`.
     public let apps: [String]
+    /// When an app's connections were last seen on it. Set only for a path kept after they closed
+    /// (`isActive == false`): an active path's time moves every scan and would republish the list.
+    public let lastSeen: Date?
+    /// Apps' connections are on it in this evaluation. False only for a path kept after its connections
+    /// closed; a path nothing ever used (`lastSeen == nil`) counts as active.
+    public let isActive: Bool
 
-    public init(id: PathKey, label: PathLabel?, isReference: Bool, autoLeak: Bool, apps: [String]) {
+    public init(
+        id: PathKey, label: PathLabel?, isReference: Bool, autoLeak: Bool, apps: [String],
+        lastSeen: Date? = nil, isActive: Bool = true
+    ) {
         self.id = id
         self.label = label
         self.isReference = isReference
         self.autoLeak = autoLeak
         self.apps = apps
+        self.lastSeen = lastSeen
+        self.isActive = isActive
     }
+}
+
+/// A path's sightings with apps in the current network (what `knownPaths` keeps after the connections close).
+private struct PathSighting {
+    var apps: Set<String>
+    var autoLeak: Bool
+    var lastSeen: Date
 }
 
 /// Watches the connections of protected apps and judges their paths: libproc scans, plus the
@@ -206,6 +227,8 @@ final class RouteMonitor {
     /// A connection seen only by the filter stays in the list this long.
     static let recentPeriod: TimeInterval = 60
     static let recentLimit = 1024
+    /// A path stays in `knownPaths` this long after an app's connection was last seen on it.
+    static let pathRetention = KnownPath.retention
     /// A domain the filter learned for a connection is kept this long.
     static let hostPeriod: TimeInterval = 600
     /// Dropped connections go to the journal once per this window, per app and destination.
@@ -217,6 +240,9 @@ final class RouteMonitor {
 
     private(set) var appFlows: [UUID: [Int32: [FlowStatus]]] = [:]
     private(set) var knownPaths: [KnownPath] = []
+    /// Interface key to BSD name, from every scan. Set only when it changes: `interfaceNameCache` is
+    /// written on every scan and must not be what views observe.
+    private(set) var interfaceNames: [String: String] = [:]
     private(set) var proxyClient: String?
     private(set) var networkKey: NetworkKey?
     /// `.unavailable` when the build has no filter.
@@ -261,7 +287,9 @@ final class RouteMonitor {
     @ObservationIgnored private var scan: Scan?
     @ObservationIgnored private var owners: [Int32: UUID] = [:]
     @ObservationIgnored private var runningClient: String?
-    @ObservationIgnored private var interfaceNames: [String: String] = [:]
+    @ObservationIgnored private var interfaceNameCache: [String: String] = [:]
+    /// Paths an app's connection was seen on in the current network, kept for `pathRetention` after the last sighting.
+    @ObservationIgnored private var pathSightings: [PathKey: PathSighting] = [:]
 
     @ObservationIgnored private var references: [PathKey] = []
     @ObservationIgnored private var referenceAt: Date?
@@ -386,6 +414,8 @@ final class RouteMonitor {
     /// Fingerprints of another depth do not compare: drop them and rebuild the reference.
     func depthChanged() {
         fingerprints = [:]
+        // A kept path carries a fingerprint of the old depth: it would sit next to its new-depth twin.
+        pathSightings = [:]
         markReferenceStale()
     }
 
@@ -411,6 +441,7 @@ final class RouteMonitor {
         recentLeakingRules = []
         firmLeakingRules = []
         recentFlows = [:]
+        pathSightings = [:]
         filterHosts = [:]
         drops = [:]
         dropsSince = nil
@@ -431,6 +462,8 @@ final class RouteMonitor {
         referenceReady = false
         resolvePending = false
         fingerprints = [:]
+        interfaceNameCache = [:]
+        publishInterfaceNames()
         reported = []
         killedFlows = [:]
         leakingRules = []
@@ -442,7 +475,11 @@ final class RouteMonitor {
 
     #if DEBUG
     /// Fixed published state for UI snapshots.
-    func debugApply(appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String?, networkKey: NetworkKey?) {
+    func debugApply(
+        appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String?, networkKey: NetworkKey?,
+        interfaceNames: [String: String] = [:]
+    ) {
+        self.interfaceNames = interfaceNames
         self.appFlows = appFlows
         self.knownPaths = knownPaths
         self.proxyClient = proxyClient
@@ -605,7 +642,9 @@ final class RouteMonitor {
         scanNumber = number
         self.owners = owners
         runningClient = client
-        for interface in result.interfaces { interfaceNames[interface.key] = interface.name }
+        // Rebuilt, not grown: a gone tunnel must not keep its old name, nor a reconnected one show twice.
+        interfaceNameCache = Dictionary(result.interfaces.map { ($0.key, $0.name) }, uniquingKeysWith: { first, _ in first })
+        publishInterfaceNames()
         evaluate()
         if referenceWanted {
             referenceWanted = false
@@ -625,7 +664,10 @@ final class RouteMonitor {
         var paths: [PathKey] = []
         for probe in probes where probe.state != .unknown {
             fingerprints[ProbeKey(network: key.id, interface: probe.interface.key, address: probe.address)] = (probe.state, now)
-            interfaceNames[probe.interface.key] = probe.interface.name
+            // Only an interface the scan has: the probe may come from one that is already gone.
+            if scan?.interfaces.contains(where: { $0.key == probe.interface.key }) == true {
+                interfaceNameCache[probe.interface.key] = probe.interface.name
+            }
             guard case .known(let fingerprint) = probe.state else { continue }
             let path = PathKey(interface: probe.interface.key, fingerprint: fingerprint)
             if !paths.contains(path) { paths.append(path) }
@@ -705,11 +747,16 @@ final class RouteMonitor {
             killedFlows = [:]
             // What the filter decided in the old network says nothing about this one.
             recentFlows = [:]
+            pathSightings = [:]
             recentLeakingRules = []
             firmLeakingRules = []
             onNetworkChange?()
         }
         return true
+    }
+
+    private func publishInterfaceNames() {
+        if interfaceNames != interfaceNameCache { interfaceNames = interfaceNameCache }
     }
 
     private func pruneFingerprints(now: Date) {
@@ -831,7 +878,10 @@ final class RouteMonitor {
                 id: id, flow: flow, interface: interfaceName, key: path, status: status, ptrName: ptr,
                 dropped: dropped, recent: recent
             ))
-            domains.note(flow, ptr: ptr, rule: rule, status: status, dropped: dropped, holdPTR: filterState == .running, now: now)
+            domains.note(
+                flow, ptr: ptr, rule: rule, status: status, dropped: dropped, holdPTR: filterState == .running,
+                interface: interfaceName, now: now
+            )
             if let path {
                 paths[path, default: ([], false)].apps.insert(rule.name)
                 if status == .leak(auto: true) { paths[path]?.autoLeak = true }
@@ -930,14 +980,32 @@ final class RouteMonitor {
         }
         if appFlows != grouped { appFlows = grouped }
 
+        // A path an app's connection used stays for a while after the connection closes: its list must not
+        // change faster than one can read it.
+        let active = Set(paths.filter { !$0.value.apps.isEmpty }.keys)
+        for (key, value) in paths where active.contains(key) {
+            var sighting = pathSightings[key] ?? PathSighting(apps: [], autoLeak: false, lastSeen: now)
+            sighting.apps.formUnion(value.apps)
+            sighting.autoLeak = sighting.autoLeak || value.autoLeak
+            sighting.lastSeen = now
+            pathSightings[key] = sighting
+        }
+        // A clock that went back keeps the sighting (it is not older than now).
+        pathSightings = pathSightings.filter { now.timeIntervalSince($0.value.lastSeen) < Self.pathRetention }
+        for (key, sighting) in pathSightings where paths[key] == nil { paths[key] = ([], sighting.autoLeak) }
         for reference in live where paths[reference] == nil { paths[reference] = ([], false) }
         for key in labels.keys where paths[key] == nil { paths[key] = ([], false) }
         let known = paths.map { key, value in
-            KnownPath(id: key, label: labels[key], isReference: live.contains(key), autoLeak: value.autoLeak, apps: value.apps.sorted())
+            let sighting = pathSightings[key]
+            return KnownPath(
+                id: key, label: labels[key], isReference: live.contains(key), autoLeak: value.autoLeak || (sighting?.autoLeak ?? false),
+                apps: (sighting?.apps ?? value.apps).sorted(), lastSeen: active.contains(key) ? nil : sighting?.lastSeen,
+                isActive: active.contains(key) || sighting == nil
+            )
         }.sorted { lhs, rhs in
             if lhs.isReference != rhs.isReference { return lhs.isReference }
-            return (interfaceNames[lhs.id.interface] ?? lhs.id.interface, lhs.id.fingerprint.display)
-                < (interfaceNames[rhs.id.interface] ?? rhs.id.interface, rhs.id.fingerprint.display)
+            return (interfaceNameCache[lhs.id.interface] ?? lhs.id.interface, lhs.id.fingerprint.display)
+                < (interfaceNameCache[rhs.id.interface] ?? rhs.id.interface, rhs.id.fingerprint.display)
         }
         if knownPaths != known { knownPaths = known }
         if proxyClient != client { proxyClient = client }
@@ -954,7 +1022,7 @@ final class RouteMonitor {
 
     /// `en0 · 192.168.1.1 → * → *`
     private func describe(_ path: PathKey) -> String {
-        "\(interfaceNames[path.interface] ?? path.interface) · \(path.fingerprint.display)"
+        "\(interfaceNameCache[path.interface] ?? path.interface) · \(path.fingerprint.display)"
     }
 
     private static func flowID(_ flow: Flow) -> String {

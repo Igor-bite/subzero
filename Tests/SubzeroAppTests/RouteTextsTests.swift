@@ -128,7 +128,165 @@ struct RouteTextsTests {
     @Test func interfaceNamesFallBackToKey() {
         #expect(RouteTexts.interface("tunnel:10.8.0.2", names: ["tunnel:10.8.0.2": "utun10"]) == "utun10")
         #expect(RouteTexts.interface("if:en0", names: [:]) == "en0")
-        #expect(RouteTexts.interface("tunnel:10.8.0.2", names: [:]) == "туннель 10.8.0.2")
+        // A tunnel with no current interface is down: only its address is known.
+        #expect(RouteTexts.interface("tunnel:10.8.0.2", names: [:]) == "туннель 10.8.0.2 (не подключён)")
+        #expect(RouteTexts.interface("if:en0", names: ["if:en0": "en0"]) == "en0")
+    }
+
+    @Test func pathTextsExplainTheNotation() {
+        #expect(RouteTexts.referenceMark == "путь проверки IP")
+        #expect(RouteTexts.referenceHelp.contains("через VPN, если проверка пройдена"))
+        for word in ["«Глубина проверки пути»", "«Путь проверки IP»", "Раскройте путь"] {
+            #expect(RouteTexts.pathsLegend.contains(word), "\(word)")
+        }
+        #expect(RouteTexts.pathsLegendLabels.contains("utun"))
+        #expect(RouteTexts.pathsLegendLabels.contains("«Напрямую (мимо)»"))
+        #expect(RouteTexts.pathsRetention == "Путь остаётся в списке 10 минут после последнего соединения.")
+        // Built from the retention itself.
+        #expect(KnownPath.retention == 600)
+        // The old wording is gone.
+        for text in [RouteTexts.referenceMark, RouteTexts.referenceHelp, RouteTexts.pathsLegend, RouteTexts.pathsLegendLabels] {
+            #expect(!text.contains("эталон"))
+            #expect(!text.contains("тишина"))
+        }
+    }
+
+    private func path(
+        _ interface: String, _ hops: [Hop], label: PathLabel? = nil, reference: Bool = false, autoLeak: Bool = false,
+        apps: [String] = []
+    ) -> KnownPath {
+        KnownPath(
+            id: PathKey(interface: interface, fingerprint: PathFingerprint(hops: hops)),
+            label: label, isReference: reference, autoLeak: autoLeak, apps: apps
+        )
+    }
+
+    private func addr(_ s: String) -> Hop { .address(IPAddress(s)!) }
+
+    @Test func hopLinesNameEachKindOfHop() {
+        let p = path("if:en0", [addr("192.168.1.1"), addr("10.222.11.254"), addr("8.8.8.8"), .silent, .destination])
+        #expect(RouteTexts.hopLines(p, gateway: "192.168.1.1") == [
+            "1. 192.168.1.1 — ваш роутер (шлюз этой сети), ответил",
+            "2. 10.222.11.254 — узел внутри сети провайдера или VPN, ответил",
+            "3. 8.8.8.8 — маршрутизатор в интернете, ответил",
+            "4. * — нет ответа (многие маршрутизаторы и VPN не отвечают на проверку — это нормально)",
+            "5. сервер — проверка дошла до самого сервера, дальше узлов нет",
+        ])
+        // Without a matching gateway (another interface's router) the first private hop is a probable router;
+        // later private hops are the provider's nodes, CGNAT counts as private.
+        let other = path("if:en0", [addr("192.168.1.1"), addr("100.64.1.1"), addr("172.32.0.1")])
+        #expect(RouteTexts.hopLines(other, gateway: "192.168.1.2") == [
+            "1. 192.168.1.1 — вероятно, ваш роутер, ответил",
+            "2. 100.64.1.1 — узел внутри сети провайдера или VPN, ответил",
+            "3. 172.32.0.1 — маршрутизатор в интернете, ответил",
+        ])
+        // The gateway is only the first hop of a physical interface.
+        let second = path("if:en0", [addr("10.0.0.1"), addr("192.168.1.1")])
+        #expect(RouteTexts.hopLines(second, gateway: "192.168.1.1")[1] == "2. 192.168.1.1 — узел внутри сети провайдера или VPN, ответил")
+        let tunnelOwnGateway = path("tunnel:10.8.0.2", [addr("192.168.1.1")])
+        #expect(RouteTexts.hopLines(tunnelOwnGateway, gateway: "192.168.1.1") == ["1. 192.168.1.1 — вероятно, сервер VPN или шлюз туннеля"])
+    }
+
+    /// A private, CGNAT or link-local first hop of a physical interface is a router; only the gateway's match is certain.
+    @Test func firstHopOfAPhysicalInterfaceIsARouter() {
+        for first in ["10.0.0.1", "192.168.5.1", "100.64.0.1", "169.254.1.1", "fe80::1", "fd00::1"] {
+            let p = path("if:en1", [addr(first), addr("8.8.8.8")])
+            #expect(RouteTexts.hopLines(p, gateway: "192.168.1.1")[0] == "1. \(first) — вероятно, ваш роутер, ответил", "\(first)")
+            #expect(RouteTexts.hopLines(p, gateway: nil)[0] == "1. \(first) — вероятно, ваш роутер, ответил", "\(first)")
+        }
+        // The exact gateway keeps the confident wording, IPv6 too.
+        let v6 = path("if:en0", [addr("fe80::1"), addr("2001:db8::1")])
+        #expect(RouteTexts.hopLines(v6, gateway: "fe80::1")[0] == "1. fe80::1 — ваш роутер (шлюз этой сети), ответил")
+        // A public first hop is not a router of the home network.
+        let isp = path("if:en1", [addr("203.0.113.1"), addr("8.8.8.8")])
+        #expect(RouteTexts.hopLines(isp, gateway: "192.168.1.1")[0] == "1. 203.0.113.1 — маршрутизатор в интернете, ответил")
+        // The summary says «роутер» for both.
+        let names = ["if:en1": "en1"]
+        #expect(RouteTexts.pathSummary(path("if:en1", [addr("192.168.5.1"), addr("8.8.8.8")]), names: names, gateway: "192.168.1.1")
+            == "Сеть en1 · роутер → интернет")
+    }
+
+    @Test func tunnelFirstHopIsTheTunnelGateway() {
+        let p = path("tunnel:10.8.0.2", [addr("10.8.0.1"), addr("203.0.113.5"), .silent])
+        #expect(RouteTexts.hopLines(p, gateway: nil) == [
+            "1. 10.8.0.1 — вероятно, сервер VPN или шлюз туннеля",
+            "2. 203.0.113.5 — маршрутизатор в интернете, ответил",
+            "3. * — нет ответа (многие маршрутизаторы и VPN не отвечают на проверку — это нормально)",
+        ])
+    }
+
+    @Test func allSilentIsOneSentenceByInterfaceKind() {
+        let tunnel = path("tunnel:10.8.0.2", [.silent, .silent, .silent])
+        #expect(RouteTexts.hopLines(tunnel, gateway: nil)
+            == ["Первые 3 узла без ответа. Внутри VPN-туннеля это обычно; путь узнаётся по самому факту молчания на этом интерфейсе."])
+        let physical = path("if:en0", [.silent, .silent, .silent, .silent, .silent])
+        #expect(RouteTexts.hopLines(physical, gateway: nil) == [
+            "Первые 5 узлов без ответа. Так бывает, если узлы закрыты файрволом или трафик перехватывает VPN-клиент или прокси; "
+                + "путь узнаётся по самому факту молчания на этом интерфейсе."
+        ])
+    }
+
+    /// One vocabulary for silence: «без ответа» / «нет ответа».
+    @Test func silenceVocabularyIsOne() {
+        let texts = [
+            RouteTexts.hopLines(path("if:en0", [.silent, .silent]), gateway: nil),
+            RouteTexts.hopLines(path("tunnel:10.8.0.2", [.silent, .silent]), gateway: nil),
+            RouteTexts.hopLines(path("if:en0", [addr("1.1.1.1"), .silent]), gateway: nil),
+            [RouteTexts.pathSummary(path("if:en0", [.silent, .silent]), names: [:], gateway: nil)],
+        ].flatMap { $0 }
+        for text in texts {
+            for old in ["промолч", "не ответил", "нет ответов"] { #expect(!text.contains(old), "\(old) in \(text)") }
+        }
+    }
+
+    @Test func pathSummaries() {
+        let names = ["tunnel:10.8.0.2": "utun10", "if:en0": "en0"]
+        #expect(RouteTexts.pathSummary(path("tunnel:10.8.0.2", [.silent, .silent, .silent]), names: names, gateway: nil)
+            == "Туннель utun10 · все узлы без ответа")
+        #expect(RouteTexts.pathSummary(path("if:en0", [.silent, .silent, .silent, .silent, .silent]), names: names, gateway: nil)
+            == "Сеть en0 · все узлы без ответа")
+        #expect(RouteTexts.pathSummary(path("if:en0", [addr("192.168.1.1"), addr("10.1.1.1"), addr("8.8.8.8"), .silent]), names: names, gateway: "192.168.1.1")
+            == "Сеть en0 · роутер → провайдер → интернет → ещё 1 узел")
+        #expect(RouteTexts.pathSummary(path("if:en0", [addr("192.168.1.1"), addr("10.1.1.1"), .silent]), names: names, gateway: "192.168.1.1")
+            == "Сеть en0 · роутер → провайдер → без ответа")
+        #expect(RouteTexts.pathSummary(path("if:en0", [addr("1.1.1.1"), .destination]), names: names, gateway: nil)
+            == "Сеть en0 · проверка дошла до сервера за 2 шага")
+        #expect(RouteTexts.pathSummary(path("if:en0", [.destination]), names: names, gateway: nil) == "Сеть en0 · проверка дошла до сервера за 1 шаг")
+        // A tunnel that is down is named by its address.
+        #expect(RouteTexts.pathSummary(path("tunnel:10.8.0.2", [.silent, .silent]), names: [:], gateway: nil)
+            == "Туннель 10.8.0.2 (не подключён) · все узлы без ответа")
+        #expect(RouteTexts.pathSummary(path("tunnel:10.8.0.2", [addr("10.8.0.1"), .silent]), names: names, gateway: nil)
+            == "Туннель utun10 · шлюз туннеля → без ответа")
+    }
+
+    @Test func pathMeaningByState() {
+        let hops: [Hop] = [.silent, .silent]
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops, reference: true))
+            == "Так идёт запрос проверки IP. Соединения по этому пути считаются такими же, как проверка IP.")
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops, label: .vpn)).contains("«Через VPN / разрешено»"))
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops, label: .direct)).contains("мимо VPN, срабатывает реакция"))
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops, autoLeak: true)).contains("ведёт мимо туннеля"))
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops)).hasPrefix("Путь не размечен."))
+        // A label wins over the automatic verdict.
+        #expect(RouteTexts.pathMeaning(path("if:en0", hops, label: .vpn, autoLeak: true)).contains("Вы пометили"))
+    }
+
+    @Test func pathInterfaceAndApps() {
+        let names = ["tunnel:10.8.0.2": "utun10"]
+        #expect(RouteTexts.pathInterfaceLine(path("tunnel:10.8.0.2", []), names: names) == "Через интерфейс: utun10 — туннель (VPN)")
+        #expect(RouteTexts.pathInterfaceLine(path("if:en0", []), names: names) == "Через интерфейс: en0 — физическая сеть")
+        // A tunnel that is down: the address, with «туннель» said once.
+        #expect(RouteTexts.pathInterfaceLine(path("tunnel:10.8.0.2", []), names: [:])
+            == "Через интерфейс: 10.8.0.2 (не подключён) — туннель (VPN)")
+        #expect(RouteTexts.pathApps(path("if:en0", [])) == nil)
+        #expect(RouteTexts.pathApps(path("if:en0", [], apps: ["Cursor", "Safari"])) == "Программы: Cursor, Safari")
+    }
+
+    /// A path kept after its connections closed says when it was last used.
+    @Test func keptPathLastSeen() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(RouteTexts.lastSeen(now.addingTimeInterval(-300), now: now) == "последний раз 5 мин назад")
+        #expect(RouteTexts.lastSeen(now.addingTimeInterval(-10), now: now) == "последний раз только что")
     }
 
     @Test func pathLabelTexts() {

@@ -71,12 +71,132 @@ enum RouteTexts {
         return "шлюз \(gateway) (\(mac.lowercased()))"
     }
 
-    /// BSD name of an interface key (`if:en0`, `tunnel:10.8.0.2`), from the connections seen on it if possible.
+    /// BSD name of an interface key (`if:en0`, `tunnel:10.8.0.2`) from the monitor's scans. A tunnel without
+    /// a current interface is down: its address is all that is left.
     static func interface(_ key: String, names: [String: String]) -> String {
         if let name = names[key] { return name }
         if key.hasPrefix("if:") { return String(key.dropFirst(3)) }
-        if key.hasPrefix("tunnel:") { return "туннель " + key.dropFirst(7) }
+        if key.hasPrefix("tunnel:") { return "туннель \(key.dropFirst(7)) (не подключён)" }
         return key
+    }
+
+    // MARK: Path explanation
+
+    /// What a hop is, as far as its address and place in the path tell. Nothing proves who a router is.
+    private enum HopRole { case gateway, probableRouter, tunnelGateway, provider, internet, silent, destination }
+
+    private static let privateNetworks: [IPNetwork] = [
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10",
+    ].compactMap { IPNetwork($0) }
+
+    private static func isTunnel(_ path: KnownPath) -> Bool { path.id.interface.hasPrefix("tunnel:") }
+
+    private static func role(of hop: Hop, at index: Int, tunnel: Bool, gateway: String?) -> HopRole {
+        switch hop {
+        case .silent: return .silent
+        case .destination: return .destination
+        case .address(let ip):
+            if index == 0, tunnel { return .tunnelGateway }
+            if index == 0, !tunnel, let gateway, ip.description == gateway { return .gateway }
+            let isPrivate = privateNetworks.contains { $0.contains(ip) }
+            // The gateway is the default network's: another physical interface (en1) has its own router.
+            if index == 0, !tunnel, isPrivate { return .probableRouter }
+            return isPrivate ? .provider : .internet
+        }
+    }
+
+    /// The address of a tunnel that is down: `10.8.0.2 (не подключён)`.
+    private static func downTunnel(_ key: String) -> String { "\(key.dropFirst(7)) (не подключён)" }
+
+    /// `Туннель utun10 · все узлы без ответа`, `Сеть en0 · роутер → провайдер → ещё 1 узел`,
+    /// `Сеть en0 · проверка дошла до сервера за 2 шага`: the path for a human, instead of its hop list.
+    static func pathSummary(_ path: KnownPath, names: [String: String], gateway: String?) -> String {
+        let key = path.id.interface
+        let tunnel = isTunnel(path)
+        let title: String
+        if tunnel {
+            title = "Туннель " + (names[key] ?? downTunnel(key))
+        } else {
+            title = "Сеть " + interface(key, names: names)
+        }
+        let hops = path.id.fingerprint.hops
+        guard !hops.isEmpty else { return title }
+        let body: String
+        if path.id.fingerprint.isSilent {
+            body = "все узлы без ответа"
+        } else if hops.last == .destination {
+            body = "проверка дошла до сервера за \(hops.count) \(plural(hops.count, "шаг", "шага", "шагов"))"
+        } else {
+            let roles = hops.enumerated().map { role(of: $1, at: $0, tunnel: tunnel, gateway: gateway) }
+            let shown = roles.prefix(3).map { r -> String in
+                switch r {
+                case .gateway, .probableRouter: "роутер"
+                case .tunnelGateway: "шлюз туннеля"
+                case .provider: "провайдер"
+                case .internet: "интернет"
+                case .silent: "без ответа"
+                case .destination: "сервер"
+                }
+            }
+            let more = roles.count - shown.count
+            body = (shown + (more > 0 ? ["ещё \(more) \(plural(more, "узел", "узла", "узлов"))"] : [])).joined(separator: " → ")
+        }
+        return "\(title) · \(body)"
+    }
+
+    /// One line per hop for the expanded path; one sentence when nothing answered.
+    static func hopLines(_ path: KnownPath, gateway: String?) -> [String] {
+        let hops = path.id.fingerprint.hops
+        if path.id.fingerprint.isSilent {
+            let first = "Первые \(hops.count) \(plural(hops.count, "узел", "узла", "узлов")) без ответа."
+            let why = isTunnel(path)
+                ? "Внутри VPN-туннеля это обычно"
+                : "Так бывает, если узлы закрыты файрволом или трафик перехватывает VPN-клиент или прокси"
+            return ["\(first) \(why); путь узнаётся по самому факту молчания на этом интерфейсе."]
+        }
+        let tunnel = isTunnel(path)
+        return hops.enumerated().map { index, hop in
+            let n = index + 1
+            switch (role(of: hop, at: index, tunnel: tunnel, gateway: gateway), hop) {
+            case (.gateway, .address(let ip)): return "\(n). \(ip) — ваш роутер (шлюз этой сети), ответил"
+            case (.tunnelGateway, .address(let ip)): return "\(n). \(ip) — вероятно, сервер VPN или шлюз туннеля"
+            case (.probableRouter, .address(let ip)): return "\(n). \(ip) — вероятно, ваш роутер, ответил"
+            case (.provider, .address(let ip)): return "\(n). \(ip) — узел внутри сети провайдера или VPN, ответил"
+            case (_, .address(let ip)): return "\(n). \(ip) — маршрутизатор в интернете, ответил"
+            case (_, .destination): return "\(n). сервер — проверка дошла до самого сервера, дальше узлов нет"
+            case (_, .silent): return "\(n). * — нет ответа (многие маршрутизаторы и VPN не отвечают на проверку — это нормально)"
+            }
+        }
+    }
+
+    /// What the path's state means for the apps' connections on it.
+    static func pathMeaning(_ path: KnownPath) -> String {
+        if path.isReference {
+            return "Так идёт запрос проверки IP. Соединения по этому пути считаются такими же, как проверка IP."
+        }
+        switch path.label {
+        case .vpn: return "Вы пометили путь «\(labelVPN)»: соединения по нему считаются в порядке, реакции нет."
+        case .direct: return "Вы пометили путь «\(labelDirect)»: соединения по нему идут мимо VPN, срабатывает реакция."
+        case nil:
+            if path.autoLeak {
+                return "Путь не размечен, но он ведёт мимо туннеля, поэтому соединения по нему считаются идущими мимо VPN. Если это не так, пометьте его «\(labelVPN)»."
+            }
+            return "Путь не размечен. Пометка «\(labelVPN)» разрешает соединения по нему, «\(labelDirect)» включает реакцию."
+        }
+    }
+
+    /// `Через интерфейс: utun10 — туннель (VPN)`
+    static func pathInterfaceLine(_ path: KnownPath, names: [String: String]) -> String {
+        let kind = isTunnel(path) ? "туннель (VPN)" : "физическая сеть"
+        let key = path.id.interface
+        // A tunnel that is down is already said to be a tunnel by the kind: its address alone.
+        let name = isTunnel(path) && names[key] == nil ? downTunnel(key) : interface(key, names: names)
+        return "Через интерфейс: \(name) — \(kind)"
+    }
+
+    /// `Программы: Cursor, Safari`; nil when none was seen on the path.
+    static func pathApps(_ path: KnownPath) -> String? {
+        path.apps.isEmpty ? nil : "Программы: " + path.apps.joined(separator: ", ")
     }
 
     /// What the path's menu says about it now.
@@ -91,6 +211,19 @@ enum RouteTexts {
     static let labelVPN = "Через VPN / разрешено"
     static let labelDirect = "Напрямую (мимо)"
     static let labelRemove = "Снять пометку"
+
+    static let referenceMark = "путь проверки IP"
+    static let referenceHelp = "По этому пути ушёл запрос проверки IP. Соединения программ по тому же пути считаются идущими так же, как проверка IP — через VPN, если проверка пройдена."
+
+    /// The network section's legend: the details are in each path's expanded view.
+    static let pathsLegend = "Раскройте путь, чтобы увидеть его узлы: это первые узлы по дороге к серверу (их число — «Глубина проверки пути»). «Путь проверки IP» — путь запроса, проверяющего ваш IP."
+    static let pathsLegendLabels = "Туннель запоминается по адресу: номер utun меняется при переподключении. Пометки хранятся для каждой сети отдельно: «Через VPN / разрешено» — путь в порядке, «Напрямую (мимо)» — соединения по нему идут мимо VPN и срабатывает реакция."
+    static let pathsRetention: String = {
+        let minutes = Int(KnownPath.retention / 60)
+        return "Путь остаётся в списке \(minutes) \(plural(minutes, "минуту", "минуты", "минут")) после последнего соединения."
+    }()
+
+    static let checkPermissions = "Проверить разрешения…"
 
     static func entry(_ e: RouteAllowEntry) -> String {
         switch e.kind {
@@ -189,6 +322,9 @@ extension RouteTexts {
     static let domainsNoMatch = "Ничего не найдено."
     static let wentAroundMark = "мимо VPN"
     static let localMark = "локальная сеть"
+    /// Mirrors `RouteAddress.isLocal`.
+    static let localExplanation = "Локальная сеть — соединения, которые не уходят дальше вашей сети: этот Mac (127.0.0.0/8, ::1), локальные адреса канала (169.254.0.0/16, fe80::/10), многоадресные, а также адреса подсети, подключённой к Wi-Fi или Ethernet напрямую, без шлюза. Частные адреса (10.x, 192.168.x…) за шлюзом или через VPN-туннель локальными не считаются и проверяются как обычные соединения."
+    static let localExplanationHint = "Что считается локальной сетью — в подсказке к метке «локальная сеть»."
     static let clearAllDomainsTitle = "Очистить всю историю доменов?"
     static let clearDomainsMessage = "Отменить нельзя."
 
@@ -218,6 +354,17 @@ extension RouteTexts {
     static func domainSources(_ record: DomainRecord) -> String {
         let marks: [(HostSource, String)] = [(.system, "системное"), (.sni, "SNI"), (.dns, "DNS")]
         return marks.filter { record.sources.contains($0.0) }.map(\.1).joined(separator: " · ")
+    }
+
+    /// `через en0, VPN-туннель`: the interfaces the connections went through (a tunnel is one token, last);
+    /// nil when none is known.
+    static func domainInterfaces(_ record: DomainRecord) -> String? {
+        // A BSD tunnel name from a history file of an older version counts as the token.
+        let names = Set(record.interfaces.map(DomainRecord.interfaceToken(forBSDName:)))
+        guard !names.isEmpty else { return nil }
+        var parts = names.subtracting([DomainRecord.tunnelToken]).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if names.contains(DomainRecord.tunnelToken) { parts.append("VPN-туннель") }
+        return "через " + parts.joined(separator: ", ")
     }
 
     static func connections(_ n: Int) -> String {

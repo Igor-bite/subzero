@@ -65,12 +65,12 @@ public struct PathFingerprint: Hashable, Codable, Sendable {
     }
 
     public var display: String {
-        if isSilent { return "тишина" }
+        if isSilent { return "нет ответа" }
         return hops.map { hop in
             switch hop {
             case .silent: "*"
             case .address(let ip): ip.description
-            case .destination: "назначение"
+            case .destination: "сервер"
             }
         }.joined(separator: " → ")
     }

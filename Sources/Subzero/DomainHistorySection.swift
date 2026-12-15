@@ -90,7 +90,7 @@ struct DomainHistorySection: View {
         } header: {
             Label { Text(RouteTexts.domainsTitle) } icon: { IconTile(symbol: "globe", color: .blue) }
         } footer: {
-            Text("История хранится, пока вы её не очистите. Соединение считается один раз, сколько бы его ни было видно, пока оно не пропадёт дольше чем на 10 минут.")
+            Text("История хранится, пока вы её не очистите. Соединение считается один раз, сколько бы его ни было видно, пока оно не пропадёт дольше чем на 10 минут. \(RouteTexts.localExplanationHint)")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .confirmationDialog(
@@ -152,6 +152,7 @@ private struct DomainRow: View {
             Spacer(minLength: 4)
             if record.local {
                 Badge(text: RouteTexts.localMark, color: .secondary, symbol: "house.fill")
+                    .help(RouteTexts.localExplanation)
             }
             if record.wentAround {
                 Badge(text: RouteTexts.wentAroundMark, color: Palette.warning, symbol: "exclamationmark.triangle.fill")
@@ -159,10 +160,13 @@ private struct DomainRow: View {
         }
     }
 
-    /// `SNI · DNS · 3 соединения · последний раз 5 мин назад`
+    /// `SNI · DNS · через en0 · 3 соединения · последний раз 5 мин назад`
     private func details(_ record: DomainRecord) -> String {
         let sources = RouteTexts.domainSources(record)
-        return [sources.isEmpty ? nil : sources, RouteTexts.connections(record.connections), RouteTexts.lastSeen(record.lastSeen, now: now)]
+        return [
+            sources.isEmpty ? nil : sources, RouteTexts.domainInterfaces(record),
+            RouteTexts.connections(record.connections), RouteTexts.lastSeen(record.lastSeen, now: now),
+        ]
             .compactMap { $0 }
             .joined(separator: " · ")
     }

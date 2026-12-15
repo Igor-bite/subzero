@@ -88,6 +88,9 @@ enum SnapshotRenderer {
         let other = PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [
             gateway, .address(IPAddress("10.222.11.254")!), .address(IPAddress("10.11.12.99")!),
         ]))
+        let kept = PathKey(interface: "tunnel:10.8.0.2", fingerprint: PathFingerprint(hops: [
+            .address(IPAddress("10.8.0.1")!), .silent, .silent,
+        ]))
         func flow(_ pid: Int32, _ remote: String, _ port: UInt16, host: String? = nil, source: HostSource? = nil,
                   key: PathKey?, status: RouteStatus, ptr: String? = nil) -> FlowStatus {
             let flow = Flow(pid: pid, proto: .tcp, local: IPAddress("192.168.88.20"), localPort: 50000 + port,
@@ -110,8 +113,12 @@ enum SnapshotRenderer {
                 KnownPath(id: reference, label: nil, isReference: true, autoLeak: false, apps: ["Cursor"]),
                 KnownPath(id: direct, label: .direct, isReference: false, autoLeak: false, apps: ["Cursor"]),
                 KnownPath(id: other, label: nil, isReference: false, autoLeak: false, apps: ["Cursor"]),
+                // Kept after its connections closed; the tunnel is down (no BSD name).
+                KnownPath(id: kept, label: nil, isReference: false, autoLeak: false, apps: ["Cursor"],
+                          lastSeen: Date().addingTimeInterval(-300), isActive: false),
             ],
-            networkKey: NetworkKey(gateway: "192.168.88.1", gatewayMAC: "aa:bb:cc:dd:ee:01")
+            networkKey: NetworkKey(gateway: "192.168.88.1", gatewayMAC: "aa:bb:cc:dd:ee:01"),
+            interfaceNames: ["if:en0": "en0"]
         )
     }
 

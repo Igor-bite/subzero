@@ -11,9 +11,46 @@ struct DomainHistoryTextsTests {
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func record(
-        sources: Set<HostSource> = [.sni], wentAround: Bool = false, local: Bool = false, connections: Int = 1
+        sources: Set<HostSource> = [.sni], wentAround: Bool = false, local: Bool = false, connections: Int = 1,
+        interfaces: Set<String> = []
     ) -> DomainRecord {
-        DomainRecord(firstSeen: t0, lastSeen: t0, connections: connections, sources: sources, wentAround: wentAround, local: local)
+        DomainRecord(
+            firstSeen: t0, lastSeen: t0, connections: connections, sources: sources, wentAround: wentAround, local: local,
+            interfaces: interfaces
+        )
+    }
+
+    @Test func interfacesAreSortedAndOptional() {
+        #expect(RouteTexts.domainInterfaces(record()) == nil)
+        #expect(RouteTexts.domainInterfaces(record(interfaces: ["en0"])) == "через en0")
+        #expect(RouteTexts.domainInterfaces(record(interfaces: ["tunnel", "en0"])) == "через en0, VPN-туннель")
+        #expect(RouteTexts.domainInterfaces(record(interfaces: ["tunnel"])) == "через VPN-туннель")
+        // Natural order (en2 before en10), the tunnel last; a tunnel name from an older history file joins the token.
+        #expect(RouteTexts.domainInterfaces(record(interfaces: ["en10", "tunnel", "en2"])) == "через en2, en10, VPN-туннель")
+        #expect(RouteTexts.domainInterfaces(record(interfaces: ["utun4", "utun7", "en0"])) == "через en0, VPN-туннель")
+    }
+
+    /// The hint names the ranges `RouteAddress` really treats as local, and says private ones are not.
+    @Test func localExplanationMatchesTheRule() {
+        let text = RouteTexts.localExplanation
+        for range in ["127.0.0.0/8", "::1", "169.254.0.0/16", "fe80::/10"] {
+            #expect(text.contains(range), "\(range)")
+        }
+        #expect(text.contains("без шлюза"))
+        #expect(text.contains("Частные адреса (10.x, 192.168.x…)"))
+        #expect(text.contains("не считаются"))
+        for sample in ["127.0.0.1", "169.254.9.9", "224.0.0.251", "::1", "fe80::1", "ff02::1"] {
+            #expect(RouteAddress.isLocal(IPAddress(sample)!, via: nil), "\(sample)")
+        }
+        // Private ranges are not local on their own (not through a tunnel, not behind the gateway).
+        for sample in ["10.1.2.3", "172.16.5.5", "172.31.255.255", "192.168.1.1", "fd00::1", "172.32.0.1"] {
+            #expect(!RouteAddress.isLocal(IPAddress(sample)!, via: nil), "\(sample)")
+        }
+        let en0 = NetInterface(
+            name: "en0", kind: .physical, addresses: [], networks: [IPNetwork("192.168.1.0/24")!])
+        #expect(RouteAddress.isLocal(IPAddress("192.168.1.9")!, via: en0))
+        #expect(!RouteAddress.isLocal(IPAddress("192.168.2.9")!, via: en0))
+        #expect(RouteTexts.localExplanationHint.contains("«локальная сеть»"))
     }
 
     @Test func sectionTexts() {

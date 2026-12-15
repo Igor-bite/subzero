@@ -1158,3 +1158,197 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     #expect(rig.status(9001, telegramRemote)?.status == .asReference)
     rig.engine.shutdown()
 }
+
+// MARK: - Path retention, interface names, domain interfaces
+
+private let directKey = PathKey(interface: en0.key, fingerprint: directPath)
+
+@MainActor
+@Test func pathStaysAfterItsConnectionClosesAndDropsAfterRetention() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    #expect(rig.engine.knownPaths.first { $0.id == directKey }?.apps == ["Cursor"])
+    #expect(rig.engine.knownPaths.first { $0.id == directKey }?.isActive == true)
+    // An active path carries no time: it would change on every scan.
+    #expect(rig.engine.knownPaths.first { $0.id == directKey }?.lastSeen == nil)
+    let closedAt = Date().addingTimeInterval(rig.offset)
+
+    rig.flows.set([])
+    rig.offset += 5
+    await rig.tick()
+    let kept = rig.engine.knownPaths.first { $0.id == directKey }
+    #expect(kept?.apps == ["Cursor"])
+    #expect(kept?.autoLeak == true)
+    #expect(kept?.isActive == false)
+    // The time of the last scan that saw it, not of the one that found it gone.
+    let lastSeen = kept?.lastSeen
+    #expect(lastSeen != nil)
+    #expect(lastSeen.map { $0 >= closedAt - 1 && $0 <= closedAt + 5 } == true)
+    #expect(rig.engine.appFlows.isEmpty)
+
+    rig.offset += 590
+    await rig.tick()
+    #expect(rig.engine.knownPaths.contains { $0.id == directKey })
+
+    rig.offset += 20
+    await rig.tick()
+    #expect(!rig.engine.knownPaths.contains { $0.id == directKey })
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func retainedPathBecomesActiveAgainAndUnionsApps() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), withTelegram: true)
+    await rig.start()
+    rig.flows.set([])
+    rig.offset += 30
+    await rig.tick()
+    #expect(rig.engine.knownPaths.first { $0.id == directKey }?.isActive == false)
+
+    rig.flows.set([flow(9200, to: leakRemote, via: en0, port: 50_001)])
+    rig.offset += 30
+    await rig.tick()
+    let path = rig.engine.knownPaths.first { $0.id == directKey }
+    #expect(path?.isActive == true)
+    #expect(path?.apps == ["Cursor", "Telegram"])
+    rig.engine.shutdown()
+}
+
+/// Two scans with nothing changed must not assign `knownPaths`: the menu and settings observe it.
+@MainActor
+@Test func unchangedPathsAreNotRepublished() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    let before = rig.engine.knownPaths
+    #expect(before.contains { $0.id == directKey && $0.isActive })
+
+    let republished = Mutex(false)
+    withObservationTracking {
+        _ = rig.engine.routes.knownPaths
+    } onChange: {
+        republished.withLock { $0 = true }
+    }
+    for _ in 0..<2 {
+        rig.offset += 2
+        await rig.tick()
+    }
+    #expect(!republished.withLock { $0 })
+    #expect(rig.engine.knownPaths == before)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func pathSightingsAreClearedOnDepthChange() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    rig.flows.set([])
+    rig.offset += 5
+    await rig.tick()
+    #expect(rig.engine.knownPaths.first { $0.id == directKey }?.isActive == false)
+
+    // Its fingerprint is of the old depth: kept, it would sit next to the new one.
+    rig.engine.routes.depthChanged()
+    await rig.tick()
+    #expect(!rig.engine.knownPaths.contains { $0.id == directKey })
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func referenceNeverUsedByAppsHasNoLastSeen() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+    let reference = rig.engine.knownPaths.first { $0.id == tunnelReference }
+    #expect(reference?.isReference == true)
+    #expect(reference?.lastSeen == nil)
+    #expect(reference?.isActive == true)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func retainedPathsAreClearedOnNetworkChange() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    rig.flows.set([])
+    rig.offset += 5
+    await rig.tick()
+    #expect(rig.engine.knownPaths.contains { $0.id == directKey })
+
+    await moveTo(networkB, rig)
+    #expect(rig.engine.networkKey == networkB)
+    #expect(!rig.engine.knownPaths.contains { $0.id == directKey })
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func retainedPathsAreClearedOnStop() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    #expect(rig.engine.knownPaths.contains { $0.id == directKey })
+    rig.flows.set([])
+    rig.engine.routes.stop()
+    #expect(rig.engine.knownPaths.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func interfaceNamesArePublishedForEveryInterface() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+    #expect(rig.engine.interfaceNames[utun10.key] == "utun10")
+    #expect(rig.engine.interfaceNames[en0.key] == "en0")
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func interfaceMissingFromLaterScanLeavesInterfaceNames() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+    #expect(rig.engine.interfaceNames[utun10.key] == "utun10")
+
+    // The VPN goes down: its old name must not stay.
+    rig.environment.setInterfaces([en0], defaultRoute: "en0")
+    await rig.tick()
+    #expect(rig.engine.interfaceNames[utun10.key] == nil)
+    #expect(rig.engine.interfaceNames[en0.key] == "en0")
+
+    // It comes back under another number: one key, the new name.
+    let utun11 = NetInterface(name: "utun11", kind: .tunnel, addresses: utun10.addresses, networks: utun10.networks)
+    rig.environment.setInterfaces([utun11, en0], defaultRoute: "utun11")
+    await rig.tick()
+    #expect(rig.engine.interfaceNames[utun10.key] == "utun11")
+    #expect(rig.engine.interfaceNames.count == 2)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func interfaceNamesAreClearedOnStop() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+    #expect(!rig.engine.interfaceNames.isEmpty)
+    rig.engine.routes.stop()
+    #expect(rig.engine.interfaceNames.isEmpty)
+    rig.engine.shutdown()
+}
+
+@MainActor
+@Test func domainRecordsTheInterfaceOfItsConnections() async throws {
+    let rig = Rig(
+        flows: [leakFlow(), flow(9001, to: IPAddress("140.82.112.21")!, via: utun10, port: 50_002)],
+        routes: [leakRemote: "en0"], names: [leakRemote: "yandex.ru", IPAddress("140.82.112.21")!: "github.com"]
+    )
+    await rig.start()
+    await rig.tick()
+    await until { rig.engine.domainHistory.apps[rig.cursor]?.domains.count == 2 }
+    await rig.tick()
+
+    let domains = try #require(rig.engine.domainHistory.apps[rig.cursor]?.domains)
+    #expect(domains["yandex.ru"]?.interfaces == ["en0"])
+    #expect(domains["github.com"]?.interfaces == [DomainRecord.tunnelToken])
+    #expect(rig.engine.domainHistory.apps[rig.cursor]?.wentAround == true)
+    rig.engine.shutdown()
+}

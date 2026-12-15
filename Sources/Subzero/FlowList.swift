@@ -100,6 +100,7 @@ private struct FlowRow: View {
                         .foregroundStyle(flow.status.color)
                         .lineLimit(1)
                         .fixedSize()
+                        .modifier(LocalHelp(isLocal: flow.status == .local))
                 }
                 Text(verbatim: details(remote: host.isEmpty ? nil : remote))
                     .font(.system(size: 10, design: .monospaced))
@@ -219,5 +220,19 @@ private struct RouteAllowChoice: View {
         .padding(14)
         .frame(width: 320)
         .onAppear { byDomain = domain != nil }
+    }
+}
+
+/// The local network's explanation as a tooltip, only on a «локальная сеть» status: an empty `.help` elsewhere
+/// would still make an (empty) tooltip area.
+private struct LocalHelp: ViewModifier {
+    let isLocal: Bool
+
+    func body(content: Content) -> some View {
+        if isLocal {
+            content.help(RouteTexts.localExplanation)
+        } else {
+            content
+        }
     }
 }

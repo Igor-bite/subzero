@@ -256,4 +256,81 @@ struct DomainHistoryTests {
         #expect(!DomainHistoryLoad(status: .unreadable).writable)
         #expect(!DomainHistoryLoad(status: .corruptKept).writable)
     }
+
+    // MARK: Interfaces
+
+    @Test func entryCarriesTheInterface() {
+        let named = DomainHistory.entry(for: flow("140.82.112.21", host: "github.com", source: .sni), ptr: nil, local: false, interface: "utun10")
+        #expect(named?.interface == "utun10")
+        let reverse = DomainHistory.entry(for: flow("140.82.112.21"), ptr: "lb.github.com", local: false, interface: "en0")
+        #expect(reverse?.interface == "en0")
+        let local = DomainHistory.entry(for: flow("192.168.1.1"), ptr: nil, local: true, interface: "en0")
+        #expect(local?.interface == "en0")
+        #expect(DomainHistory.entry(for: flow("140.82.112.21", host: "github.com", source: .sni), ptr: nil, local: false)?.interface == nil)
+    }
+
+    @Test func interfacesAreRecordedAndAnInterfaceIsContent() {
+        var history = DomainHistory()
+        func entry(_ interface: String?) -> DomainHistory.Entry {
+            .init(name: "github.com", source: .sni, local: false, interface: interface)
+        }
+        history.record(app: cursor, name: "Cursor", entry: entry("utun10"), newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.domains["github.com"]?.interfaces == ["utun10"])
+        // A known interface changes nothing, a new one is content.
+        #expect(history.change(app: cursor, name: "Cursor", entry: entry("utun10"), newConnection: false, wentAround: false, at: t0 + 1) == .none)
+        #expect(history.change(app: cursor, name: "Cursor", entry: entry(nil), newConnection: false, wentAround: false, at: t0 + 1) == .none)
+        let predicted = history.change(app: cursor, name: "Cursor", entry: entry("en0"), newConnection: false, wentAround: false, at: t0 + 1)
+        #expect(predicted == .content)
+        #expect(history.record(app: cursor, name: "Cursor", entry: entry("en0"), newConnection: false, wentAround: false, at: t0 + 1) == .content)
+        #expect(history.apps[cursor]?.domains["github.com"]?.interfaces == ["utun10", "en0"])
+    }
+
+    @Test func tunnelsAreKeptAsOneToken() {
+        #expect(DomainRecord.tunnelToken == "tunnel")
+        for name in ["utun4", "utun10", "ipsec0", "ppp0", "tun1", "tap0"] {
+            #expect(DomainRecord.interfaceToken(forBSDName: name) == "tunnel", "\(name)")
+        }
+        for name in ["en0", "en1", "bridge0"] {
+            #expect(DomainRecord.interfaceToken(forBSDName: name) == name, "\(name)")
+        }
+    }
+
+    @Test func mergeUnionsInterfaces() {
+        var saved = DomainHistory()
+        saved.record(app: cursor, name: "Cursor", entry: .init(name: "github.com", source: .sni, local: false, interface: "utun10"),
+                     newConnection: true, wentAround: false, at: t0)
+        var fresh = DomainHistory()
+        fresh.record(app: cursor, name: "Cursor", entry: .init(name: "github.com", source: .sni, local: false, interface: "en0"),
+                     newConnection: true, wentAround: false, at: t0 + 10)
+        saved.merge(fresh)
+        #expect(saved.apps[cursor]?.domains["github.com"]?.interfaces == ["utun10", "en0"])
+    }
+
+    @Test func interfacesRoundTripAndOldFilesDecodeWithoutThem() throws {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: .init(name: "github.com", source: .sni, local: false, interface: "utun10"),
+                       newConnection: true, wentAround: false, at: t0)
+        let data = try JSONEncoder().encode(history)
+        #expect(try JSONDecoder().decode(DomainHistory.self, from: data) == history)
+
+        let id = UUID()
+        let old = """
+            {"version": 1, "apps": [{"id": "\(id.uuidString)", "name": "Cursor", "domains": {"github.com":
+            {"firstSeen": 0, "lastSeen": 10, "connections": 2, "sources": ["sni"], "wentAround": true, "local": false}}}]}
+            """
+        let decoded = try JSONDecoder().decode(DomainHistory.self, from: Data(old.utf8))
+        #expect(decoded.apps[id]?.domains["github.com"]?.interfaces == [])
+        #expect(decoded.apps[id]?.domains["github.com"]?.wentAround == true)
+    }
+
+    @Test func appWentAroundWhenAnyDomainDid() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: .init(name: "github.com", source: .sni, local: false),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.wentAround == false)
+        history.record(app: cursor, name: "Cursor", entry: .init(name: "sentry.io", source: .sni, local: false),
+                       newConnection: true, wentAround: true, at: t0)
+        #expect(history.apps[cursor]?.wentAround == true)
+        #expect(AppDomains(name: "Empty").wentAround == false)
+    }
 }

@@ -79,8 +79,13 @@ final class DomainRecorder {
     /// - Parameters:
     ///   - ptr: the reverse DNS name of the address, when the flow has no name of its own.
     ///   - holdPTR: the filter runs, so a better name may still come for this connection.
-    func note(_ flow: Flow, ptr: String?, rule: AppRule, status: RouteStatus, dropped: Bool, holdPTR: Bool, now: Date) {
-        guard let entry = DomainHistory.entry(for: flow, ptr: ptr, local: status == .local) else { return }
+    ///   - interface: BSD name of the interface the connection went through, when known (a tunnel is recorded as a token).
+    func note(
+        _ flow: Flow, ptr: String?, rule: AppRule, status: RouteStatus, dropped: Bool, holdPTR: Bool,
+        interface: String? = nil, now: Date
+    ) {
+        let token = interface.map(DomainRecord.interfaceToken(forBSDName:))
+        guard let entry = DomainHistory.entry(for: flow, ptr: ptr, local: status == .local, interface: token) else { return }
         let connection = Connection(rule: rule.id, pid: flow.pid, proto: flow.proto, remote: flow.remote, remotePort: flow.remotePort)
         var sighting = sightings[connection] ?? Sighting(since: now, last: now, named: false)
         sighting.last = now

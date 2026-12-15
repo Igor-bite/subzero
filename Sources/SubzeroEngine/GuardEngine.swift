@@ -87,6 +87,8 @@ public final class GuardEngine {
     public var appFlows: [UUID: [Int32: [FlowStatus]]] { routes.appFlows }
     /// Paths of the current network: references, labelled ones, ones apps use.
     public var knownPaths: [KnownPath] { routes.knownPaths }
+    /// Interface key (`if:en0`, `tunnel:10.8.0.2`) to its BSD name, from every scan: also for paths no app uses now.
+    public var interfaceNames: [String: String] { routes.interfaceNames }
     /// A VPN/proxy client whose paths cannot be checked from outside, if one is recognised.
     public var proxyClient: String? { routes.proxyClient }
     /// The network the monitor last saw; nil while it is off.
@@ -1247,9 +1249,13 @@ public final class GuardEngine {
 
     /// Puts the route monitor's published state into a fixed shape for UI snapshots.
     public func debugApplyRoutes(
-        appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String? = nil, networkKey: NetworkKey?
+        appFlows: [UUID: [Int32: [FlowStatus]]], knownPaths: [KnownPath], proxyClient: String? = nil, networkKey: NetworkKey?,
+        interfaceNames: [String: String] = [:]
     ) {
-        routes.debugApply(appFlows: appFlows, knownPaths: knownPaths, proxyClient: proxyClient, networkKey: networkKey)
+        routes.debugApply(
+            appFlows: appFlows, knownPaths: knownPaths, proxyClient: proxyClient, networkKey: networkKey,
+            interfaceNames: interfaceNames
+        )
     }
 
     /// Puts the domain history into a fixed shape for UI snapshots.
