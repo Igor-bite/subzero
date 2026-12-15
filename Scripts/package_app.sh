@@ -60,8 +60,13 @@ if [[ "$NETWORK_EXTENSION" == "1" ]]; then
   done
   [[ "$FILTER_BUNDLE_ID" != "$BUNDLE_ID" ]] || die "FILTER_BUNDLE_ID must differ from BUNDLE_ID"
   # The Mach service name must start with an app group of the extension.
+  # It carries the build number: on an upgrade the old extension's launchd job still owns its
+  # endpoint while the new one starts, and launchd drops a duplicate name from the new job for
+  # good ("endpoint … already registered by owner"), leaving the app unable to connect until a
+  # reboot. A per-build name never collides; the app reads the same value from its Info.plist.
+  [[ "$BUILD_NUMBER" =~ ^[A-Za-z0-9]+$ ]] || die "BUILD_NUMBER must be letters and digits only: $BUILD_NUMBER"
   APP_GROUP="${TEAM_ID}.${BUNDLE_ID}"
-  FILTER_MACH_SERVICE="${APP_GROUP}.filter.xpc"
+  FILTER_MACH_SERVICE="${APP_GROUP}.filter.xpc.${BUILD_NUMBER}"
   FILTER_EXTENSION="${FILTER_BUNDLE_ID}.systemextension"
 fi
 
