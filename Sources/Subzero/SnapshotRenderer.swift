@@ -24,7 +24,10 @@ enum SnapshotRenderer {
 
     private static func makeEngine() -> (GuardEngine, cursor: UUID, chrome: UUID, claude: UUID) {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-snapshot-\(UUID()).json")
-        let engine = GuardEngine(store: ConfigStore(url: tmp), defaults: nil, safari: nil, journal: nil)
+        // No domain history file: snapshots never read or write the real one.
+        var routes = RouteDependencies.system
+        routes.domains = nil
+        let engine = GuardEngine(store: ConfigStore(url: tmp), defaults: nil, safari: nil, journal: nil, routes: routes)
         var config = GuardConfig()
         config.allowedCountries = ["NL", "DE"]
         config.allowedNetworks = ["185.10.10.10", "10.0.0.0/8"]

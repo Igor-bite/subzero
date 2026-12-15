@@ -11,22 +11,27 @@ enum DomainHistoryList {
         /// The rule's current name, or the stored one for a removed rule.
         let name: String
         let title: String
-        /// Latest first, only those matching the search.
+        /// Open: expanded by the user, or anything is searched for.
+        let isOpen: Bool
+        /// Latest first, only those matching the search; empty for a closed group (not worth sorting).
         let rows: [AppDomains.Row]
     }
 
-    /// Groups with at least one row matching `query` (all rows when it is blank).
-    static func groups(_ history: DomainHistory, rules: [AppRule], query: String) -> [Group] {
+    /// Groups with domains; while searching, only those with a domain containing `query`.
+    static func groups(_ history: DomainHistory, rules: [AppRule], query: String, expanded: Set<UUID>) -> [Group] {
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let current = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let order = Dictionary(rules.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
         return history.apps
             .compactMap { id, app -> (Int, Group)? in
-                let rows = app.rows(matching: query)
-                guard !rows.isEmpty else { return nil }
+                guard !app.domains.isEmpty else { return nil }
+                let isOpen = searching || expanded.contains(id)
+                let rows = isOpen ? app.rows(matching: query) : []
+                if searching, rows.isEmpty { return nil }
                 let rule = current[id]
                 let name = rule?.name ?? app.name
                 let title = RouteTexts.domainGroupTitle(name, count: app.domains.count, removed: rule == nil)
-                return (order[id] ?? Int.max, Group(id: id, name: name, title: title, rows: rows))
+                return (order[id] ?? Int.max, Group(id: id, name: name, title: title, isOpen: isOpen, rows: rows))
             }
             .sorted { ($0.0, $0.1.name, $0.1.id.uuidString) < ($1.0, $1.1.name, $1.1.id.uuidString) }
             .map(\.1)
@@ -43,8 +48,13 @@ struct DomainHistorySection: View {
 
     var body: some View {
         let history = engine.domainHistory
-        let groups = DomainHistoryList.groups(history, rules: engine.config.apps, query: query)
+        let groups = DomainHistoryList.groups(history, rules: engine.config.apps, query: query, expanded: expanded)
         Section {
+            if let notice = RouteTexts.domainsFileNotice(engine.domainHistoryStatus) {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Palette.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let caption = RouteTexts.domainsCaption(filter: engine.filterState, monitor: engine.config.routeMonitor) {
                 Text(caption).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -55,21 +65,21 @@ struct DomainHistorySection: View {
                 if groups.isEmpty {
                     Text(RouteTexts.domainsNoMatch).foregroundStyle(.secondary)
                 }
-                // Relative times move on even when nothing new comes in.
-                TimelineView(.everyMinute) { context in
-                    ForEach(groups) { group in
-                        DisclosureGroup(isExpanded: expansion(of: group.id)) {
-                            ForEach(group.rows, id: \.domain) { row in
+                ForEach(groups) { group in
+                    DisclosureGroup(isExpanded: expansion(of: group)) {
+                        ForEach(group.rows, id: \.domain) { row in
+                            // Relative times move on even when nothing new comes in.
+                            TimelineView(.everyMinute) { context in
                                 DomainRow(row: row, now: context.date)
                             }
-                            HStack {
-                                Spacer()
-                                Button("Скопировать") { copy(group.rows) }
-                                Button("Очистить…", role: .destructive) { clearing = group }
-                            }
-                        } label: {
-                            Text(group.title)
                         }
+                        HStack {
+                            Spacer()
+                            Button("Скопировать") { copy(group.id) }
+                            Button("Очистить…", role: .destructive) { clearing = group }
+                        }
+                    } label: {
+                        Text(group.title)
                     }
                 }
                 HStack {
@@ -102,16 +112,18 @@ struct DomainHistorySection: View {
     }
 
     /// Collapsed by default; a search opens every group it finds something in.
-    private func expansion(of id: UUID) -> Binding<Bool> {
+    private func expansion(of group: DomainHistoryList.Group) -> Binding<Bool> {
         Binding(
-            get: { !query.trimmingCharacters(in: .whitespaces).isEmpty || expanded.contains(id) },
+            get: { group.isOpen },
             set: { open in
-                if open { expanded.insert(id) } else { expanded.remove(id) }
+                if open { expanded.insert(group.id) } else { expanded.remove(group.id) }
             }
         )
     }
 
-    private func copy(_ rows: [AppDomains.Row]) {
+    /// All of the app's names, open or not, searched for or not.
+    private func copy(_ app: UUID) {
+        let rows = engine.domainHistory.apps[app]?.rows() ?? []
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(RouteTexts.copiedDomains(rows), forType: .string)
     }

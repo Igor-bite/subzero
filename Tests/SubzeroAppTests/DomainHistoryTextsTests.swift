@@ -32,6 +32,21 @@ struct DomainHistoryTextsTests {
         #expect(RouteTexts.clearDomainsMessage == "Отменить нельзя.")
     }
 
+    /// When the file is not this run's to write, or was broken, the section says so.
+    @Test func fileNotices() {
+        #expect(RouteTexts.domainsFileNotice(nil) == nil)
+        #expect(RouteTexts.domainsFileNotice(.loaded) == nil)
+        #expect(RouteTexts.domainsFileNotice(.missing) == nil)
+        #expect(RouteTexts.domainsFileNotice(.newer)
+            == "История доменов записана более новой версией Subzero — эта версия её не изменяет.")
+        #expect(RouteTexts.domainsFileNotice(.unreadable)
+            == "Не удалось прочитать файл истории доменов — изменения не сохраняются.")
+        #expect(RouteTexts.domainsFileNotice(.corruptKept)
+            == "Файл истории доменов повреждён и не перемещается — изменения не сохраняются.")
+        #expect(RouteTexts.domainsFileNotice(.movedAside("domain-history.corrupt-1800000000.json"))
+            == "Файл истории доменов был повреждён: он сохранён как domain-history.corrupt-1800000000.json, история начата заново.")
+    }
+
     @Test func groupTitleCountsDomains() {
         #expect(RouteTexts.domainGroupTitle("Cursor", count: 1, removed: false) == "Cursor — 1 домен")
         #expect(RouteTexts.domainGroupTitle("Cursor", count: 3, removed: false) == "Cursor — 3 домена")
@@ -81,22 +96,26 @@ struct DomainHistoryTextsTests {
         add(cursor.id, "Cursor", "api2.cursor.sh", at: 0)
         add(cursor.id, "Cursor", "github.com", at: 10)
 
-        let groups = DomainHistoryList.groups(history, rules: [cursor, chrome], query: "")
+        let groups = DomainHistoryList.groups(history, rules: [cursor, chrome], query: "", expanded: [cursor.id])
         #expect(groups.map(\.id) == [cursor.id, chrome.id, removed])
         // A rule's current name wins over the stored one; a removed rule keeps the stored one.
         #expect(groups.map(\.title) == ["Cursor — 2 домена", "Google Chrome — 1 домен", "Telegram (удалена) — 1 домен"])
         #expect(groups[0].rows.map(\.domain) == ["github.com", "api2.cursor.sh"])
+        // Rows are only sorted out for an open group.
+        #expect(groups[1].rows.isEmpty)
+        #expect(groups[2].rows.isEmpty)
         #expect(groups[0].name == "Cursor")
         #expect(groups[2].name == "Telegram")
 
-        let found = DomainHistoryList.groups(history, rules: [cursor, chrome], query: "GOO")
+        // A search opens every group it finds something in.
+        let found = DomainHistoryList.groups(history, rules: [cursor, chrome], query: "GOO", expanded: [])
         #expect(found.map(\.id) == [chrome.id])
         #expect(found[0].rows.map(\.domain) == ["google.com"])
-        #expect(DomainHistoryList.groups(history, rules: [cursor, chrome], query: "nothing").isEmpty)
+        #expect(DomainHistoryList.groups(history, rules: [cursor, chrome], query: "nothing", expanded: []).isEmpty)
 
         // A group without domains is not shown.
         history.apps[chrome.id]?.domains = [:]
-        #expect(DomainHistoryList.groups(history, rules: [cursor, chrome], query: "").map(\.id) == [cursor.id, removed])
+        #expect(DomainHistoryList.groups(history, rules: [cursor, chrome], query: "", expanded: []).map(\.id) == [cursor.id, removed])
     }
 
     @Test func copiedDomainsOnePerLine() {
@@ -107,7 +126,8 @@ struct DomainHistoryTextsTests {
                 newConnection: true, wentAround: false, at: t0 + offset
             )
         }
-        let group = DomainHistoryList.groups(history, rules: [cursor], query: "")[0]
-        #expect(RouteTexts.copiedDomains(group.rows) == "github.com\napi2.cursor.sh")
+        // Copied from the whole group, open or not.
+        let rows = history.apps[cursor.id]?.rows() ?? []
+        #expect(RouteTexts.copiedDomains(rows) == "github.com\napi2.cursor.sh")
     }
 }

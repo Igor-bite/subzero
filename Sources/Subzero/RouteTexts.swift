@@ -235,13 +235,31 @@ extension RouteTexts {
         } else if elapsed < 86_400 {
             when = "\(Int(elapsed / 3600)) ч назад"
         } else {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "ru_RU")
             let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
-            formatter.dateFormat = sameYear ? "d MMMM" : "d MMMM yyyy"
-            when = formatter.string(from: date)
+            when = date.formatted(sameYear ? dayMonth : dayMonthYear)
         }
         return "последний раз \(when)"
+    }
+
+    /// `2 декабря`, `8 марта 2025`: made once, used for every row.
+    private static let dayMonth = Date.VerbatimFormatStyle(
+        format: "\(day: .defaultDigits) \(month: .wide)", locale: Locale(identifier: "ru_RU"),
+        timeZone: .autoupdatingCurrent, calendar: .autoupdatingCurrent
+    )
+    private static let dayMonthYear = Date.VerbatimFormatStyle(
+        format: "\(day: .defaultDigits) \(month: .wide) \(year: .defaultDigits)", locale: Locale(identifier: "ru_RU"),
+        timeZone: .autoupdatingCurrent, calendar: .autoupdatingCurrent
+    )
+
+    /// What became of the history file, when the user should know: this run may not be keeping it.
+    static func domainsFileNotice(_ status: DomainHistoryLoad.Status?) -> String? {
+        switch status {
+        case .newer: "История доменов записана более новой версией Subzero — эта версия её не изменяет."
+        case .unreadable: "Не удалось прочитать файл истории доменов — изменения не сохраняются."
+        case .corruptKept: "Файл истории доменов повреждён и не перемещается — изменения не сохраняются."
+        case .movedAside(let name): "Файл истории доменов был повреждён: он сохранён как \(name), история начата заново."
+        case .loaded, .missing, nil: nil
+        }
     }
 
     /// «Скопировать»: the names, one per line, in the order shown.
