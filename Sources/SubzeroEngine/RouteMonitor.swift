@@ -472,6 +472,11 @@ final class RouteMonitor {
         self.proxyClient = proxyClient
         self.networkKey = networkKey
     }
+
+    /// Fixed domain history for UI snapshots (never saved).
+    func debugApply(domainHistory: DomainHistory) {
+        self.domainHistory = domainHistory
+    }
     #endif
 
     // MARK: Labels

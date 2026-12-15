@@ -1204,5 +1204,10 @@ public final class GuardEngine {
     ) {
         routes.debugApply(appFlows: appFlows, knownPaths: knownPaths, proxyClient: proxyClient, networkKey: networkKey)
     }
+
+    /// Puts the domain history into a fixed shape for UI snapshots.
+    public func debugApplyDomainHistory(_ history: DomainHistory) {
+        routes.debugApply(domainHistory: history)
+    }
     #endif
 }

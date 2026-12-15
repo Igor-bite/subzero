@@ -2,7 +2,8 @@ import SubzeroCore
 import SubzeroEngine
 import SwiftUI
 
-/// «Маршруты»: the route monitor's settings, the paths of the current network and the shared allow-list.
+/// «Маршруты»: the route monitor's settings, the paths of the current network, the shared allow-list
+/// and the domains each protected app connected to.
 struct RoutesTab: View {
     @Bindable var engine: GuardEngine
 
@@ -57,6 +58,8 @@ struct RoutesTab: View {
                 Text("Соединения с этими назначениями могут идти мимо VPN, реакции нет. «*.example.com» подходит и для самого example.com. Имена из обратного DNS (PTR) для разрешения не годятся. Список отдельной программы — в её карточке в «Программах».")
                     .font(.caption).foregroundStyle(.secondary)
             }
+
+            DomainHistorySection(engine: engine)
         }
         .formStyle(.grouped)
     }

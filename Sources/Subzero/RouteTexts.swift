@@ -181,6 +181,75 @@ enum RouteTexts {
     }
 }
 
+// MARK: Domain history
+
+extension RouteTexts {
+    static let domainsTitle = "Домены программ"
+    static let domainsEmpty = "Пока ни одного домена."
+    static let domainsNoMatch = "Ничего не найдено."
+    static let wentAroundMark = "мимо VPN"
+    static let localMark = "локальная сеть"
+    static let clearAllDomainsTitle = "Очистить всю историю доменов?"
+    static let clearDomainsMessage = "Отменить нельзя."
+
+    static func clearDomainsTitle(app: String) -> String {
+        "Очистить домены «\(app)»?"
+    }
+
+    /// Why the list may be short: nothing new while the monitor is off; without the extension only
+    /// reverse DNS names and local addresses are known.
+    static func domainsCaption(filter: FilterLinkState, monitor: Bool) -> String? {
+        if !monitor { return "Монитор маршрутов выключен: новые домены не записываются." }
+        guard filter != .running else { return nil }
+        return "Домены собираются, пока работает сетевое расширение. Без него видны только имена из обратного DNS (PTR) и адреса локальной сети."
+    }
+
+    /// `Cursor — 3 домена`; a removed rule's group keeps its name with «(удалена)».
+    static func domainGroupTitle(_ name: String, count: Int, removed: Bool) -> String {
+        "\(name)\(removed ? " (удалена)" : "") — \(count) \(plural(count, "домен", "домена", "доменов"))"
+    }
+
+    /// The name, marked `(PTR)` when only the reverse DNS knows it (a hint, as in the connection list).
+    static func domainName(_ domain: String, _ record: DomainRecord) -> String {
+        record.isHint ? "\(domain) (PTR)" : domain
+    }
+
+    /// `системное · SNI · DNS`: where the app's own name came from (a reverse DNS name is marked on the name).
+    static func domainSources(_ record: DomainRecord) -> String {
+        let marks: [(HostSource, String)] = [(.system, "системное"), (.sni, "SNI"), (.dns, "DNS")]
+        return marks.filter { record.sources.contains($0.0) }.map(\.1).joined(separator: " · ")
+    }
+
+    static func connections(_ n: Int) -> String {
+        "\(n) \(plural(n, "соединение", "соединения", "соединений"))"
+    }
+
+    /// `последний раз 5 мин назад`; a day or more ago, the date.
+    static func lastSeen(_ date: Date, now: Date) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        let when: String
+        if elapsed < 60 {
+            when = "только что"
+        } else if elapsed < 3600 {
+            when = "\(Int(elapsed / 60)) мин назад"
+        } else if elapsed < 86_400 {
+            when = "\(Int(elapsed / 3600)) ч назад"
+        } else {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "ru_RU")
+            let sameYear = Calendar.current.isDate(date, equalTo: now, toGranularity: .year)
+            formatter.dateFormat = sameYear ? "d MMMM" : "d MMMM yyyy"
+            when = formatter.string(from: date)
+        }
+        return "последний раз \(when)"
+    }
+
+    /// «Скопировать»: the names, one per line, in the order shown.
+    static func copiedDomains(_ rows: [AppDomains.Row]) -> String {
+        rows.map(\.domain).joined(separator: "\n")
+    }
+}
+
 /// Entries the «Разрешить…» choice can add for a connection.
 enum RouteAllowOptions {
     /// The connection's domain. A reverse DNS name never allows anything, so it is not offered.

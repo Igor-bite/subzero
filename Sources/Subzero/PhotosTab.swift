@@ -374,7 +374,7 @@ extension PhotoReadError {
 }
 
 /// Russian plural: 1 копия, 2 копии, 5 копий, 11 копий, 21 копия.
-private func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
+func plural(_ n: Int, _ one: String, _ few: String, _ many: String) -> String {
     let mod10 = n % 10, mod100 = n % 100
     if mod10 == 1 && mod100 != 11 { return one }
     if (2...4).contains(mod10) && !(12...14).contains(mod100) { return few }

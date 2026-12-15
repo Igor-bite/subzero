@@ -54,6 +54,28 @@ enum SnapshotRenderer {
     /// Cursor's connections on a network whose router carries the VPN (the IP check goes `en0` with a silent tunnel):
     /// one like the IP check, one on a path labelled «напрямую», one on a new path close to it, one still checked
     /// (named by PTR only) and one in the local network.
+    /// Cursor with a leak, a reverse DNS hint and the router; Chrome; a rule removed since.
+    private static func sampleDomainHistory(cursor: UUID, chrome: UUID) -> DomainHistory {
+        var history = DomainHistory()
+        let now = Date()
+        func add(_ app: UUID, _ name: String, _ domain: String, _ source: HostSource?, ago: TimeInterval,
+                 connections: Int = 1, around: Bool = false, local: Bool = false) {
+            for index in 0..<connections {
+                history.record(
+                    app: app, name: name, entry: .init(name: domain, source: source, local: local),
+                    newConnection: true, wentAround: around && index == 0, at: now.addingTimeInterval(-ago - Double(connections - index))
+                )
+            }
+        }
+        add(cursor, "Cursor", "api2.cursor.sh", .sni, ago: 30, connections: 14)
+        add(cursor, "Cursor", "mc.yandex.ru", .dns, ago: 240, connections: 3, around: true)
+        add(cursor, "Cursor", "lb-140-82-112-21-iad.github.com", .ptr, ago: 3 * 3600)
+        add(cursor, "Cursor", "192.168.88.1", nil, ago: 2 * 86_400, local: true)
+        add(chrome, "Google Chrome", "www.google.com", .system, ago: 90, connections: 5)
+        add(UUID(), "Telegram", "telegram.org", .sni, ago: 9 * 86_400, connections: 2)
+        return history
+    }
+
     private static func applyRoutes(_ engine: GuardEngine, cursor: UUID) {
         let gateway = Hop.address(IPAddress("192.168.88.1")!)
         let reference = PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [gateway, .silent, .silent]))
@@ -270,8 +292,9 @@ enum SnapshotRenderer {
             engine.config.apps[index].routeAllowed = [RouteAllowEntry(parsing: "*.cursor.sh")!]
         }
         applyRoutes(engine, cursor: cursor)
+        engine.debugApplyDomainHistory(sampleDomainHistory(cursor: cursor, chrome: chrome))
         for (suffix, appearance) in appearances {
-            save(RoutesTab(engine: engine), width: 600, height: 900, appearance: appearance, to: dir.appendingPathComponent("settings-routes-\(suffix).png"))
+            save(RoutesTab(engine: engine), width: 600, height: 1300, appearance: appearance, to: dir.appendingPathComponent("settings-routes-\(suffix).png"))
         }
         for (suffix, appearance) in appearances {
             save(AppsTab(engine: engine), width: 600, height: 1100, appearance: appearance, to: dir.appendingPathComponent("settings-apps-\(suffix).png"))
