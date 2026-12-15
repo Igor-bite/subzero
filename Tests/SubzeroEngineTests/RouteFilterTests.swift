@@ -177,10 +177,12 @@ private final class HoldingProber: PathProbing {
 
 private final class FakeEnvironment: RouteEnvironment {
     private let routes: [IPAddress: String]
+    private let names: [IPAddress: String]
     private let network = Mutex(networkA)
 
-    init(routes: [IPAddress: String]) {
+    init(routes: [IPAddress: String], names: [IPAddress: String] = [:]) {
         self.routes = routes
+        self.names = names
     }
 
     func interfaces() -> [NetInterface] { [utun10, en0] }
@@ -188,7 +190,28 @@ private final class FakeEnvironment: RouteEnvironment {
     func networkKey() -> NetworkKey { network.withLock { $0 } }
     func setNetwork(_ key: NetworkKey) { network.withLock { $0 = key } }
     func resolve(_ host: String) async -> [IPAddress] { [referenceAddress] }
-    func reverseName(_ ip: IPAddress) async -> String? { nil }
+    func reverseName(_ ip: IPAddress) async -> String? { names[ip] }
+}
+
+/// Keeps the domain history in memory and counts the saves.
+private final class FakeDomainStore: DomainHistoryStoring {
+    private let state: Mutex<(history: DomainHistory, saves: Int)>
+
+    init(_ history: DomainHistory = DomainHistory()) {
+        state = Mutex((history, 0))
+    }
+
+    func load() -> DomainHistory { state.withLock { $0.history } }
+
+    func save(_ history: DomainHistory) throws {
+        state.withLock {
+            $0.history = history
+            $0.saves += 1
+        }
+    }
+
+    var saved: DomainHistory { state.withLock { $0.history } }
+    var saves: Int { state.withLock { $0.saves } }
 }
 
 // MARK: - Fixture
@@ -252,11 +275,12 @@ private final class Rig {
 
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
-        filter: FakeFilter = FakeFilter(), routes: [IPAddress: String] = [leakRemote: "en0"]
+        filter: FakeFilter = FakeFilter(), routes: [IPAddress: String] = [leakRemote: "en0"],
+        names: [IPAddress: String] = [:], domains: FakeDomainStore? = nil
     ) {
         processes = FakeProcesses(cursorProcesses)
         self.filter = filter
-        environment = FakeEnvironment(routes: routes)
+        environment = FakeEnvironment(routes: routes, names: names)
         self.flows = FakeFlows(flows)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-filter-\(UUID())")
         engine = GuardEngine(
@@ -264,7 +288,7 @@ private final class Rig {
             probe: FakeProbe(result: allowedIP), processes: processes, safari: nil, journal: nil, observesSystem: false,
             routes: RouteDependencies(
                 flows: self.flows, prober: prober, environment: environment,
-                labels: PathLabelStore(url: url.appendingPathComponent("labels.json")), filter: filter
+                labels: PathLabelStore(url: url.appendingPathComponent("labels.json")), filter: filter, domains: domains
             )
         )
         var config = GuardConfig()
@@ -901,4 +925,231 @@ func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
     rig.decided(newFlow(9001, to: otherRemote), .leak(auto: true), .allow)
     #expect(rig.killCount == 2)
     rig.engine.shutdown()
+}
+
+// MARK: - Domain history
+
+private let routerAddress = IPAddress("192.168.1.1")!
+private let printerAddress = IPAddress("192.168.1.20")!
+private let cdnRemote = IPAddress("151.101.1.1")!
+
+extension Rig {
+    func domains(_ app: UUID? = nil) -> [String: DomainRecord] {
+        engine.domainHistory.apps[app ?? cursor]?.domains ?? [:]
+    }
+}
+
+/// System, SNI and DNS names, from the scan (filled by the filter's host events) and from the filter's flows.
+@MainActor
+@Test func domainsRecordedFromScanAndFilter() async throws {
+    let rig = Rig(flows: [flow(9001, to: githubRemote)])
+    await rig.start()
+    #expect(rig.engine.domainHistory.isEmpty)
+
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "API.GitHub.com.", source: .sni)])
+    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    rig.decided(newFlow(9002, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+
+    let group = try #require(rig.engine.domainHistory.apps[rig.cursor])
+    #expect(group.name == "Cursor")
+    #expect(Set(group.domains.keys) == ["api.github.com", "mc.yandex.ru", "cdn.example.com"])
+    #expect(group.domains["api.github.com"]?.sources == [.sni])
+    #expect(group.domains["mc.yandex.ru"]?.sources == [.system])
+    #expect(group.domains["cdn.example.com"]?.sources == [.dns])
+    #expect(group.domains.values.allSatisfy { $0.connections == 1 && !$0.wentAround && !$0.local })
+    rig.engine.shutdown()
+}
+
+/// A remote connection without any name is not recorded; a local one is, by name or by address.
+@MainActor
+@Test func localConnectionsRecordedByNameOrAddress() async throws {
+    let rig = Rig(flows: [flow(9001, to: otherRemote), flow(9001, to: routerAddress, via: en0, port: 50_001)])
+    await rig.start()
+
+    rig.decided(newFlow(9001, to: printerAddress, host: "Printer.local", source: .dns), .local, .allow)
+    let domains = rig.domains()
+    #expect(Set(domains.keys) == ["192.168.1.1", "printer.local"])
+    #expect(domains["192.168.1.1"]?.local == true)
+    #expect(domains["192.168.1.1"]?.sources == [])
+    #expect(domains["printer.local"]?.local == true)
+    #expect(domains["printer.local"]?.sources == [.dns])
+    rig.engine.shutdown()
+}
+
+/// Only a reverse DNS name known: recorded under it, as a `.ptr` hint (the filter's or the monitor's own lookup).
+@MainActor
+@Test func reverseDNSOnlyConnectionsRecordedAsPTR() async throws {
+    let rig = Rig(
+        flows: [flow(9001, to: githubRemote), flow(9001, to: cdnRemote, port: 50_001)],
+        names: [cdnRemote: "edge-151-101-1-1.fastly.net."]
+    )
+    await rig.start()
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "lb-140-82-112-21.github.com", source: .ptr)])
+    await rig.tick()
+
+    let domains = rig.domains()
+    #expect(Set(domains.keys) == ["lb-140-82-112-21.github.com", "edge-151-101-1-1.fastly.net"])
+    #expect(domains.values.allSatisfy { $0.sources == [.ptr] && $0.isHint })
+    rig.engine.shutdown()
+}
+
+/// A connection with a domain is recorded under it alone, not under the address's reverse DNS name too.
+@MainActor
+@Test func domainPreferredOverPTR() async throws {
+    let rig = Rig(flows: [flow(9001, to: githubRemote)], names: [githubRemote: "lb-140-82-112-21.github.com"])
+    rig.engine.start()
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "github.com", source: .sni)])
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    await rig.tick()
+
+    #expect(Array(rig.domains().keys) == ["github.com"])
+    rig.decided(newFlow(9002, to: githubRemote, host: "api.github.com", source: .sni), .checking, .allow, via: "utun10")
+    await rig.tick()
+    #expect(Set(rig.domains().keys) == ["github.com", "api.github.com"])
+    rig.engine.shutdown()
+}
+
+/// Seen on every scan, a connection counts once; it counts again only after ten minutes out of sight.
+@MainActor
+@Test func connectionCountedOncePerWindow() async throws {
+    let named = newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system)
+    let rig = Rig(flows: [])
+    await rig.start()
+
+    rig.decided(named, .checking, .allow, via: "utun10")
+    rig.decided(named, .checking, .allow, via: "utun10")
+    await rig.tick()
+    rig.offset += 30
+    await rig.tick()
+    #expect(rig.domains()["mc.yandex.ru"]?.connections == 1)
+
+    // Another connection to it (another process, another port) is another one.
+    rig.decided(newFlow(9002, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    #expect(rig.domains()["mc.yandex.ru"]?.connections == 2)
+
+    rig.offset += 601
+    rig.decided(named, .checking, .allow, via: "utun10")
+    let record = try #require(rig.domains()["mc.yandex.ru"])
+    #expect(record.connections == 3)
+    #expect(record.lastSeen > record.firstSeen)
+    rig.engine.shutdown()
+}
+
+/// A leak or a drop marks the domain for good.
+@MainActor
+@Test func wentAroundMarkedForLeakAndDrop() async throws {
+    let rig = Rig(flows: [leakFlow(), flow(9001, to: githubRemote, port: 50_001)], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    rig.filter.onHostEvents?([
+        FilterHostEvent(pid: 9001, remote: leakRemote, remotePort: 443, host: "mc.yandex.ru", source: .sni),
+        FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "github.com", source: .sni),
+    ])
+    #expect(rig.status(9001, leakRemote)?.status == .leak(auto: true))
+    // Dropped by the filter, whatever the monitor makes of it now.
+    rig.decided(newFlow(9002, to: cdnRemote, host: "cdn.example.com", source: .dns), .leak(auto: true), .drop, via: "utun10")
+
+    let domains = rig.domains()
+    #expect(domains["mc.yandex.ru"]?.wentAround == true)
+    #expect(domains["cdn.example.com"]?.wentAround == true)
+    #expect(domains["github.com"]?.wentAround == false)
+
+    // The leak ends (the path is labelled «через VPN»): the mark stays.
+    let path = try #require(rig.status(9001, leakRemote)?.key)
+    rig.engine.label(path, as: .vpn)
+    #expect(rig.status(9001, leakRemote)?.status == .labeledVPN)
+    #expect(rig.domains()["mc.yandex.ru"]?.wentAround == true)
+    rig.engine.shutdown()
+}
+
+/// Turning the monitor off forgets its connections, not the history; on again, it adds to it.
+@MainActor
+@Test func historySurvivesMonitorOffAndOn() async throws {
+    let rig = Rig(flows: [])
+    await rig.start()
+    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    #expect(rig.domains().keys.contains("mc.yandex.ru"))
+
+    rig.engine.config.routeMonitor = false
+    #expect(rig.engine.appFlows.isEmpty)
+    #expect(rig.domains().keys.contains("mc.yandex.ru"))
+    // Nothing is recorded while it is off.
+    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    #expect(rig.domains()["cdn.example.com"] == nil)
+
+    rig.engine.config.routeMonitor = true
+    await rig.engine.checkNow()
+    await rig.engine.settleRoutes()
+    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    #expect(Set(rig.domains().keys) == ["mc.yandex.ru", "cdn.example.com"])
+    rig.engine.shutdown()
+}
+
+/// The saved history is there at launch, before anything runs, including groups of rules removed since.
+@MainActor
+@Test func historyLoadedAtLaunchAndClearedByHand() async throws {
+    let removed = UUID()
+    var saved = DomainHistory()
+    saved.record(
+        app: removed, name: "Telegram", entry: .init(name: "telegram.org", source: .sni, local: false),
+        newConnection: true, wentAround: false, at: Date(timeIntervalSince1970: 1_800_000_000)
+    )
+    let store = FakeDomainStore(saved)
+    let rig = Rig(flows: [], domains: store)
+    #expect(rig.engine.domainHistory == saved)
+
+    await rig.start()
+    let named = newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system)
+    rig.decided(named, .checking, .allow, via: "utun10")
+    #expect(Set(rig.engine.domainHistory.apps.keys) == [removed, rig.cursor])
+
+    // One app: gone from memory and from disk at once.
+    let saves = store.saves
+    rig.engine.clearDomainHistory(app: rig.cursor)
+    #expect(Set(rig.engine.domainHistory.apps.keys) == [removed])
+    #expect(store.saves == saves + 1)
+    #expect(store.saved == rig.engine.domainHistory)
+
+    // A connection still open is news again after the clear.
+    rig.decided(named, .checking, .allow, via: "utun10")
+    #expect(rig.domains()["mc.yandex.ru"]?.connections == 1)
+
+    rig.engine.clearDomainHistory(app: nil)
+    #expect(rig.engine.domainHistory.isEmpty)
+    #expect(store.saved.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// Saved at most once per 10 s while it changes, and once more on quit.
+@MainActor
+@Test func historySavedDebouncedAndOnQuit() async throws {
+    let store = FakeDomainStore()
+    let rig = Rig(flows: [], domains: store)
+    await rig.start()
+    rig.engine.routes.heartbeat()
+    #expect(store.saves == 0)
+
+    rig.decided(newFlow(9001, to: otherRemote, host: "mc.yandex.ru", source: .system), .checking, .allow, via: "utun10")
+    rig.engine.routes.heartbeat()
+    #expect(store.saves == 1)
+    #expect(store.saved == rig.engine.domainHistory)
+
+    rig.decided(newFlow(9001, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, via: "utun10")
+    rig.offset += 5
+    rig.engine.routes.heartbeat()
+    #expect(store.saves == 1)
+    rig.offset += 5
+    rig.engine.routes.heartbeat()
+    #expect(store.saves == 2)
+    #expect(store.saved == rig.engine.domainHistory)
+
+    // Nothing new: nothing written.
+    rig.offset += 20
+    rig.engine.routes.heartbeat()
+    #expect(store.saves == 2)
+
+    rig.decided(newFlow(9002, to: githubRemote, host: "github.com", source: .sni), .checking, .allow, via: "utun10")
+    rig.engine.shutdown()
+    #expect(store.saves == 3)
+    #expect(store.saved.apps[rig.cursor]?.domains.keys.contains("github.com") == true)
 }

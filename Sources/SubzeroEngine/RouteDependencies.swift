@@ -14,8 +14,15 @@ public protocol PathProbing: Sendable {
     func fingerprint(to target: IPAddress, depth: Int) async -> FingerprintState
 }
 
+/// Where the domain history is kept. `DomainHistoryStore` is the real one.
+public protocol DomainHistoryStoring: Sendable {
+    func load() -> DomainHistory
+    func save(_ history: DomainHistory) throws
+}
+
 extension SocketScanner: FlowSource {}
 extension HopProber: PathProbing {}
+extension DomainHistoryStore: DomainHistoryStoring {}
 
 /// What the route monitor asks of the system besides connections and probes.
 /// The synchronous calls make syscalls: the monitor runs them off the main actor.
@@ -113,25 +120,28 @@ public struct RouteDependencies: Sendable {
     public var labels: PathLabelStore?
     /// The content filter; `nil` when this build has no extension (connections come from libproc only).
     public var filter: (any FilterControlling)?
+    /// Where the domain history is kept; `nil` keeps it in memory only.
+    public var domains: (any DomainHistoryStoring)?
 
     public init(
         flows: any FlowSource, prober: any PathProbing, environment: any RouteEnvironment, labels: PathLabelStore?,
-        filter: (any FilterControlling)? = nil
+        filter: (any FilterControlling)? = nil, domains: (any DomainHistoryStoring)? = nil
     ) {
         self.flows = flows
         self.prober = prober
         self.environment = environment
         self.labels = labels
         self.filter = filter
+        self.domains = domains
     }
 
-    /// libproc sockets, ICMP probes, the system's tables and the default label file; the content
-    /// filter when the extension is embedded in the app.
+    /// libproc sockets, ICMP probes, the system's tables, the default label and domain history files;
+    /// the content filter when the extension is embedded in the app.
     @MainActor
     public static var system: RouteDependencies {
         RouteDependencies(
             flows: SocketScanner(), prober: HopProber(), environment: SystemRouteEnvironment(), labels: PathLabelStore(),
-            filter: FilterConfiguration.fromMainBundle().map { FilterLink(configuration: $0) }
+            filter: FilterConfiguration.fromMainBundle().map { FilterLink(configuration: $0) }, domains: DomainHistoryStore()
         )
     }
 }

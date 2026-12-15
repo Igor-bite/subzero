@@ -90,6 +90,9 @@ public final class GuardEngine {
     public var networkKey: NetworkKey? { routes.networkKey }
     /// The content filter's link; `.unavailable` when this build has no extension.
     public var filterState: FilterLinkState { routes.filterState }
+    /// Names each protected app connected to (per `AppRule.id`), kept until the user clears them.
+    /// Filled while the monitor is on; there even while it is off.
+    public var domainHistory: DomainHistory { routes.domainHistory }
 
     /// Called on the main actor for every `GuardEvent`.
     @ObservationIgnored
@@ -185,6 +188,7 @@ public final class GuardEngine {
         self.routes.inputs = { [weak self] in self?.routeInputs }
         self.routes.onOutcome = { [weak self] in self?.applyRouteOutcome($0) }
         self.routes.onNetworkChange = { [weak self] in self?.releaseRouteFreezes() }
+        self.routes.onSaveError = { [weak self] in self?.lastError = $0.localizedDescription }
     }
 
     // MARK: Lifecycle
@@ -232,6 +236,7 @@ public final class GuardEngine {
         guard started else { return }
         // The filter passes everything from now on; the last minute's drops are written first.
         routes.finishFilter()
+        routes.saveDomainHistory(force: true)
         let targets = currentTargets().keys
         started = false
         loopTask?.cancel()
@@ -573,6 +578,15 @@ public final class GuardEngine {
             config.routeAllowed.append(entry)
         }
         // The config change re-judges the connections and thaws apps that no longer leak.
+    }
+
+    /// Forgets the domains of one app, or of all of them when `app` is nil. Saved right away.
+    public func clearDomainHistory(app: UUID?) {
+        do {
+            try routes.clearDomainHistory(app: app)
+        } catch {
+            lastError = error.localizedDescription
+        }
     }
 
     // MARK: User actions: filter
