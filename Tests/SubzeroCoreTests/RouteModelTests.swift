@@ -38,20 +38,58 @@ struct RouteModelTests {
         #expect(bare.key == "tunnel:utun3")
     }
 
-    @Test func localAddresses() throws {
-        let local = ["192.168.1.5", "10.0.0.1", "172.16.0.1", "169.254.1.1", "127.0.0.1",
-                     "224.0.0.251", "fe80::1", "::1", "fd00::1"]
-        for text in local {
+    private func net(_ name: String, _ kind: InterfaceKind, _ networks: [String]) -> NetInterface {
+        NetInterface(name: name, kind: kind, addresses: [], networks: networks.compactMap { IPNetwork($0) })
+    }
+
+    @Test func alwaysLocalRangesNeedNoInterface() throws {
+        let tunnel = net("utun4", .tunnel, ["10.8.0.0/24"])
+        let physical = net("en0", .physical, ["192.168.1.0/24"])
+        for text in ["127.0.0.1", "127.9.9.9", "169.254.1.1", "224.0.0.251", "239.1.2.3", "::1", "fe80::1", "ff02::1"] {
             let ip = try #require(IPAddress(text))
-            #expect(RouteAddress.isLocal(ip, interfaceNetworks: []), "\(text)")
+            #expect(RouteAddress.isLocal(ip, via: nil), "\(text)")
+            #expect(RouteAddress.isLocal(ip, via: tunnel), "\(text) via tunnel")
+            #expect(RouteAddress.isLocal(ip, via: physical), "\(text) via physical")
         }
-        let custom = try #require(IPNetwork("100.64.0.0/10"))
-        let inside = try #require(IPAddress("100.64.3.4"))
-        #expect(RouteAddress.isLocal(inside, interfaceNetworks: [custom]))
-        #expect(!RouteAddress.isLocal(inside, interfaceNetworks: []))
+    }
+
+    @Test func privateRangesAloneAreNotLocal() throws {
+        let tunnel = net("utun4", .tunnel, [])
+        let physical = net("en0", .physical, [])
+        for text in ["192.168.1.5", "10.0.0.1", "172.16.0.1", "172.31.255.255", "fd00::1"] {
+            let ip = try #require(IPAddress(text))
+            #expect(!RouteAddress.isLocal(ip, via: nil), "\(text)")
+            #expect(!RouteAddress.isLocal(ip, via: tunnel), "\(text) via tunnel")
+            #expect(!RouteAddress.isLocal(ip, via: physical), "\(text) via physical")
+        }
+    }
+
+    @Test func attachedSubnetIsLocalOnlyOnPhysicalInterface() throws {
+        let physical = net("en0", .physical, ["192.168.1.0/24", "fd12::/64"])
+        let inside = try #require(IPAddress("192.168.1.77"))
+        let outside = try #require(IPAddress("192.168.2.77"))
+        let inside6 = try #require(IPAddress("fd12::5"))
+        #expect(RouteAddress.isLocal(inside, via: physical))
+        #expect(RouteAddress.isLocal(inside6, via: physical))
+        // Private, but behind the gateway: not on this link.
+        #expect(!RouteAddress.isLocal(outside, via: physical))
+        #expect(!RouteAddress.isLocal(inside, via: nil))
+        // A publicly routable subnet attached directly counts too.
+        let office = net("en7", .physical, ["85.10.0.0/24"])
+        #expect(RouteAddress.isLocal(try #require(IPAddress("85.10.0.99")), via: office))
+        // The tunnel's own subnet is not local: it is judged like any other connection.
+        let tunnel = net("utun4", .tunnel, ["10.8.0.0/24"])
+        #expect(!RouteAddress.isLocal(try #require(IPAddress("10.8.0.1")), via: tunnel))
+        let custom = net("utun5", .tunnel, ["100.64.0.0/10"])
+        #expect(!RouteAddress.isLocal(try #require(IPAddress("100.64.3.4")), via: custom))
+    }
+
+    @Test func publicAddressesAreNotLocal() throws {
+        let physical = net("en0", .physical, ["192.168.1.0/24"])
         for text in ["77.88.55.88", "198.18.0.5", "2a00:1450::1"] {
             let ip = try #require(IPAddress(text))
-            #expect(!RouteAddress.isLocal(ip, interfaceNetworks: []), "\(text)")
+            #expect(!RouteAddress.isLocal(ip, via: nil), "\(text)")
+            #expect(!RouteAddress.isLocal(ip, via: physical), "\(text)")
         }
     }
 

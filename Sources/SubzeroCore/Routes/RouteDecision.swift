@@ -67,7 +67,7 @@ public func routeStatus(
     flow: Flow, interface: NetInterface?, routeMatchesFlow: Bool, fingerprint: FingerprintState,
     appAllowed: [RouteAllowEntry], context: RouteContext
 ) -> RouteStatus {
-    if RouteAddress.isLocal(flow.remote, interfaceNetworks: interface?.networks ?? []) {
+    if RouteAddress.isLocal(flow.remote, via: interface) {
         return .local
     }
     if (appAllowed + context.allowed).contains(where: {

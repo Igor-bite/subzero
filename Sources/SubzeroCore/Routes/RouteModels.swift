@@ -107,15 +107,25 @@ public struct Flow: Codable, Hashable, Sendable {
 }
 
 public enum RouteAddress {
-    private static let localNetworks: [IPNetwork] = [
-        "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-        "169.254.0.0/16", "224.0.0.0/4",
-        "::1", "fe80::/10", "fc00::/7", "ff00::/8",
+    /// Addresses that never go beyond this Mac or its link, whatever the routing table says.
+    private static let alwaysLocalNetworks: [IPNetwork] = [
+        "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4",
+        "::1", "fe80::/10", "ff00::/8",
     ].compactMap { IPNetwork($0) }
 
-    /// True for traffic that never leaves the local network: loopback, private,
-    /// link-local, multicast, or a subnet attached to one of our interfaces.
-    public static func isLocal(_ ip: IPAddress, interfaceNetworks: [IPNetwork]) -> Bool {
-        localNetworks.contains { $0.contains(ip) } || interfaceNetworks.contains { $0.contains(ip) }
+    /// True for traffic that stays on this Mac or on the physical network it is directly attached to:
+    /// loopback, link-local and multicast (always), or an address inside a subnet attached to the
+    /// physical `interface` the connection goes through (on-link, no gateway).
+    ///
+    /// Private ranges (10/8, 172.16/12, 192.168/16, fc00::/7) are deliberately not enough. Such an
+    /// address can be routed through a VPN tunnel (a private network on the far side of the VPN, or the
+    /// tunnel's own subnet), where it has to be judged like any other connection. It can also sit behind
+    /// the gateway of a physical interface (the provider's network, CGNAT, another subnet), where
+    /// treating it as local would hide a leak around the VPN. Unknown interface: only the always-local
+    /// ranges count.
+    public static func isLocal(_ ip: IPAddress, via interface: NetInterface?) -> Bool {
+        if alwaysLocalNetworks.contains(where: { $0.contains(ip) }) { return true }
+        guard let interface, interface.kind == .physical else { return false }
+        return interface.networks.contains { $0.contains(ip) }
     }
 }

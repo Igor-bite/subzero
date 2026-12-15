@@ -46,12 +46,36 @@ import Testing
 
     // MARK: - Ordered checks
 
+    /// Private addresses are local only on the physical interface's own subnet; through a tunnel or
+    /// behind the gateway they are judged like any other connection.
+    @Test func privateAddressesAreJudgedUnlessOnLink() {
+        let ref = context()
+        let tunnelKnown = FingerprintState.known(tunnelPath)
+        let directKnown = FingerprintState.known(directPath)
+        // A private network reached through the VPN tunnel (OpenVPN pushing 192.168.x / 10.x).
+        for remote in ["192.168.1.5", "10.20.30.40", "172.16.9.9"] {
+            #expect(status(flow(to: remote), on: utun, fingerprint: tunnelKnown, context: ref) == .asReference, "\(remote)")
+        }
+        // The tunnel's own subnet is not local either.
+        #expect(status(flow(to: "10.8.0.1"), on: utun, fingerprint: tunnelKnown, context: ref) == .asReference)
+        // Private but behind the gateway on the physical interface: a leak around the VPN.
+        #expect(status(flow(to: "192.168.1.5"), on: en0, fingerprint: directKnown, context: ref) == .leak(auto: true))
+        #expect(status(flow(to: "10.20.30.40"), on: en0, fingerprint: directKnown, context: ref) == .leak(auto: true))
+        // On-link: the attached subnet of the physical interface.
+        #expect(status(flow(to: "192.168.88.5"), on: en0, fingerprint: directKnown, context: ref) == .local)
+        // Unknown interface: a private address is no longer local.
+        #expect(status(flow(to: "192.168.88.5"), on: nil, fingerprint: .unknown, context: ref) == .undetermined)
+    }
+
     @Test func localWins() {
         let everything = RouteAllowEntry(parsing: "0.0.0.0/0")!
         let ctx = context(
             referenceAllowed: false, allowed: [everything], proxyInterfaces: [en0.key: "Hiddify"])
         #expect(
-            status(flow(to: "192.168.1.5"), on: en0, routeMatchesFlow: false, fingerprint: .failed,
+            status(flow(to: "192.168.88.5"), on: en0, routeMatchesFlow: false, fingerprint: .failed,
+                appAllowed: [everything], context: ctx) == .local)
+        #expect(
+            status(flow(to: "169.254.1.1"), on: nil, routeMatchesFlow: false, fingerprint: .failed,
                 appAllowed: [everything], context: ctx) == .local)
         // A subnet attached to the interface is local even when publicly routable.
         let office = NetInterface(
