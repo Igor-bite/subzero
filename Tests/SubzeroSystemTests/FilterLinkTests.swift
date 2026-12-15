@@ -371,19 +371,25 @@ import Testing
     /// status check never sets off the next. Later ones are checked again.
     @Test func notificationRightAfterOwnCallIsIgnored() async throws {
         let system = FakeFilterSystem()
-        let link = try await connectedLink(system, quiet: .milliseconds(300))
+        let quiet = Duration.milliseconds(600)
+        let link = try await connectedLink(system, quiet: quiet)
+        // Past the echo of the save that turned the filter on.
+        try await Task.sleep(for: quiet + .milliseconds(100))
         system.configurationChanged()
         await link.configurationIdle()
-        #expect(system.statusReads == 0)
+        #expect(system.statusReads == 1)
+        // The check's own load posts it again: ignored.
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.statusReads == 1)
 
-        try await Task.sleep(for: .milliseconds(350))
+        // A change later on is checked again.
+        try await Task.sleep(for: quiet + .milliseconds(100))
+        system.saved = .disabled
         system.configurationChanged()
         await link.configurationIdle()
-        #expect(system.statusReads == 1)
-        // The check's own load.
-        system.configurationChanged()
-        await link.configurationIdle()
-        #expect(system.statusReads == 1)
+        #expect(system.statusReads == 2)
+        #expect(link.state == .disabledInSettings)
     }
 
     /// M2. Turned off by the user in System Settings: a launch leaves it off and says so; the user
