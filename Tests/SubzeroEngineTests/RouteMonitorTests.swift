@@ -291,6 +291,8 @@ private final class Rig {
     let flows: FakeFlows
     let environment: FakeEnvironment
     var events: [GuardEvent] = []
+    /// Seconds the monitor's clocks (wall and uptime) are ahead of the real ones.
+    var offset: TimeInterval = 0
 
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
@@ -319,6 +321,9 @@ private final class Rig {
         config.routeLeakAction = action
         engine.config = config
         engine.onEvent = { [unowned self] in self.events.append($0) }
+        engine.routes.clock = { [unowned self] in Date().addingTimeInterval(self.offset) }
+        let uptime = engine.routes.uptime
+        engine.routes.uptime = { [unowned self] in uptime() + self.offset }
     }
 
     var cursor: UUID { engine.config.apps[0].id }
@@ -1095,5 +1100,61 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     #expect(!cursor().isRouteFrozen)
     #expect(rig.engine.routeOverrides == [rig.cursor])
     #expect(rig.engine.journal.entries.map(\.event).last == .thawed(targets: ["Cursor"], manual: true, reason: .route))
+    rig.engine.shutdown()
+}
+
+// MARK: - Final review fixes
+
+/// P1. No gateway for a few seconds is the same network: nothing is reset.
+@MainActor
+@Test func gatewayLostForSecondsChangesNothing() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), action: .block)
+    await rig.start()
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    let reads = rig.environment.resolves
+
+    rig.environment.setNetwork(noNetwork)
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    rig.offset += 5
+    rig.engine.routes.networkMayHaveChanged()
+    await rig.tick()
+    #expect(rig.engine.networkKey == networkA)
+
+    await moveTo(networkA, rig)
+    #expect(rig.engine.networkKey == networkA)
+    #expect(rig.engine.routeFrozenRuleIDs == [rig.cursor])
+    #expect(rig.processes.stopped == [9001, 9002])
+    #expect(rig.routeEvents.count == 1)
+    // Rebuilt after the reported change, as before: one build, not one per "no gateway" read.
+    #expect(rig.environment.resolves == reads + IPProbe.ipv4Services.count)
+    #expect(rig.status(9001, leakRemote)?.status == .leak(auto: true))
+    rig.engine.shutdown()
+}
+
+/// P1. No gateway that lasts (a tunnel holding the default route, a link without one) becomes the
+/// network: the reference is built under it and connections are judged, not «checking» for ever.
+@MainActor
+@Test func lastingLossOfGatewayBecomesTheNetwork() async {
+    let rig = Rig(flows: [flow(9001, to: telegramRemote)])
+    await rig.start()
+    #expect(rig.status(9001, telegramRemote)?.status == .asReference)
+
+    await moveTo(noNetwork, rig)
+    #expect(rig.engine.networkKey == networkA)
+    #expect(rig.status(9001, telegramRemote)?.status == .checking)
+
+    // Thirty seconds on, the scans read the gateway again: still none.
+    rig.offset += 31
+    await rig.tick()
+    await rig.engine.settleRoutes()
+    #expect(rig.engine.networkKey == noNetwork)
+    #expect(rig.engine.knownPaths.contains { $0.id == tunnelReference && $0.isReference })
+    #expect(rig.status(9001, telegramRemote)?.status == .asReference)
+
+    // The gateway comes back: judged there after its check, as on any change.
+    await moveTo(networkA, rig)
+    #expect(rig.engine.networkKey == networkA)
+    #expect(rig.status(9001, telegramRemote)?.status == .asReference)
     rig.engine.shutdown()
 }

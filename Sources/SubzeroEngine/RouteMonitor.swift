@@ -190,6 +190,8 @@ final class RouteMonitor {
     static let scanInterval: TimeInterval = 1.9
     /// The gateway is read again this often even without a change notification (a routing table dump each time).
     static let networkKeyPeriod: TimeInterval = 30
+    /// "No gateway" read by the scans for this long is a network of its own, not a moment's drop.
+    static let noneNetworkAfter: TimeInterval = 30
     static let cachePeriod: TimeInterval = 600
     /// A failed probe is retried sooner than a good fingerprint expires.
     static let failedCachePeriod: TimeInterval = 60
@@ -250,6 +252,10 @@ final class RouteMonitor {
     /// The network a scan last read, and when the scans last read it: in between they reuse it.
     @ObservationIgnored private var lastReadKey: NetworkKey?
     @ObservationIgnored private var keyReadAt: Date?
+    /// `uptime` of the first scan in a row that read "no gateway" while another network is current.
+    @ObservationIgnored private var noneSince: TimeInterval?
+    /// "No gateway" became the network: its reference is built after the scan, not at the next IP check.
+    @ObservationIgnored private var referenceWanted = false
     @ObservationIgnored private var scan: Scan?
     @ObservationIgnored private var owners: [Int32: UUID] = [:]
     @ObservationIgnored private var runningClient: String?
@@ -408,6 +414,8 @@ final class RouteMonitor {
         lastScan = .distantPast
         lastReadKey = nil
         keyReadAt = nil
+        noneSince = nil
+        referenceWanted = false
         scan = nil
         owners = [:]
         runningClient = nil
@@ -591,6 +599,10 @@ final class RouteMonitor {
         runningClient = client
         for interface in result.interfaces { interfaceNames[interface.key] = interface.name }
         evaluate()
+        if referenceWanted {
+            referenceWanted = false
+            checkCompleted()
+        }
     }
 
     private func finishReference(_ key: NetworkKey, _ probes: [ReferenceProbe], sequence number: Int, generation: Int) {
@@ -651,11 +663,22 @@ final class RouteMonitor {
 
     /// Takes the network a background read saw. A different network than the current one
     /// resets everything tied to it (reference, fingerprints) and tells the engine.
-    /// No gateway (a Wi-Fi drop, a wake) is not a network of its own: the last one stays, and the
-    /// next gateway is compared with it, so A → none → A changes nothing.
+    /// No gateway for a moment (a Wi-Fi drop, a wake) is not a network of its own: the last one
+    /// stays, and the next gateway is compared with it, so A → none → A changes nothing. Read by
+    /// the scans for 30 s (a tunnel holding the default route, a link without a gateway) it is:
+    /// adopted as a change, and its reference is built if the IP is allowed.
     /// Returns false for a read older than the one that set the current network.
     private func adopt(_ key: NetworkKey, sequence number: Int) -> Bool {
-        if key.isNone, networkKey != nil { return true }
+        if key.isNone, let current = networkKey, !current.isNone {
+            let now = uptime()
+            guard let since = noneSince else {
+                noneSince = now
+                return true
+            }
+            guard now - since >= Self.noneNetworkAfter else { return true }
+        } else if !key.isNone {
+            noneSince = nil
+        }
         if let current = networkKey, current.id == key.id {
             adoptedSequence = max(adoptedSequence, number)
             return true
@@ -665,6 +688,8 @@ final class RouteMonitor {
         let changed = networkKey.map { !$0.isNone } ?? false
         networkKey = key
         adoptedSequence = number
+        noneSince = nil
+        if changed, key.isNone { referenceWanted = true }
         if changed {
             references = []
             referenceAt = nil
