@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 
 /// Pages of the settings window, in sidebar order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case apps, allow, behavior, routes, journal, stats, photos, updates
+    case apps, allow, ipCheck, behavior, routes, journal, stats, photos, updates
 
     var id: Self { self }
 
@@ -16,6 +16,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .apps: "Программы"
         case .allow: "Разрешено"
+        case .ipCheck: "Проверка IP"
         case .behavior: "Поведение"
         case .routes: "Маршруты"
         case .journal: "Журнал"
@@ -29,6 +30,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .apps: "square.stack.3d.up.fill"
         case .allow: "globe.europe.africa.fill"
+        case .ipCheck: "checklist"
         case .behavior: "slider.horizontal.3"
         case .routes: "point.3.connected.trianglepath.dotted"
         case .journal: "list.bullet.rectangle.fill"
@@ -42,6 +44,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .apps: .blue
         case .allow: .teal
+        case .ipCheck: .cyan
         case .behavior: .gray
         case .routes: .indigo
         case .journal: .orange
@@ -123,6 +126,7 @@ struct SettingsView: View {
         switch page {
         case .apps: AppsTab(engine: engine)
         case .allow: AllowTab(engine: engine)
+        case .ipCheck: IPCheckTab(engine: engine)
         case .behavior: BehaviorTab(engine: engine)
         case .routes: RoutesTab(engine: engine)
         case .journal: JournalTab(engine: engine)
@@ -520,11 +524,11 @@ struct AllowTab: View {
 
     private var networkIsValid: Bool { IPNetwork(newNetwork) != nil }
 
-    /// Current external addresses (IPv4, and IPv6 if checked), as agreed by the services.
+    /// Current external addresses (IPv4, and IPv6 if checked): the agreed one, or the one most services named.
     private var currentAddresses: [IPAddress] {
         guard let snap = engine.snapshot else { return [] }
-        var result = [snap.ipv4.agreedIP]
-        if engine.config.checkIPv6 { result.append(snap.ipv6.agreedIP) }
+        var result = [snap.ipv4.primaryIP]
+        if engine.config.checkIPv6 { result.append(snap.ipv6.primaryIP) }
         return result.compactMap { $0 }
     }
 

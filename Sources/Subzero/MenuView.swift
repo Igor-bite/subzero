@@ -432,6 +432,13 @@ private struct NetworkCard: View {
                 if engine.config.checkIPv6 {
                     ipRow(label: "IPv6", consensus: snap.ipv6, snap: snap, total: IPProbe.ipv6Services.count)
                 }
+                if engine.ipWarning != nil {
+                    Label(IPCheckTexts.menuWarning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Palette.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("Подробно — в настройках, «Проверка IP»")
+                }
                 if engine.config.policySettings.needsDNS {
                     dnsRow(snap)
                 }
@@ -469,13 +476,19 @@ private struct NetworkCard: View {
                     .foregroundStyle(.tertiary)
                     .help("Столько сервисов назвали этот адрес")
             case .disagreement:
-                StatusDot(color: Palette.danger)
+                let allowed = consensus.addresses.allSatisfy { isAllowed($0, snap) }
+                let color = allowed ? Palette.warning : Palette.danger
+                StatusDot(color: color)
                 rowLabel(label)
                 Text("разные: \(consensus.addresses.map(\.description).joined(separator: ", "))")
-                    .foregroundStyle(Palette.danger)
+                    .foregroundStyle(color)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .textSelection(.enabled)
                 Spacer(minLength: 0)
+                if allowed {
+                    Badge(text: "разные", color: Palette.warning, symbol: "exclamationmark.triangle.fill")
+                }
             }
         }
         .font(.callout)

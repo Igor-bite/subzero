@@ -124,7 +124,8 @@ struct StatsTab: View {
                     } header: {
                         header("Страны внешнего IP", "globe.europe.africa.fill", .blue)
                     } footer: {
-                        note("Смен IP за период: \(stats.ipChanges). Предупреждений об утечке DNS: \(stats.dnsWarnings).")
+                        note("Смен IP за период: \(stats.ipChanges). Предупреждений об утечке DNS: \(stats.dnsWarnings)."
+                            + (stats.ipWarnings > 0 ? " Сервисы видели разные разрешённые IP: \(stats.ipWarnings)." : ""))
                     }
                 }
 

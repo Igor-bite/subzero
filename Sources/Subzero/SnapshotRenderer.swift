@@ -236,6 +236,25 @@ enum SnapshotRenderer {
             engine.debugApply(snapshot: nil, verdict: nil, appStates: [cursor: .running, chrome: .running, claude: .notRunning])
             scenarios.append(("menu-checking", engine))
         }
+        // IP check services name different addresses: all allowed (a warning), then one foreign (a block).
+        let de = IPAddress("185.20.20.20")!
+        func splitSnapshot(_ other: IPAddress, country: String) -> NetworkSnapshot {
+            NetworkSnapshot(
+                ipv4: .disagreement([nl: 3, other: 1]), ipv6: .none, countries: [nl: "NL", other: country],
+                services: [
+                    ServiceAnswer(service: "api.ipify.org", family: .v4, ip: nl, duration: 0.084),
+                    ServiceAnswer(service: "ipv4.icanhazip.com", family: .v4, ip: other, duration: 0.231),
+                    ServiceAnswer(service: "v4.ident.me", family: .v4, ip: nl, duration: 0.156),
+                    ServiceAnswer(service: "checkip.amazonaws.com", family: .v4, ip: nl, duration: 0.402),
+                ]
+            )
+        }
+        let splitAllowed = makeEngine()
+        splitAllowed.0.debugApply(
+            snapshot: splitSnapshot(de, country: "DE"), verdict: .allowed(nl),
+            appStates: [splitAllowed.cursor: .running, splitAllowed.chrome: .running, splitAllowed.claude: .notRunning]
+        )
+        scenarios.append(("menu-ipsplit", splitAllowed.0))
 
         let appearances: [(String, NSAppearance)] = [
             ("light", NSAppearance(named: .aqua)!),
@@ -275,6 +294,21 @@ enum SnapshotRenderer {
                  to: dir.appendingPathComponent("settings-updates-dark.png"))
             save(UpdatesPage(updates: makeUpdates(state: .upToDate)), width: 600, height: 400, appearance: dark,
                  to: dir.appendingPathComponent("settings-updates-uptodate-dark.png"))
+        }
+
+        // «Проверка IP»: an allowed disagreement (warning), then a foreign address among the answers (block).
+        for (suffix, appearance) in appearances {
+            save(IPCheckTab(engine: splitAllowed.0), width: 600, height: 720, appearance: appearance,
+                 to: dir.appendingPathComponent("settings-ipcheck-\(suffix).png"))
+        }
+        do {
+            var snap = splitSnapshot(ru, country: "RU")
+            snap.services[3] = ServiceAnswer(service: "checkip.amazonaws.com", family: .v4, ip: nil, failure: .timeout, duration: 6.0)
+            snap.ipv4 = .disagreement([nl: 2, ru: 1])
+            let blocked = makeEngine()
+            blocked.0.debugApply(snapshot: snap, verdict: .blocked(.servicesDisagree([ru, nl])), frozenRuleIDs: [blocked.cursor])
+            save(IPCheckTab(engine: blocked.0), width: 600, height: 760, appearance: appearances[1].1,
+                 to: dir.appendingPathComponent("settings-ipcheck-blocked-dark.png"))
         }
 
         // Current IP not yet in the allowed list, so "Добавить текущий" shows up.
@@ -372,7 +406,8 @@ enum SnapshotRenderer {
         return summary
     }
 
-    /// A week of plausible history: daily runs, blocks with freezes, a kill, a DNS warning, a pause, sleep.
+    /// A week of plausible history: daily runs, blocks with freezes, a kill, a DNS warning, services naming
+    /// different allowed IPs, a pause, sleep.
     private static func sampleJournal(today: Date, now: Date) -> [JournalEntry] {
         var entries: [JournalEntry] = []
         func add(_ at: Date, _ event: JournalEvent) {
@@ -415,6 +450,7 @@ enum SnapshotRenderer {
                 }
             }
             if back == 3 { add(t(11), .dnsWarning(resolver: "77.88.8.8", country: "RU")) }
+            if back == 0 { add(t(11.5), .servicesDisagreed(ips: ["185.10.10.10", "185.20.20.20"], countries: ["NL", "DE"])) }
             if back == 1 {
                 add(t(10), .frozen(targets: ["Telegram"], manual: true))
                 add(t(10.7), .thawed(targets: ["Telegram"], manual: true))
