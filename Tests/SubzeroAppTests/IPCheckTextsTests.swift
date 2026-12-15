@@ -86,6 +86,22 @@ struct IPCheckTextsTests {
         #expect(Set(rows.map(\.id)).count == rows.count)
     }
 
+    @Test func tieMarksNoAddressAsOdd() {
+        let snap = NetworkSnapshot(
+            ipv4: .disagreement([nl: 1, de: 1]), ipv6: .disagreement([v6: 2, IPAddress("2a02:6b8::2")!: 1]),
+            countries: [nl: "NL", de: "DE", v6: "NL"],
+            services: [answer("api.ipify.org", nl), answer("v4.ident.me", de), answer("checkip.amazonaws.com", nil, failure: .timeout)]
+        )
+        let rows = IPCheckTexts.rows(snap, rules: rulesNLDE)
+        #expect(rows.map(\.differs) == [false, false, false])
+        #expect(IPCheckTexts.tieNotes(snap, checkIPv6: true) == ["IPv4: голоса разделились — большинства нет."])
+        let agreed = NetworkSnapshot(ipv4: .agreed(nl, votes: 2), ipv6: .none, countries: [nl: "NL"])
+        #expect(IPCheckTexts.tieNotes(agreed, checkIPv6: true).isEmpty)
+        let tie6 = NetworkSnapshot(ipv4: .agreed(nl, votes: 2), ipv6: .disagreement([v6: 1, IPAddress("2a02:6b8::2")!: 1]), countries: [:])
+        #expect(IPCheckTexts.tieNotes(tie6, checkIPv6: true) == ["IPv6: голоса разделились — большинства нет."])
+        #expect(IPCheckTexts.tieNotes(tie6, checkIPv6: false).isEmpty)
+    }
+
     @Test func verdictInWords() {
         #expect(IPCheckTexts.verdict(nil, countries: [:]) == "Проверки ещё не было.")
         #expect(IPCheckTexts.verdict(.allowed(nl), countries: [nl: "NL"]) == "IP 185.10.10.10 (NL) разрешён — программы работают.")
@@ -120,13 +136,14 @@ struct IPCheckTextsTests {
     @Test func dnsLine() {
         let resolver = IPAddress("77.88.8.8")!
         let leak = DNSFinding(leak: DNSLeak(resolver: resolver, country: "RU"), action: .warn)
-        #expect(IPCheckTexts.dnsStatus(checked: false, resolver: nil, finding: nil) == "не проверяется")
-        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: nil, finding: nil) == "резолвер не определён")
-        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, finding: nil) == "в порядке")
-        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, finding: leak) == "утечка: только предупреждение")
-        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, finding: DNSFinding(leak: leak.leak, action: .block))
+        #expect(IPCheckTexts.dnsStatus(checked: false, resolver: nil, country: nil, finding: nil) == "не проверяется")
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: nil, country: nil, finding: nil) == "резолвер не определён")
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, country: nil, finding: nil) == "страна резолвера не определена")
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, country: "NL", finding: nil) == "в порядке")
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, country: "RU", finding: leak) == "утечка: только предупреждение")
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, country: "RU", finding: DNSFinding(leak: leak.leak, action: .block))
             == "утечка: программы заморожены")
-        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, finding: DNSFinding(leak: leak.leak, action: .kill))
+        #expect(IPCheckTexts.dnsStatus(checked: true, resolver: resolver, country: "RU", finding: DNSFinding(leak: leak.leak, action: .kill))
             == "утечка: программы закрыты")
     }
 

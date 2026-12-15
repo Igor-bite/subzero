@@ -289,7 +289,7 @@ extension GuardEngine {
         case .country:
             return currentCountry.map { "\(CountryInfo.flag($0)) \($0)" }
         case .ip:
-            return snapshot?.primaryIP?.description
+            return currentIP?.description
         }
     }
 

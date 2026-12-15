@@ -18,6 +18,9 @@ struct IPCheckTab: View {
             }
 
             Section {
+                ForEach(snapshot.map { IPCheckTexts.tieNotes($0, checkIPv6: engine.config.checkIPv6) } ?? [], id: \.self) { note in
+                    Label(note, systemImage: "equal.circle").foregroundStyle(Palette.warning)
+                }
                 if rows.isEmpty {
                     Text(snapshot == nil ? "Проверки ещё не было." : "Ответов сервисов нет.")
                         .foregroundStyle(.secondary)
@@ -26,9 +29,10 @@ struct IPCheckTab: View {
             } header: {
                 Label { Text("Сервисы") } icon: { IconTile(symbol: "server.rack", color: .indigo) }
             } footer: {
-                Text("Нужно, чтобы \(engine.config.minAgree) из \(IPProbe.ipv4Services.count) сервисов IPv4 назвали адрес (настраивается в «Поведении»). "
-                    + "Если сервисы называют разные адреса и все они разрешены, программы работают, а Subzero предупреждает; "
-                    + "если хоть один не разрешён — блокировка. Для IPv6 так же.")
+                Text("IPv4: нужно \(engine.config.minAgree) из \(IPProbe.ipv4Services.count) ответов (настраивается в «Поведении»). "
+                    + "Если сервисы называют разные адреса, считаются все ответы вместе, и разрешён должен быть каждый названный адрес: "
+                    + "тогда программы работают, а Subzero предупреждает; хоть один не разрешён или страна неизвестна — блокировка. "
+                    + "IPv6: то же правило для разных адресов, но число ответов не учитывается — хватает одного.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -44,13 +48,19 @@ struct IPCheckTab: View {
         .formStyle(.grouped)
     }
 
+    /// The verdict with the address shown as current (it stays put while services keep disagreeing).
+    private var shownVerdict: Verdict? {
+        if case .allowed(let ip?) = engine.verdict { return .allowed(engine.currentIP ?? ip) }
+        return engine.verdict
+    }
+
     @ViewBuilder
     private func summary(_ snapshot: NetworkSnapshot?) -> some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(engine.lastCheck.map { "Проверено в \($0.formatted(date: .omitted, time: .standard))" } ?? "Ещё не проверялось")
                     .font(.caption).foregroundStyle(.secondary)
-                Text(IPCheckTexts.verdict(engine.verdict, countries: snapshot?.countries ?? [:]))
+                Text(IPCheckTexts.verdict(shownVerdict, countries: snapshot?.countries ?? [:]))
                     .foregroundStyle(engine.verdict?.isAllowed == false ? Palette.danger : .primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
@@ -92,13 +102,13 @@ struct IPCheckTab: View {
         let resolver = snapshot?.dnsResolver
         let finding = engine.dnsFinding
         let country = resolver.flatMap { snapshot?.countries[$0] }
-        let color: Color = !checked || resolver == nil ? .gray : finding == nil ? Palette.running
+        let color: Color = !checked || resolver == nil || (finding == nil && country == nil) ? .gray : finding == nil ? Palette.running
             : finding?.action.stops == true ? Palette.danger : Palette.warning
         return HStack(spacing: 10) {
             StatusDot(color: color)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Резолвер DNS")
-                Text(IPCheckTexts.dnsStatus(checked: checked, resolver: resolver, finding: finding))
+                Text(IPCheckTexts.dnsStatus(checked: checked, resolver: resolver, country: country, finding: finding))
                     .font(.caption).foregroundStyle(color == .gray ? .secondary : color)
             }
             Spacer()

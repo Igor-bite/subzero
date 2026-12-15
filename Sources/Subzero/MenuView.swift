@@ -396,7 +396,7 @@ private struct SetupHints: View {
             Card(tint: .blue) {
                 Label("Нет разрешённых стран — любой IP считается чужим.", systemImage: "globe")
                     .font(.callout)
-                if let snap = engine.snapshot, let ip = snap.primaryIP, let code = snap.countries[ip] {
+                if let code = engine.currentCountry {
                     Button("Разрешить \(CountryInfo.label(code))") { engine.allowCountry(code) }
                         .buttonStyle(PillButtonStyle(color: .blue))
                 }

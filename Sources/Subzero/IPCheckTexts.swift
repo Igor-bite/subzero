@@ -73,7 +73,8 @@ extension IPCheckTexts {
             let consensus = answer.family == .v4 ? snapshot.ipv4 : snapshot.ipv6
             let country = answer.ip.flatMap { snapshot.countries[$0] }
             var differs = false
-            if let ip = answer.ip, case .disagreement = consensus { differs = ip != consensus.primaryIP }
+            // On a tie there is no majority to differ from.
+            if let ip = answer.ip, case .disagreement = consensus, !consensus.isTie { differs = ip != consensus.primaryIP }
             return ServiceRow(
                 id: "\(index) \(answer.service)",
                 service: answer.service,
@@ -86,6 +87,14 @@ extension IPCheckTexts {
                 duration: milliseconds(answer.duration)
             )
         }
+    }
+
+    /// «IPv4: голоса разделились — большинства нет.» for each family whose services split evenly.
+    static func tieNotes(_ snapshot: NetworkSnapshot, checkIPv6: Bool) -> [String] {
+        var notes: [String] = []
+        if snapshot.ipv4.isTie { notes.append("IPv4: голоса разделились — большинства нет.") }
+        if checkIPv6, snapshot.ipv6.isTie { notes.append("IPv6: голоса разделились — большинства нет.") }
+        return notes
     }
 
     /// The verdict in words.
@@ -118,11 +127,11 @@ extension IPCheckTexts {
     }
 
     /// What the DNS check found, for the resolver row.
-    static func dnsStatus(checked: Bool, resolver: IPAddress?, finding: DNSFinding?) -> String {
+    static func dnsStatus(checked: Bool, resolver: IPAddress?, country: String?, finding: DNSFinding?) -> String {
         guard checked else { return "не проверяется" }
         guard resolver != nil else { return "резолвер не определён" }
         switch finding?.action {
-        case nil, .off: return "в порядке"
+        case nil, .off: return country == nil ? "страна резолвера не определена" : "в порядке"
         case .warn: return "утечка: только предупреждение"
         case .block: return "утечка: программы заморожены"
         case .kill: return "утечка: программы закрыты"

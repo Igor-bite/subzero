@@ -517,19 +517,15 @@ struct AllowTab: View {
     @State private var newNetwork = ""
     @State private var countryToAdd = ""
 
-    private var currentCountry: String? {
-        guard let snap = engine.snapshot, let ip = snap.primaryIP else { return nil }
-        return snap.countries[ip]
-    }
+    private var currentCountry: String? { engine.currentCountry }
 
     private var networkIsValid: Bool { IPNetwork(newNetwork) != nil }
 
-    /// Current external addresses (IPv4, and IPv6 if checked): the agreed one, or the one most services named.
+    /// Current external addresses (IPv4, and IPv6 if checked): every address the services named, so a
+    /// network that covers only a minority address is still marked «вы здесь».
     private var currentAddresses: [IPAddress] {
         guard let snap = engine.snapshot else { return [] }
-        var result = [snap.ipv4.primaryIP]
-        if engine.config.checkIPv6 { result.append(snap.ipv6.primaryIP) }
-        return result.compactMap { $0 }
+        return snap.ipv4.addresses + (engine.config.checkIPv6 ? snap.ipv6.addresses : [])
     }
 
     private func isCovered(_ ip: IPAddress) -> Bool {
