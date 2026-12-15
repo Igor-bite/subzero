@@ -60,6 +60,12 @@ public enum Consensus: Equatable, Sendable {
         }
     }
 
+    /// Services disagree and no single address has the most votes.
+    public var isTie: Bool {
+        guard case .disagreement(let votes) = self, let most = votes.values.max() else { return false }
+        return votes.values.filter { $0 == most }.count > 1
+    }
+
     /// The agreed address, or the one most services named (a tie goes to the first in sorted order).
     public var primaryIP: IPAddress? {
         switch self {
@@ -135,6 +141,13 @@ public struct NetworkSnapshot: Equatable, Sendable {
 
     /// Main external address: IPv4, else IPv6; when services disagree, the address most of them named.
     public var primaryIP: IPAddress? { ipv4.primaryIP ?? ipv6.primaryIP }
+
+    /// Countries the services see as the exit: of every address named in the main family (IPv4, else IPv6).
+    /// One country when services agree; when they disagree, each address's.
+    public var exitCountries: Set<String> {
+        let family = ipv4 != .none ? ipv4 : ipv6
+        return Set(family.addresses.compactMap { countries[$0]?.uppercased() })
+    }
 }
 
 /// Services named different addresses, and every one of them is allowed: a warning, not a block.
@@ -234,12 +247,12 @@ public struct DNSFinding: Equatable, Sendable {
 
 /// Applies the DNS settings to the observed resolver.
 ///
-/// - A resolver in the exit IP's country is never a leak.
+/// - A resolver in the exit IP's country is never a leak (when services disagree, the country of any address named).
 /// - A country with an explicit rule uses that rule, even if the country is allowed.
 /// - Otherwise a resolver outside the allowed countries/networks gets the default action.
 public func dnsFinding(in snapshot: NetworkSnapshot, rules: AllowRules, settings: PolicySettings) -> DNSFinding? {
     guard let resolver = snapshot.dnsResolver, let country = snapshot.countries[resolver]?.uppercased() else { return nil }
-    if let exit = snapshot.primaryIP, snapshot.countries[exit]?.uppercased() == country { return nil }
+    if snapshot.exitCountries.contains(country) { return nil }
     let leak = DNSLeak(resolver: resolver, country: country)
     if let explicit = settings.dnsCountries[country] {
         return explicit == .off ? nil : DNSFinding(leak: leak, action: explicit)
@@ -254,7 +267,7 @@ public func dnsFinding(in snapshot: NetworkSnapshot, rules: AllowRules, settings
 public func dnsLeak(in snapshot: NetworkSnapshot, rules: AllowRules) -> DNSLeak? {
     guard let resolver = snapshot.dnsResolver, let country = snapshot.countries[resolver] else { return nil }
     if rules.allows(resolver, country: country) { return nil }
-    if let exit = snapshot.primaryIP, snapshot.countries[exit] == country { return nil }
+    if snapshot.exitCountries.contains(country.uppercased()) { return nil }
     return DNSLeak(resolver: resolver, country: country)
 }
 

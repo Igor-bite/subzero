@@ -44,6 +44,9 @@ public final class GuardEngine {
     }
 
     public private(set) var snapshot: NetworkSnapshot?
+    /// The external address shown as current. The snapshot's main address, except while services disagree:
+    /// then the previous one stays as long as some service still names it (no flip-flop between checks).
+    public private(set) var currentIP: IPAddress?
     public private(set) var verdict: Verdict?
     public private(set) var lastCheck: Date?
     public private(set) var isChecking = false
@@ -133,8 +136,8 @@ public final class GuardEngine {
     private var sleeping = false
     @ObservationIgnored private var announcedBlock = false
     @ObservationIgnored private var notifiedDNSResolver: IPAddress?
-    /// Addresses of the last allowed disagreement reported.
-    @ObservationIgnored private var notifiedDisagreement: [IPAddress]?
+    /// Sets of addresses already warned about on this network (cleared on a network change and on wake).
+    @ObservationIgnored private var warnedDisagreements: [Set<IPAddress>] = []
     @ObservationIgnored private var activeChecks = 0
     @ObservationIgnored private var started = false
     /// Last status written to the journal.
@@ -334,7 +337,7 @@ public final class GuardEngine {
 
     /// Country of the current external IP, if known.
     public var currentCountry: String? {
-        guard let snapshot, let ip = snapshot.primaryIP else { return nil }
+        guard let snapshot, let ip = currentIP else { return nil }
         return snapshot.countries[ip]
     }
 
@@ -762,7 +765,8 @@ public final class GuardEngine {
         snapshot = snap
         lastCheck = Date()
         networkChangePending = false
-        if started, let ip = snap.primaryIP, ip != journalIP {
+        updateCurrentIP(snap)
+        if started, let ip = currentIP, ip != journalIP {
             journalIP = ip
             journal.record(.ipChanged(ip: ip.description, country: snap.countries[ip]))
         }
@@ -786,13 +790,19 @@ public final class GuardEngine {
         emit(.dnsWarning(leak))
     }
 
+    private func updateCurrentIP(_ snap: NetworkSnapshot) {
+        let disagree = if case .disagreement = snap.ipv4 { true } else if case .disagreement = snap.ipv6 { true } else { false }
+        if disagree, let current = currentIP, (snap.ipv4.addresses + snap.ipv6.addresses).contains(current) { return }
+        if currentIP != snap.primaryIP { currentIP = snap.primaryIP }
+    }
+
+    /// Once per set of addresses on this network: a set inside one already shown is not news,
+    /// and the memory outlives a moment of agreement (a floating exit pool would warn on every swing).
     private func reportIPWarningIfNeeded() {
-        guard let warning = ipWarning else {
-            notifiedDisagreement = nil
-            return
-        }
-        guard notifiedDisagreement != warning.addresses else { return }
-        notifiedDisagreement = warning.addresses
+        guard let warning = ipWarning else { return }
+        let set = Set(warning.addresses)
+        guard !warnedDisagreements.contains(where: { set.isSubset(of: $0) }) else { return }
+        warnedDisagreements.append(set)
         if started {
             journal.record(.servicesDisagreed(
                 ips: warning.addresses.map(\.description), countries: warning.addresses.map { warning.countries[$0] }
@@ -807,8 +817,15 @@ public final class GuardEngine {
 
     // MARK: Events
 
+    /// Tests: what a network change notification does.
+    func simulateNetworkChange() { networkChanged() }
+
+    /// Tests: what waking from sleep does.
+    func simulateWake() { didWake() }
+
     private func networkChanged() {
         guard started else { return }
+        warnedDisagreements = []
         routes.networkMayHaveChanged()
         if config.freezeOnNetworkChange {
             networkChangePending = true
@@ -824,6 +841,7 @@ public final class GuardEngine {
 
     private func didWake() {
         sleeping = false
+        warnedDisagreements = []
         networkChangePending = true
         routes.networkMayHaveChanged()
         tick()
@@ -940,7 +958,7 @@ public final class GuardEngine {
 
         if action == .resume, announcedBlock {
             announcedBlock = false
-            let ip: IPAddress? = if case .allowed(let ip) = verdict { ip } else { nil }
+            let ip: IPAddress? = if case .allowed(let ip) = verdict { currentIP ?? ip } else { nil }
             emit(.resumed(ip: ip, country: ip.flatMap { snapshot?.countries[$0] }))
         }
         announceIfNeeded()
@@ -1212,6 +1230,7 @@ public final class GuardEngine {
         self.siteOverrides = siteOverrides
         self.safariReport = safariReport
         self.snapshot = snapshot
+        self.currentIP = snapshot?.primaryIP
         self.verdict = verdict
         self.lastCheck = Date()
         self.networkChangePending = false

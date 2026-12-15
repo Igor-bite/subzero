@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 import Testing
 import SubzeroCore
-import SubzeroEngine
+@testable import SubzeroEngine
 import SubzeroSystem
 
 // The engine runs against fakes: no network, no real signals.
@@ -334,8 +334,15 @@ private func journalWarnings(_ engine: GuardEngine) -> [JournalEvent] {
     engine.shutdown()
 }
 
+private let thirdIP = IPAddress("185.20.20.21")!
+private let agreedNL = NetworkSnapshot(ipv4: .agreed(nlIP, votes: 3), ipv6: .none, countries: [nlIP: "NL"])
+
+private func split3(_ votes: [IPAddress: Int]) -> NetworkSnapshot {
+    NetworkSnapshot(ipv4: .disagreement(votes), ipv6: .none, countries: [nlIP: "NL", deIP: "DE", thirdIP: "DE"])
+}
+
 @MainActor
-@Test func newSetOfAddressesWarnsAgain() async {
+@Test func sameSetAfterAgreementDoesNotWarnAgain() async {
     let probe = SwitchableProbe(split([nlIP: 1, deIP: 2]))
     let engine = makeSplitEngine(probe, processes: FakeProcesses(cursorProcesses))
     var events: [GuardEvent] = []
@@ -343,23 +350,86 @@ private func journalWarnings(_ engine: GuardEngine) -> [JournalEvent] {
 
     engine.start()
     await engine.checkNow()
-    probe.set(split([nlIP: 2, deIP: 1]))   // same addresses, other votes: the same warning
+    probe.set(split([nlIP: 2, deIP: 1]))   // same addresses, other votes
     await engine.checkNow()
-    #expect(warnings(events).count == 1)
-
-    let other = IPAddress("185.20.20.21")!
-    probe.set(NetworkSnapshot(ipv4: .disagreement([nlIP: 2, other: 1]), ipv6: .none, countries: [nlIP: "NL", other: "DE"]))
-    await engine.checkNow()
-    #expect(warnings(events).map(\.addresses) == [[nlIP, deIP], [nlIP, other]])
-
-    // Services agree: the warning is gone, and the first set warns again when it comes back.
-    probe.set(NetworkSnapshot(ipv4: .agreed(nlIP, votes: 3), ipv6: .none, countries: [nlIP: "NL"]))
+    probe.set(agreedNL)
     await engine.checkNow()
     #expect(engine.ipWarning == nil)
     probe.set(split([nlIP: 1, deIP: 2]))
     await engine.checkNow()
-    #expect(warnings(events).map(\.addresses) == [[nlIP, deIP], [nlIP, other], [nlIP, deIP]])
+    probe.set(agreedNL)
+    await engine.checkNow()
+
+    #expect(warnings(events).count == 1)
+    #expect(journalWarnings(engine).count == 1)
+    engine.shutdown()
+}
+
+@MainActor
+@Test func onlyAnUncoveredSetWarnsAgain() async {
+    let probe = SwitchableProbe(split3([nlIP: 1, deIP: 2]))
+    let engine = makeSplitEngine(probe, processes: FakeProcesses(cursorProcesses))
+    var events: [GuardEvent] = []
+    engine.onEvent = { events.append($0) }
+
+    engine.start()
+    await engine.checkNow()
+    probe.set(split3([nlIP: 1, deIP: 1, thirdIP: 1]))
+    await engine.checkNow()
+    #expect(warnings(events).map(\.addresses) == [[nlIP, deIP], [nlIP, deIP, thirdIP]])
+
+    // Part of a set already shown: covered.
+    probe.set(split3([nlIP: 2, thirdIP: 1]))
+    await engine.checkNow()
+    #expect(warnings(events).count == 2)
+    #expect(journalWarnings(engine).count == 2)
+    engine.shutdown()
+}
+
+@MainActor
+@Test func networkChangeAndWakeWarnAgain() async {
+    let probe = SwitchableProbe(split([nlIP: 1, deIP: 2]))
+    let engine = makeSplitEngine(probe, processes: FakeProcesses(cursorProcesses))
+    var events: [GuardEvent] = []
+    engine.onEvent = { events.append($0) }
+
+    engine.start()
+    await engine.checkNow()
+    await engine.checkNow()
+    #expect(warnings(events).count == 1)
+
+    engine.simulateNetworkChange()
+    await engine.checkNow()
+    #expect(warnings(events).count == 2)
+
+    engine.simulateWake()
+    await engine.checkNow()
+    #expect(warnings(events).count == 3)
     #expect(journalWarnings(engine).count == 3)
+    engine.shutdown()
+}
+
+@MainActor
+@Test func swappedVotesKeepTheCurrentAddress() async {
+    let probe = SwitchableProbe(split([nlIP: 1, deIP: 2]))
+    let engine = makeSplitEngine(probe, processes: FakeProcesses(cursorProcesses))
+
+    engine.start()
+    await engine.checkNow()
+    #expect(engine.currentIP == deIP)
+    probe.set(split([nlIP: 2, deIP: 1]))   // the majority moves to NL: the current address stays
+    await engine.checkNow()
+    await engine.checkNow()
+    #expect(engine.currentIP == deIP)
+    #expect(engine.currentCountry == "DE")
+
+    // Services agree on another address: that one is current now.
+    probe.set(agreedNL)
+    await engine.checkNow()
+    #expect(engine.currentIP == nlIP)
+
+    let changes = engine.journal.entries.map(\.event).filter { if case .ipChanged = $0 { true } else { false } }
+    #expect(changes == [.ipChanged(ip: "185.20.20.20", country: "DE"), .ipChanged(ip: "185.10.10.10", country: "NL")])
     engine.shutdown()
 }
 

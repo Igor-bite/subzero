@@ -52,12 +52,17 @@ public actor IPProbe {
         let c4 = Consensus(answers: answers4.compactMap(\.ip))
         let c6 = Consensus(answers: answers6.compactMap(\.ip))
 
-        // Every address any service named, so a disagreement can be judged address by address.
-        var countries: [IPAddress: String] = [:]
-        for ip in c4.addresses + c6.addresses + [resolver].compactMap({ $0 }) where countries[ip] == nil {
-            if let code = await country(for: ip, session: session) {
-                countries[ip] = code
+        // Every address any service named, so a disagreement can be judged address by address. In parallel.
+        let addresses = Array(Set(c4.addresses + c6.addresses + [resolver].compactMap { $0 }))
+        let countries = await withTaskGroup(of: (IPAddress, String?).self) { group in
+            for ip in addresses {
+                group.addTask { (ip, await self.country(for: ip, session: session)) }
             }
+            var found: [IPAddress: String] = [:]
+            for await (ip, code) in group {
+                if let code { found[ip] = code }
+            }
+            return found
         }
         return NetworkSnapshot(ipv4: c4, ipv6: c6, countries: countries, dnsResolver: resolver, services: answers4 + answers6)
     }

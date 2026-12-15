@@ -73,6 +73,11 @@ import Testing
     #expect(Consensus(answers: [a, a]).answerCount == 2)
     #expect(Consensus.none.primaryIP == nil)
     #expect(Consensus.none.addresses.isEmpty)
+    #expect(Consensus(answers: [b, a]).isTie)
+    #expect(Consensus(answers: [a, b, a, b, IPAddress("3.3.3.3")!]).isTie)
+    #expect(!split.isTie)
+    #expect(!Consensus(answers: [a, a]).isTie)
+    #expect(!Consensus.none.isTie)
 }
 
 // MARK: - Policy
@@ -470,4 +475,22 @@ private func proc(_ pid: Int32, _ ppid: Int32, _ path: String?, name: String? = 
     let data = try JSONEncoder().encode(cfg)
     let back = try JSONDecoder().decode(GuardConfig.self, from: data)
     #expect(back == cfg)
+}
+
+@Test func dnsResolverInCountryOfAnyNamedAddressIsFine() {
+    var block = settings
+    block.dnsCheck = .block
+    // DE is allowed only through the minority address; the resolver sits in DE: the services see a DE exit too.
+    let rules = AllowRules(countries: ["NL"], networks: ["185.20.20.20"])
+    let snap = NetworkSnapshot(
+        ipv4: .disagreement([nl: 2, de: 1]), ipv6: .none, countries: [nl: "NL", de: "DE", resolverDE: "DE"], dnsResolver: resolverDE
+    )
+    #expect(dnsLeak(in: snap, rules: rules) == nil)
+    #expect(dnsFinding(in: snap, rules: rules, settings: block) == nil)
+    #expect(evaluate(snap, rules: rules, settings: block) == .allowed(nl))
+    // A resolver in a third country is still a leak.
+    let ruResolver = NetworkSnapshot(
+        ipv4: .disagreement([nl: 2, de: 1]), ipv6: .none, countries: [nl: "NL", de: "DE", resolverRU: "RU"], dnsResolver: resolverRU
+    )
+    #expect(evaluate(ruResolver, rules: rules, settings: block) == .blocked(.dnsLeak(resolverRU, country: "RU")))
 }
