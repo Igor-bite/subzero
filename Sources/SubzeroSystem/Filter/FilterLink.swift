@@ -7,15 +7,18 @@ import SubzeroCore
 /// States (`onStateChange` reports each change):
 /// - no extension in this build → `.unavailable`, for good;
 /// - not in /Applications → `.notInApplications` (nothing is asked of the system);
-/// - otherwise `.off` until `enable()`, then `.starting` → activation request
+/// - otherwise `.off` until `enable(explicit:)`, then `.starting` → activation request
 ///   (`.needsApproval` while the user decides) → filter configuration saved
 ///   (`.needsFilterPermission` if the user refuses) → XPC connection → `.waitingForApp`
-///   (connected, the engine has no snapshot yet) or `.running`;
+///   (connected, the engine has no snapshot yet) or `.running`; a launch (not explicit) finds the
+///   filter the user turned off in System Settings → `.disabledInSettings`, left off;
 /// - a dropped connection → `.starting` and a new one after `reconnectDelay`, while the filter
 ///   is on; `failingAfter` drops in a row (reset by a message from the extension or a
 ///   connection that lasts `stableDelay`) → `.failed`, still retrying;
 /// - the filter turned off or removed outside the app (System Settings) →
-///   `.disabledInSettings`, no connection; back on → connects again;
+///   `.disabledInSettings`, no connection; back on → connects again. A burst of change
+///   notifications is one status check, and the ones right after our own load or save (which
+///   post the same notification) are ignored, so a check never sets off the next;
 /// - `disable()` / `uninstall()` → `.off`; any system error → `.failed(message)`.
 ///
 /// Every NetworkExtension configuration change (enable, disable, remove, re-read after an
@@ -60,6 +63,8 @@ public final class FilterLink {
     private let settleDelay: Duration
     /// Pause before connecting again after the connection went away.
     private let reconnectDelay: Duration
+    /// Change notifications this soon after our own NetworkExtension call are its echo.
+    private let ownChangeQuiet: Duration
 
     /// The app wants the filter on.
     private var wanted = false
@@ -79,6 +84,11 @@ public final class FilterLink {
     /// The tail of the NetworkExtension configuration chain.
     private var configTask: Task<Void, Never>?
     private var observing = false
+    /// A status check is queued and has not started yet.
+    private var statusCheckQueued = false
+    /// Configuration steps running now, and when the last one ended.
+    private var runningSteps = 0
+    private var lastStepEnded: ContinuousClock.Instant?
     /// The engine's latest snapshot, sent again on every new connection.
     private var latest: FilterSnapshot?
 
@@ -87,13 +97,15 @@ public final class FilterLink {
         bundleURL: URL = Bundle.main.bundleURL,
         system: (any FilterSystemControl)? = nil,
         settleDelay: Duration = .seconds(1),
-        reconnectDelay: Duration = .seconds(2)
+        reconnectDelay: Duration = .seconds(2),
+        ownChangeQuiet: Duration = .seconds(1)
     ) {
         self.configuration = configuration
         self.inApplications = FilterActivation.isInApplications(bundleURL)
         self.system = system ?? SystemFilterControl()
         self.settleDelay = settleDelay
         self.reconnectDelay = reconnectDelay
+        self.ownChangeQuiet = ownChangeQuiet
         if configuration == nil {
             state = .unavailable
         } else {
@@ -110,7 +122,10 @@ public final class FilterLink {
 
     /// Activates the extension (again: a new build replaces the old one), then saves the
     /// filter enabled and connects. Nothing while already on its way.
-    public func enable() {
+    /// - Parameter explicit: the user asked for it (turned the monitor on, «Включить расширение»).
+    ///   Otherwise (a launch) a filter the user turned off in System Settings is left off:
+    ///   `.disabledInSettings` until they turn it on there or ask here.
+    public func enable(explicit: Bool) {
         guard let configuration else { return }
         guard inApplications else {
             state = .notInApplications
@@ -123,7 +138,7 @@ public final class FilterLink {
         state = .starting
         observeChanges()
         system.activate(extensionID: configuration.filterBundleID) { [weak self] event in
-            self?.activation(event, generation: current)
+            self?.activation(event, generation: current, explicit: explicit)
         }
     }
 
@@ -172,7 +187,7 @@ public final class FilterLink {
         }.value
     }
 
-    private func activation(_ event: ExtensionRequestEvent, generation current: Int) {
+    private func activation(_ event: ExtensionRequestEvent, generation current: Int, explicit: Bool) {
         guard wanted, generation == current else { return }
         switch event {
         case .needsApproval:
@@ -186,6 +201,14 @@ public final class FilterLink {
             state = .starting
             configure { link, system in
                 do {
+                    // Saved before and turned off since: that was the user, in System Settings.
+                    if !explicit, (try? await system.filterStatus()) == .disabled {
+                        guard link.wanted, link.generation == current else { return }
+                        filterLog.info("the filter is off in System Settings: left off")
+                        link.offInSettings = true
+                        link.state = .disabledInSettings
+                        return
+                    }
                     try await system.enableFilter()
                     guard link.wanted, link.generation == current else {
                         // The intent changed while the system asked the user. The disable or
@@ -215,7 +238,10 @@ public final class FilterLink {
         let task = Task { [weak self] in
             await previous?.value
             guard let self else { return }
+            self.runningSteps += 1
             await operation(self, system)
+            self.runningSteps -= 1
+            self.lastStepEnded = .now
         }
         configTask = task
         return task
@@ -238,14 +264,19 @@ public final class FilterLink {
     }
 
     /// The system's filter configuration changed (ours, or by the user in System Settings).
+    /// At most one status check waits at a time; none while our own call runs or right after it.
     private func filterConfigurationChanged() {
-        guard wanted, filterOn || offInSettings else { return }
+        guard wanted, filterOn || offInSettings, !statusCheckQueued, runningSteps == 0 else { return }
+        if let last = lastStepEnded, ContinuousClock.now < last + ownChangeQuiet { return }
+        statusCheckQueued = true
         let current = generation
         configure { link, system in
+            link.statusCheckQueued = false
             guard link.wanted, link.generation == current, link.filterOn || link.offInSettings,
                   let status = try? await system.filterStatus(),
                   link.wanted, link.generation == current
             else { return }
+            filterLog.debug("filter configuration changed: \(String(describing: status), privacy: .public)")
             switch status {
             case .enabled:
                 guard link.offInSettings else { return }

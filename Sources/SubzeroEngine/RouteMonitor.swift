@@ -938,9 +938,11 @@ final class RouteMonitor {
 
     // MARK: Filter
 
-    /// Monitor turned on (or the user asks again): activates the extension and turns the filter on.
-    func enableFilter() {
-        filter?.enable()
+    /// Activates the extension and turns the filter on.
+    /// - Parameter explicit: the user turned the monitor on or asked for the filter; at launch
+    ///   (false) a filter the user turned off in System Settings stays off.
+    func enableFilter(explicit: Bool) {
+        filter?.enable(explicit: explicit)
     }
 
     /// Monitor turned off (or the user's button): the filter goes off, the extension stays installed.

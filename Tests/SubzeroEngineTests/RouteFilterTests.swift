@@ -33,8 +33,12 @@ private final class FakeFilter: FilterControlling {
         stateWhenOn = whenOn
     }
 
-    func enable() {
+    /// `explicit` of each `enable`.
+    private(set) var explicitEnables: [Bool] = []
+
+    func enable(explicit: Bool) {
         calls.append("enable")
+        explicitEnables.append(explicit)
         state = stateWhenOn
     }
 
@@ -786,4 +790,20 @@ func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
     // The flush covers the quit snapshot: it was sent before the wait.
     #expect(flush.last?.enabled == false)
     #expect(flush.last == rig.filter.last)
+}
+
+/// M2. A launch respects the filter being off in System Settings; the user turning the monitor on
+/// or pressing «Включить расширение» turns it on.
+@MainActor
+@Test func onlyUserActionsOverrideAFilterTurnedOff() async {
+    let rig = Rig(flows: [])
+    await rig.start()
+    #expect(rig.filter.explicitEnables == [false])
+
+    rig.engine.config.routeMonitor = false
+    rig.engine.config.routeMonitor = true
+    #expect(rig.filter.explicitEnables == [false, true])
+    rig.engine.enableFilter()
+    #expect(rig.filter.explicitEnables == [false, true, true])
+    rig.engine.shutdown()
 }

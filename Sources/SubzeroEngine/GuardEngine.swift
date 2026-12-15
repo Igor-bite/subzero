@@ -222,7 +222,7 @@ public final class GuardEngine {
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
 
-        if config.routeMonitor { routes.enableFilter() }
+        if config.routeMonitor { routes.enableFilter(explicit: false) }
         tick()
         requestCheck()
     }
@@ -581,7 +581,7 @@ public final class GuardEngine {
     /// Only while the route monitor is on: the filter has nothing to go by otherwise.
     public func enableFilter() {
         guard config.routeMonitor else { return }
-        routes.enableFilter()
+        routes.enableFilter(explicit: true)
     }
 
     /// Turns the content filter off; the monitor goes on with libproc.
@@ -813,7 +813,7 @@ public final class GuardEngine {
             }
             releaseRouteFreezes()
         } else {
-            if !old.routeMonitor { routes.enableFilter() }
+            if !old.routeMonitor { routes.enableFilter(explicit: true) }
             if old.routeProbeDepth != config.routeProbeDepth { routes.depthChanged() }
         }
         if config.routeLeakAction != .block { releaseRouteFreezes() }

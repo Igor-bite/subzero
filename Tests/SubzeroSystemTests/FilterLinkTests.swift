@@ -33,7 +33,7 @@ import Testing
         let system = FakeFilterSystem()
         let link = FilterLink(configuration: FilterConfiguration.fromMainBundle(), bundleURL: appURL, system: system)
         #expect(link.state == .unavailable)
-        link.enable()
+        link.enable(explicit: true)
         link.send(FilterLink.placeholderSnapshot)
         link.disable()
         #expect(link.state == .unavailable)
@@ -80,7 +80,7 @@ import Testing
         let link = FilterLink(
             configuration: configuration, bundleURL: URL(filePath: "/Users/me/Downloads/Subzero.app"), system: system)
         #expect(link.state == .notInApplications)
-        link.enable()
+        link.enable(explicit: true)
         #expect(link.state == .notInApplications)
         #expect(system.calls.isEmpty)
     }
@@ -152,10 +152,11 @@ import Testing
 
     // MARK: - State machine (fake system)
 
-    private func makeLink(_ system: FakeFilterSystem) -> FilterLink {
+    /// - Parameter quiet: how long after its own NetworkExtension call the link ignores change notifications.
+    private func makeLink(_ system: FakeFilterSystem, quiet: Duration = .zero) -> FilterLink {
         FilterLink(
             configuration: resolve(), bundleURL: appURL, system: system,
-            settleDelay: .milliseconds(20), reconnectDelay: .milliseconds(20))
+            settleDelay: .milliseconds(20), reconnectDelay: .milliseconds(20), ownChangeQuiet: quiet)
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
@@ -167,9 +168,9 @@ import Testing
     }
 
     /// Enabled, saved, connected and settled.
-    private func connectedLink(_ system: FakeFilterSystem) async throws -> FilterLink {
-        let link = makeLink(system)
-        link.enable()
+    private func connectedLink(_ system: FakeFilterSystem, quiet: Duration = .zero) async throws -> FilterLink {
+        let link = makeLink(system, quiet: quiet)
+        link.enable(explicit: true)
         system.finishActivation(.completed)
         await link.configurationIdle()
         let settled = await waitUntil { link.state == .waitingForApp }
@@ -192,7 +193,7 @@ import Testing
         link.onStateChange = { seen.append($0) }
         #expect(link.state == .off)
 
-        link.enable()
+        link.enable(explicit: true)
         #expect(link.state == .starting)
         #expect(system.calls == ["activate com.example.subzero.filter"])
         system.finishActivation(.needsApproval)
@@ -215,7 +216,7 @@ import Testing
     @Test func activationOutsideApplicationsFolderIsReported() {
         let system = FakeFilterSystem()
         let link = makeLink(system)
-        link.enable()
+        link.enable(explicit: true)
         system.finishActivation(.failed(NSError(
             domain: OSSystemExtensionError.errorDomain,
             code: OSSystemExtensionError.Code.unsupportedParentBundleLocation.rawValue)))
@@ -227,7 +228,7 @@ import Testing
         system.enableError = NSError(
             domain: NEFilterErrorDomain, code: NEFilterManagerError.configurationPermissionDenied.rawValue)
         let link = makeLink(system)
-        link.enable()
+        link.enable(explicit: true)
         system.finishActivation(.completed)
         await link.configurationIdle()
         #expect(link.state == .needsFilterPermission)
@@ -237,7 +238,7 @@ import Testing
     @Test func answersAfterDisableAreIgnored() async {
         let system = FakeFilterSystem()
         let link = makeLink(system)
-        link.enable()
+        link.enable(explicit: true)
         link.disable()
         #expect(link.state == .off)
         system.finishActivation(.completed)
@@ -251,8 +252,8 @@ import Testing
     @Test func enableWhileStartingIsNoOp() {
         let system = FakeFilterSystem()
         let link = makeLink(system)
-        link.enable()
-        link.enable()
+        link.enable(explicit: true)
+        link.enable(explicit: true)
         #expect(system.activations.count == 1)
         #expect(link.state == .starting)
     }
@@ -262,7 +263,7 @@ import Testing
         let system = FakeFilterSystem()
         system.holdEnable = true
         let link = makeLink(system)
-        link.enable()
+        link.enable(explicit: true)
         system.finishActivation(.completed)
         let holding = await waitUntil { system.isHoldingEnable }
         try #require(holding)
@@ -354,6 +355,85 @@ import Testing
         #expect(connection.flushes.first?.snapshot == off)
         #expect(connection.flushes.first?.timeout == 1)
     }
+
+    /// I4. A burst of change notifications gives one status check, not one each.
+    @Test func burstOfConfigurationChangesIsOneCheck() async throws {
+        let system = FakeFilterSystem()
+        let link = try await connectedLink(system)
+        let before = system.statusReads
+        for _ in 0..<5 { system.configurationChanged() }
+        await link.configurationIdle()
+        #expect(system.statusReads == before + 1)
+        #expect(link.state == .waitingForApp)
+    }
+
+    /// I4. Our own load or save posts the same notification: right after one it is ignored, so a
+    /// status check never sets off the next. Later ones are checked again.
+    @Test func notificationRightAfterOwnCallIsIgnored() async throws {
+        let system = FakeFilterSystem()
+        let link = try await connectedLink(system, quiet: .milliseconds(300))
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.statusReads == 0)
+
+        try await Task.sleep(for: .milliseconds(350))
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.statusReads == 1)
+        // The check's own load.
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.statusReads == 1)
+    }
+
+    /// M2. Turned off by the user in System Settings: a launch leaves it off and says so; the user
+    /// turning it back on there, or «Включить расширение», brings it back.
+    @Test func filterOffInSettingsStaysOffOnLaunch() async throws {
+        let system = FakeFilterSystem()
+        system.saved = .disabled
+        let link = makeLink(system)
+        link.enable(explicit: false)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(link.state == .disabledInSettings)
+        #expect(!system.calls.contains("enableFilter"))
+        #expect(system.saved == .disabled)
+        #expect(system.connections.isEmpty)
+
+        system.saved = .enabled
+        system.configurationChanged()
+        await link.configurationIdle()
+        #expect(system.connections.count == 1)
+        #expect(await waitUntil { link.state == .waitingForApp })
+    }
+
+    @Test func explicitEnableTurnsTheFilterBackOn() async throws {
+        let system = FakeFilterSystem()
+        system.saved = .disabled
+        let link = makeLink(system)
+        link.enable(explicit: false)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(link.state == .disabledInSettings)
+
+        link.enable(explicit: true)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(system.calls.contains("enableFilter"))
+        #expect(system.saved == .enabled)
+        #expect(system.connections.count == 1)
+    }
+
+    /// M2. No saved filter yet (first launch, or removed): a launch creates it, enabled.
+    @Test func launchCreatesMissingFilter() async {
+        let system = FakeFilterSystem()
+        let link = makeLink(system)
+        link.enable(explicit: false)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        #expect(system.saved == .enabled)
+        #expect(system.connections.count == 1)
+    }
 }
 
 /// Stands in for the system: records calls, lets the test answer requests, never touches
@@ -410,7 +490,13 @@ private final class FakeFilterSystem: FilterSystemControl {
         saved = .missing
     }
 
-    func filterStatus() async throws -> FilterStatus { saved }
+    /// `filterStatus` calls (loads of the saved configuration).
+    private(set) var statusReads = 0
+
+    func filterStatus() async throws -> FilterStatus {
+        statusReads += 1
+        return saved
+    }
 
     func observeFilterChanges(_ handler: @escaping @MainActor @Sendable () -> Void) {
         changeHandler = handler

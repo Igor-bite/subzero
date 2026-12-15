@@ -91,7 +91,8 @@ public protocol FilterControlling: AnyObject, Sendable {
     var onFlowEvents: (@MainActor ([FilterFlowEvent]) -> Void)? { get set }
     var onHostEvents: (@MainActor ([FilterHostEvent]) -> Void)? { get set }
     var onProbeRequest: (@MainActor (ProbeRequest) -> Void)? { get set }
-    func enable()
+    /// - Parameter explicit: the user asked for it; a launch leaves a filter turned off in System Settings off.
+    func enable(explicit: Bool)
     func disable()
     func uninstall() async
     /// Also the heartbeat: the extension takes a silent app for a crashed one.
