@@ -62,6 +62,8 @@ extension GuardEvent {
                 "Возможна утечка DNS",
                 "DNS-запросы идут через резолвер в \(CountryInfo.flag(leak.country)) \(CountryInfo.name(leak.country)), а не через страну VPN."
             )
+        case .servicesDisagreeAllowed(let warning):
+            return ("Сервисы видят разные IP", IPCheckTexts.allowedDisagreement(warning, lead: false))
         case .routeLeak(let app, let host, let remote, let action):
             let what = host.map { "\($0) (\(remote))" } ?? remote
             let outcome = RouteTexts.outcome(action).map { " \($0)" } ?? ""

@@ -259,3 +259,125 @@ private func events(_ engine: GuardEngine) -> [JournalEvent] {
     let spans = JournalTimeline.statusSpans(saved, now: Date())
     #expect(abs(spans[0].duration - 300) < 0.01)
 }
+
+// MARK: - Services disagree
+
+/// A probe whose answer the test changes between checks.
+private final class SwitchableProbe: NetworkProbing {
+    private let current: Mutex<NetworkSnapshot>
+
+    init(_ snap: NetworkSnapshot) { current = Mutex(snap) }
+
+    func set(_ snap: NetworkSnapshot) { current.withLock { $0 = snap } }
+
+    func snapshot(includeIPv6: Bool, includeDNS: Bool) async -> NetworkSnapshot { current.withLock { $0 } }
+}
+
+private let nlIP = IPAddress("185.10.10.10")!
+private let deIP = IPAddress("185.20.20.20")!
+private let ruIP = IPAddress("95.165.10.20")!
+private let splitCountries = [nlIP: "NL", deIP: "DE", ruIP: "RU"]
+
+private func split(_ votes: [IPAddress: Int]) -> NetworkSnapshot {
+    NetworkSnapshot(ipv4: .disagreement(votes), ipv6: .none, countries: splitCountries)
+}
+
+@MainActor
+private func makeSplitEngine(_ probe: SwitchableProbe, processes: FakeProcesses) -> GuardEngine {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-test-\(UUID()).json")
+    let engine = GuardEngine(
+        store: ConfigStore(url: url), defaults: nil,
+        probe: probe, processes: processes, safari: nil, journal: nil, observesSystem: false
+    )
+    var config = GuardConfig()
+    config.allowedCountries = ["NL", "DE"]
+    config.apps = [AppRule(name: "Cursor", kind: .bundle(path: cursorPath))]
+    config.checkIPv6 = false
+    config.dnsCheck = .off
+    config.minAgree = 2
+    engine.config = config
+    return engine
+}
+
+@MainActor
+private func warnings(_ events: [GuardEvent]) -> [IPDisagreement] {
+    events.compactMap { if case .servicesDisagreeAllowed(let found) = $0 { found } else { nil } }
+}
+
+@MainActor
+private func journalWarnings(_ engine: GuardEngine) -> [JournalEvent] {
+    engine.journal.entries.map(\.event).filter { if case .servicesDisagreed = $0 { true } else { false } }
+}
+
+@MainActor
+@Test func allowedDisagreementKeepsAppsRunningAndWarnsOnce() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeSplitEngine(SwitchableProbe(split([nlIP: 1, deIP: 2])), processes: processes)
+    var events: [GuardEvent] = []
+    engine.onEvent = { events.append($0) }
+
+    engine.start()
+    await engine.checkNow()
+    await engine.checkNow()
+
+    #expect(engine.phase == .protected)
+    #expect(engine.verdict == .allowed(deIP))
+    #expect(engine.frozenAppNames.isEmpty)
+    #expect(engine.controlledApps.first?.state == .running)
+    #expect(!events.contains { if case .blocked = $0 { true } else { false } })
+    let expected = IPDisagreement(addresses: [nlIP, deIP], countries: [nlIP: "NL", deIP: "DE"])
+    #expect(engine.ipWarning == expected)
+    #expect(warnings(events) == [expected])
+    #expect(journalWarnings(engine) == [.servicesDisagreed(ips: ["185.10.10.10", "185.20.20.20"], countries: ["NL", "DE"])])
+    // The majority address is the current one.
+    #expect(engine.currentCountry == "DE")
+    engine.shutdown()
+}
+
+@MainActor
+@Test func newSetOfAddressesWarnsAgain() async {
+    let probe = SwitchableProbe(split([nlIP: 1, deIP: 2]))
+    let engine = makeSplitEngine(probe, processes: FakeProcesses(cursorProcesses))
+    var events: [GuardEvent] = []
+    engine.onEvent = { events.append($0) }
+
+    engine.start()
+    await engine.checkNow()
+    probe.set(split([nlIP: 2, deIP: 1]))   // same addresses, other votes: the same warning
+    await engine.checkNow()
+    #expect(warnings(events).count == 1)
+
+    let other = IPAddress("185.20.20.21")!
+    probe.set(NetworkSnapshot(ipv4: .disagreement([nlIP: 2, other: 1]), ipv6: .none, countries: [nlIP: "NL", other: "DE"]))
+    await engine.checkNow()
+    #expect(warnings(events).map(\.addresses) == [[nlIP, deIP], [nlIP, other]])
+
+    // Services agree: the warning is gone, and the first set warns again when it comes back.
+    probe.set(NetworkSnapshot(ipv4: .agreed(nlIP, votes: 3), ipv6: .none, countries: [nlIP: "NL"]))
+    await engine.checkNow()
+    #expect(engine.ipWarning == nil)
+    probe.set(split([nlIP: 1, deIP: 2]))
+    await engine.checkNow()
+    #expect(warnings(events).map(\.addresses) == [[nlIP, deIP], [nlIP, other], [nlIP, deIP]])
+    #expect(journalWarnings(engine).count == 3)
+    engine.shutdown()
+}
+
+@MainActor
+@Test func disagreementWithForeignIPFreezesAsBefore() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeSplitEngine(SwitchableProbe(split([nlIP: 2, ruIP: 1])), processes: processes)
+    var events: [GuardEvent] = []
+    engine.onEvent = { events.append($0) }
+
+    engine.start()
+    await engine.checkNow()
+
+    #expect(engine.phase == .blocked(.servicesDisagree([ruIP, nlIP])))
+    #expect(processes.pids(sent: SIGSTOP) == [9001, 9002])
+    #expect(engine.frozenAppNames == ["Cursor"])
+    #expect(engine.ipWarning == nil)
+    #expect(warnings(events).isEmpty)
+    #expect(journalWarnings(engine).isEmpty)
+    engine.shutdown()
+}

@@ -97,6 +97,9 @@ public enum GuardEvent: Equatable, Sendable {
     case pauseEnded
     /// A DNS leak whose action is "warn" (apps keep running). Sent once per resolver.
     case dnsWarning(DNSLeak)
+    /// IP check services named different addresses, every one of them allowed (apps keep running).
+    /// Sent once per set of addresses.
+    case servicesDisagreeAllowed(IPDisagreement)
     /// A connection of a protected app goes around the VPN. Once per app, path and network.
     /// `action` is what was done: "drop" without the filter is reported as "warn".
     case routeLeak(app: String, host: String?, remote: String, action: RouteLeakAction)

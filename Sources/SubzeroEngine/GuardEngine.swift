@@ -133,6 +133,8 @@ public final class GuardEngine {
     private var sleeping = false
     @ObservationIgnored private var announcedBlock = false
     @ObservationIgnored private var notifiedDNSResolver: IPAddress?
+    /// Addresses of the last allowed disagreement reported.
+    @ObservationIgnored private var notifiedDisagreement: [IPAddress]?
     @ObservationIgnored private var activeChecks = 0
     @ObservationIgnored private var started = false
     /// Last status written to the journal.
@@ -316,6 +318,12 @@ public final class GuardEngine {
     public var dnsWarning: DNSLeak? {
         guard let finding = dnsFinding, finding.action == .warn else { return nil }
         return finding.leak
+    }
+
+    /// Services named different addresses, all allowed: shown as a warning only (apps keep running).
+    public var ipWarning: IPDisagreement? {
+        guard let snapshot else { return nil }
+        return allowedDisagreement(in: snapshot, rules: config.allowRules, settings: config.policySettings)
     }
 
     /// The current block is a DNS leak whose rule says "kill right away".
@@ -760,6 +768,7 @@ public final class GuardEngine {
         }
         verdict = evaluate(snap, rules: config.allowRules, settings: config.policySettings)
         reportDNSWarningIfNeeded()
+        reportIPWarningIfNeeded()
         routes.checkCompleted()
         tick()
     }
@@ -775,6 +784,21 @@ public final class GuardEngine {
             journal.record(.dnsWarning(resolver: leak.resolver.description, country: leak.country))
         }
         emit(.dnsWarning(leak))
+    }
+
+    private func reportIPWarningIfNeeded() {
+        guard let warning = ipWarning else {
+            notifiedDisagreement = nil
+            return
+        }
+        guard notifiedDisagreement != warning.addresses else { return }
+        notifiedDisagreement = warning.addresses
+        if started {
+            journal.record(.servicesDisagreed(
+                ips: warning.addresses.map(\.description), countries: warning.addresses.map { warning.countries[$0] }
+            ))
+        }
+        emit(.servicesDisagreeAllowed(warning))
     }
 
     private func emit(_ event: GuardEvent) {
