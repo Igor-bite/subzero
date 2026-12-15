@@ -728,7 +728,8 @@ struct DNSRulesSection: View {
             }
             .onChange(of: countryToAdd) { _, code in
                 guard !code.isEmpty else { return }
-                engine.config.dnsCountryRules.append(DNSCountryRule(country: code, action: .kill))
+                // A new rule starts harmless: the user picks a stricter action deliberately.
+                engine.config.dnsCountryRules.append(DNSCountryRule(country: code, action: .off))
                 countryToAdd = ""
             }
         } header: {
