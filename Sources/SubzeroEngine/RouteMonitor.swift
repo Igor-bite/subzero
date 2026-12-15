@@ -208,6 +208,8 @@ final class RouteMonitor {
     static let hostPeriod: TimeInterval = 600
     /// Dropped connections go to the journal once per this window, per app and destination.
     static let dropWindow: TimeInterval = 60
+    /// On quit the app waits this long at most for the extension to take the quit snapshot.
+    static let quitFlushTimeout: TimeInterval = 1
 
     // MARK: Published (GuardEngine forwards these)
 
@@ -957,7 +959,8 @@ final class RouteMonitor {
     }
 
     /// Clean quit: the minute's drops go to the journal, and the filter is told protection is off
-    /// (it passes everything from now on, as `shutdown()` thaws everything).
+    /// (it passes everything from now on, as `shutdown()` thaws everything). Waits up to a second
+    /// for the extension to take it: the app exits right after, and one-way XPC would lose it.
     func finishFilter() {
         writeDrops(force: true)
         guard let filter else { return }
@@ -968,6 +971,7 @@ final class RouteMonitor {
         lastSnapshot = off
         lastSnapshotAt = uptime()
         filter.send(off)
+        filter.flush(timeout: Self.quitFlushTimeout)
     }
 
     /// Every engine tick: the snapshot goes out when it changed or as the heartbeat, and a minute

@@ -101,6 +101,9 @@ public enum FilterConnectionEvent: Sendable {
 public protocol FilterConnectionHandle: AnyObject {
     func send(snapshot: FilterSnapshot)
     func send(probeResult: ProbeResult)
+    /// Sends `snapshot` and blocks until the extension has taken it (and so everything sent
+    /// before it), at most `timeout` seconds. False on a timeout or a failed send.
+    func flush(snapshot: FilterSnapshot, timeout: TimeInterval) -> Bool
     /// After everything already sent.
     func invalidate()
 }
@@ -395,6 +398,9 @@ private final class XPCConnectionHandle: FilterConnectionHandle {
 
     func send(snapshot: FilterSnapshot) { connection.send(snapshot: snapshot) }
     func send(probeResult: ProbeResult) { connection.send(probeResult: probeResult) }
+    func flush(snapshot: FilterSnapshot, timeout: TimeInterval) -> Bool {
+        connection.flush(snapshot: snapshot, timeout: timeout)
+    }
     func invalidate() { connection.invalidate() }
 }
 
@@ -442,6 +448,29 @@ private final class FilterConnection: @unchecked Sendable {
         outbox.async { [self] in
             FilterWire.encode(probeResult).map { proxy?.probeResult($0) }
         }
+    }
+
+    /// Queued behind everything sent so far; the extension's reply ends the wait. A failed send
+    /// ends it at once.
+    func flush(snapshot: FilterSnapshot, timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        let taken = OSAllocatedUnfairLock(initialState: false)
+        outbox.async { [self] in
+            let proxy = connection.remoteObjectProxyWithErrorHandler { error in
+                filterLog.error("filter XPC flush failed: \(error.localizedDescription, privacy: .public)")
+                done.signal()
+            } as? any SubzeroFilterXPC
+            guard let proxy, let data = FilterLink.encode(snapshot) else {
+                done.signal()
+                return
+            }
+            proxy.update(data) {
+                taken.withLock { $0 = true }
+                done.signal()
+            }
+        }
+        guard done.wait(timeout: .now() + timeout) == .success else { return false }
+        return taken.withLock { $0 }
     }
 
     func invalidate() {

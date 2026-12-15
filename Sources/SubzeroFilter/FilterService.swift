@@ -152,8 +152,13 @@ final class FilterService: NSObject, NSXPCListenerDelegate, @unchecked Sendable 
         handler?.clientChanged(connected: false)
     }
 
-    fileprivate func received(from id: UInt64, _ body: @escaping @Sendable (any FilterServiceHandler) -> Void) {
+    /// - Parameter done: runs on the queue after `body` (or after the message was dropped).
+    fileprivate func received(
+        from id: UInt64, then done: (@Sendable () -> Void)? = nil,
+        _ body: @escaping @Sendable (any FilterServiceHandler) -> Void
+    ) {
         queue.async { [self] in
+            defer { done?() }
             // From a connection that is neither the client nor a candidate (replaced, evicted, stopped): dropped.
             if current?.id != id, candidates[id] == nil { return }
             promote(id)
@@ -201,6 +206,14 @@ private final class Inbox: NSObject, SubzeroFilterXPC, @unchecked Sendable {
         let decoded = FilterWire.decode(FilterSnapshot.self, from: snapshot)
         let size = snapshot.count
         service?.received(from: connection) { $0.received(snapshot: decoded, size: size) }
+    }
+
+    /// The app's quit snapshot: answered once the provider has applied it.
+    func update(_ snapshot: Data, reply: @escaping @Sendable () -> Void) {
+        let decoded = FilterWire.decode(FilterSnapshot.self, from: snapshot)
+        let size = snapshot.count
+        guard let service else { return reply() }
+        service.received(from: connection, then: reply) { $0.received(snapshot: decoded, size: size) }
     }
 
     func probeResult(_ result: Data) {

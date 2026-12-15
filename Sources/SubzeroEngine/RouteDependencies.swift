@@ -96,6 +96,8 @@ public protocol FilterControlling: AnyObject, Sendable {
     func uninstall() async
     /// Also the heartbeat: the extension takes a silent app for a crashed one.
     func send(_ snapshot: FilterSnapshot)
+    /// Blocks until the extension has taken the last snapshot sent, at most `timeout` seconds.
+    func flush(timeout: TimeInterval)
     func sendProbeResult(_ request: ProbeRequest, _ state: FingerprintState)
 }
 

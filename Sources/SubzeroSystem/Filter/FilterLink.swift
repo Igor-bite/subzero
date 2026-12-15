@@ -397,6 +397,17 @@ public final class FilterLink {
         refreshLinkState()
     }
 
+    /// Blocks until the extension has taken the latest snapshot, at most `timeout` seconds: the
+    /// quit snapshot must not be lost when the app exits right after it. Nothing without a connection.
+    public func flush(timeout: TimeInterval) {
+        guard let connection, let latest else { return }
+        if connection.flush(snapshot: latest, timeout: timeout) {
+            filterLog.info("snapshot \(latest.sequence) taken by the extension")
+        } else {
+            filterLog.error("the extension did not confirm snapshot \(latest.sequence) within \(timeout) s")
+        }
+    }
+
     public func sendProbeResult(_ request: ProbeRequest, _ state: FingerprintState) {
         connection?.send(probeResult: ProbeResult(request: request, state: state))
     }

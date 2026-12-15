@@ -333,6 +333,27 @@ import Testing
         #expect(Array(system.calls.suffix(2)) == ["removeFilter", "deactivate com.example.subzero.filter"])
         #expect(system.connections.first?.invalidated == true)
     }
+
+    // MARK: - Final review fixes
+
+    /// I1. `flush` hands the latest snapshot over and waits for the extension to take it; without a
+    /// connection there is nothing to wait for.
+    @Test func flushWaitsOnTheConnectionForTheLatestSnapshot() async throws {
+        let system = FakeFilterSystem()
+        let idle = makeLink(system)
+        idle.flush(timeout: 1)
+        #expect(system.connections.isEmpty)
+
+        let link = try await connectedLink(system)
+        let connection = try #require(system.connections.first)
+        var off = sampleSnapshot
+        off.enabled = false
+        link.send(off)
+        link.flush(timeout: 1)
+        #expect(connection.flushes.count == 1)
+        #expect(connection.flushes.first?.snapshot == off)
+        #expect(connection.flushes.first?.timeout == 1)
+    }
 }
 
 /// Stands in for the system: records calls, lets the test answer requests, never touches
@@ -417,4 +438,11 @@ private final class FakeConnection: FilterConnectionHandle {
     func send(snapshot: FilterSnapshot) { snapshots.append(snapshot) }
     func send(probeResult: ProbeResult) {}
     func invalidate() { invalidated = true }
+
+    private(set) var flushes: [(snapshot: FilterSnapshot, timeout: TimeInterval)] = []
+
+    func flush(snapshot: FilterSnapshot, timeout: TimeInterval) -> Bool {
+        flushes.append((snapshot, timeout))
+        return true
+    }
 }

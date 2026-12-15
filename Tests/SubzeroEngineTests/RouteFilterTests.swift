@@ -25,6 +25,8 @@ private final class FakeFilter: FilterControlling {
     private(set) var calls: [String] = []
     private(set) var snapshots: [FilterSnapshot] = []
     private(set) var probeResults: [ProbeResult] = []
+    /// Each `flush`: its timeout and the last snapshot sent before it.
+    private(set) var flushes: [(timeout: TimeInterval, last: FilterSnapshot?)] = []
 
     init(whenOn: FilterLinkState = .running) {
         state = .off
@@ -52,6 +54,10 @@ private final class FakeFilter: FilterControlling {
 
     func sendProbeResult(_ request: ProbeRequest, _ state: FingerprintState) {
         probeResults.append(ProbeResult(request: request, state: state))
+    }
+
+    func flush(timeout: TimeInterval) {
+        flushes.append((timeout, snapshots.last))
     }
 
     var last: FilterSnapshot? { snapshots.last }
@@ -761,4 +767,23 @@ func oldNetworkDropsDoNotReactAgain(action: RouteLeakAction) async {
     #expect(rig.filter.snapshots.count == sent)
     #expect(rig.filter.last?.enabled == false)
     rig.engine.shutdown()
+}
+
+// MARK: - Final review fixes
+
+/// I1. Shutdown waits (at most a second) until the extension has taken the quit snapshot: the app
+/// exits right after, and a lost `enabled = false` would leave the filter judging by stale rules.
+@MainActor
+@Test func shutdownWaitsForTheQuitSnapshotToBeTaken() async throws {
+    let rig = Rig(flows: [leakFlow()])
+    await rig.start()
+    #expect(rig.filter.flushes.isEmpty)
+
+    rig.engine.shutdown()
+    #expect(rig.filter.flushes.count == 1)
+    let flush = try #require(rig.filter.flushes.first)
+    #expect(flush.timeout == 1)
+    // The flush covers the quit snapshot: it was sent before the wait.
+    #expect(flush.last?.enabled == false)
+    #expect(flush.last == rig.filter.last)
 }
