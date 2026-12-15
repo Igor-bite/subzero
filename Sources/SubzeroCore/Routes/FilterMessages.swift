@@ -96,10 +96,12 @@ public struct FilterFlowEvent: Codable, Equatable, Sendable {
     public let verdict: FilterVerdict
     /// The flow was paused waiting for a fingerprint.
     public let held: Bool
+    /// The opening process as the app names it (`ProcessRecord.displayName`); nil from an older extension.
+    public let process: String?
 
     public init(
         id: UUID, at: Date, pid: Int32, rule: UUID, flow: Flow, interface: String?, status: RouteStatus,
-        verdict: FilterVerdict, held: Bool
+        verdict: FilterVerdict, held: Bool, process: String? = nil
     ) {
         self.id = id
         self.at = at
@@ -110,6 +112,7 @@ public struct FilterFlowEvent: Codable, Equatable, Sendable {
         self.status = status
         self.verdict = verdict
         self.held = held
+        self.process = process
     }
 }
 

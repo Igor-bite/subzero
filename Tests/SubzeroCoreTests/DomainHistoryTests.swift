@@ -333,4 +333,92 @@ struct DomainHistoryTests {
         #expect(history.apps[cursor]?.wentAround == true)
         #expect(AppDomains(name: "Empty").wentAround == false)
     }
+
+    // MARK: Processes
+
+    private func entry(process: String, main: Bool, domain: String = "github.com") -> DomainHistory.Entry {
+        .init(name: domain, source: .sni, local: false, process: .init(name: process, main: main))
+    }
+
+    @Test func processesAreRecordedAndMainOnesHidden() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: true),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.mainProcesses == ["Cursor"])
+        #expect(history.apps[cursor]?.domains["github.com"]?.processes == ["Cursor"])
+        // Only the main process connected: nothing to show.
+        #expect(history.apps[cursor]?.rows().first?.processes == [])
+
+        // A helper joins: a change worth writing, and both are shown, the main one first.
+        let helper = entry(process: "Cursor Helper (Plugin)", main: false)
+        #expect(history.change(app: cursor, name: "Cursor", entry: helper, newConnection: false, wentAround: false, at: t0 + 1) == .content)
+        #expect(history.record(app: cursor, name: "Cursor", entry: helper, newConnection: false, wentAround: false, at: t0 + 1) == .content)
+        #expect(history.apps[cursor]?.rows().first?.processes == ["Cursor", "Cursor Helper (Plugin)"])
+        // Seen again: nothing new.
+        #expect(history.change(app: cursor, name: "Cursor", entry: helper, newConnection: false, wentAround: false, at: t0 + 2) == .none)
+    }
+
+    @Test func aHelperAloneIsShown() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "node server.js", main: false),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.rows().first?.processes == ["node server.js"])
+        // A name once seen as main is main for every domain, even when a short-lived process came without the flag.
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: true, domain: "cursor.sh"),
+                       newConnection: true, wentAround: false, at: t0)
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: false, domain: "sentry.io"),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.rows(matching: "sentry").first?.processes == [])
+    }
+
+    @Test func searchFindsShownProcesses() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: true, domain: "cursor.sh"),
+                       newConnection: true, wentAround: false, at: t0)
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Code Helper (Plugin)", main: false),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.rows(matching: "plugin").map(\.domain) == ["github.com"])
+        // A main process alone is not shown, so it is not searched either.
+        #expect(history.apps[cursor]?.rows(matching: "cursor").map(\.domain) == ["cursor.sh"])
+    }
+
+    @Test func processesAreCapped() {
+        var history = DomainHistory()
+        for n in 0..<(DomainRecord.maxProcesses + 5) {
+            history.record(app: cursor, name: "Cursor", entry: entry(process: "helper \(n)", main: false),
+                           newConnection: false, wentAround: false, at: t0)
+        }
+        #expect(history.apps[cursor]?.domains["github.com"]?.processes.count == DomainRecord.maxProcesses)
+    }
+
+    @Test func mergeUnionsProcesses() {
+        var saved = DomainHistory()
+        saved.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: true),
+                     newConnection: true, wentAround: false, at: t0)
+        var fresh = DomainHistory()
+        fresh.record(app: cursor, name: "Cursor", entry: entry(process: "git", main: false),
+                     newConnection: true, wentAround: false, at: t0 + 10)
+        saved.merge(fresh)
+        #expect(saved.apps[cursor]?.domains["github.com"]?.processes == ["Cursor", "git"])
+        #expect(saved.apps[cursor]?.mainProcesses == ["Cursor"])
+    }
+
+    @Test func processesRoundTripAndOldFilesDecodeWithoutThem() throws {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "Cursor", main: true),
+                       newConnection: true, wentAround: false, at: t0)
+        history.record(app: cursor, name: "Cursor", entry: entry(process: "git", main: false),
+                       newConnection: true, wentAround: false, at: t0)
+        let data = try JSONEncoder().encode(history)
+        #expect(try JSONDecoder().decode(DomainHistory.self, from: data) == history)
+
+        let id = UUID()
+        let old = """
+            {"version": 1, "apps": [{"id": "\(id.uuidString)", "name": "Cursor", "domains": {"github.com":
+            {"firstSeen": 0, "lastSeen": 10, "connections": 2, "sources": ["sni"], "wentAround": false, "local": false}}}]}
+            """
+        let decoded = try JSONDecoder().decode(DomainHistory.self, from: Data(old.utf8))
+        #expect(decoded.apps[id]?.mainProcesses == [])
+        #expect(decoded.apps[id]?.domains["github.com"]?.processes == [])
+    }
 }

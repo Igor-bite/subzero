@@ -344,10 +344,12 @@ private final class Rig {
     }
 
     /// The extension reports a flow it decided.
-    func decided(_ flow: Flow, _ status: RouteStatus, _ verdict: FilterVerdict, via interface: String? = "en0") {
+    func decided(
+        _ flow: Flow, _ status: RouteStatus, _ verdict: FilterVerdict, via interface: String? = "en0", process: String? = nil
+    ) {
         filter.onFlowEvents?([FilterFlowEvent(
             id: UUID(), at: Date(), pid: flow.pid, rule: cursor, flow: flow, interface: interface, status: status,
-            verdict: verdict, held: false
+            verdict: verdict, held: false, process: process
         )])
     }
 
@@ -998,6 +1000,26 @@ extension Rig {
     #expect(group.domains["mc.yandex.ru"]?.sources == [.system])
     #expect(group.domains["cdn.example.com"]?.sources == [.dns])
     #expect(group.domains.values.allSatisfy { $0.connections == 1 && !$0.wentAround && !$0.local })
+    rig.engine.shutdown()
+}
+
+/// The process behind each domain: named from the scan's process list (main when the rule matches it itself)
+/// or by the filter, which names even a process already gone.
+@MainActor
+@Test func domainsRecordTheirProcesses() async throws {
+    let rig = Rig(flows: [flow(9001, to: githubRemote)])
+    await rig.start()
+    rig.filter.onHostEvents?([FilterHostEvent(pid: 9001, remote: githubRemote, remotePort: 443, host: "github.com", source: .sni)])
+    rig.named(9002, otherRemote, "github.com")
+    rig.decided(newFlow(9003, to: cdnRemote, host: "cdn.example.com", source: .dns), .checking, .allow, process: "git-remote-https")
+
+    let group = try #require(rig.engine.domainHistory.apps[rig.cursor])
+    #expect(group.mainProcesses == ["Cursor"])
+    #expect(group.domains["github.com"]?.processes == ["Cursor", "zsh"])
+    #expect(group.domains["cdn.example.com"]?.processes == ["git-remote-https"])
+    let rows = Dictionary(group.rows().map { ($0.domain, $0.processes) }, uniquingKeysWith: { first, _ in first })
+    #expect(rows["github.com"] == ["Cursor", "zsh"])
+    #expect(rows["cdn.example.com"] == ["git-remote-https"])
     rig.engine.shutdown()
 }
 

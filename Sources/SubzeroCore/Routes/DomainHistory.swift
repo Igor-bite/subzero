@@ -14,6 +14,11 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     public var local: Bool
     /// The interfaces its connections went through: the BSD name of a physical one (`en0`), `tunnelToken` for any tunnel.
     public var interfaces: Set<String>
+    /// Names of the processes that made its connections (`ProcessRecord.displayName`), at most `maxProcesses`.
+    public var processes: Set<String>
+
+    /// More process names are not kept: a domain hit by dozens of short-lived helpers says enough with these.
+    public static let maxProcesses = 16
 
     /// A tunnel's BSD name (`utun4`, `utun7`…) changes on every reconnect and would pile up in the file.
     public static let tunnelToken = "tunnel"
@@ -27,7 +32,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     public var isHint: Bool { sources == [.ptr] }
 
     public init(firstSeen: Date, lastSeen: Date, connections: Int, sources: Set<HostSource>, wentAround: Bool, local: Bool,
-        interfaces: Set<String> = []
+        interfaces: Set<String> = [], processes: Set<String> = []
     ) {
         self.firstSeen = firstSeen
         self.lastSeen = lastSeen
@@ -36,10 +41,22 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         self.wentAround = wentAround
         self.local = local
         self.interfaces = interfaces
+        self.processes = processes
+    }
+
+    /// The process names worth showing: none when every one is a main process of the app (`main`),
+    /// since the app's name already says it; otherwise all of them, the main ones first.
+    public func shownProcesses(main: Set<String>) -> [String] {
+        guard !processes.isSubset(of: main) else { return [] }
+        return processes.sorted { lhs, rhs in
+            let (lhsMain, rhsMain) = (main.contains(lhs), main.contains(rhs))
+            if lhsMain != rhsMain { return lhsMain }
+            return lhs.localizedStandardCompare(rhs) == .orderedAscending
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case firstSeen, lastSeen, connections, sources, wentAround, local, interfaces
+        case firstSeen, lastSeen, connections, sources, wentAround, local, interfaces, processes
     }
 
     public init(from decoder: any Decoder) throws {
@@ -53,6 +70,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         wentAround = try container.decodeIfPresent(Bool.self, forKey: .wentAround) ?? false
         local = try container.decodeIfPresent(Bool.self, forKey: .local) ?? false
         interfaces = try container.decodeIfPresent(Set<String>.self, forKey: .interfaces) ?? []
+        processes = try container.decodeIfPresent(Set<String>.self, forKey: .processes) ?? []
     }
 }
 
@@ -61,26 +79,32 @@ public struct AppDomains: Codable, Equatable, Sendable {
     public struct Row: Equatable, Sendable {
         public let domain: String
         public let record: DomainRecord
+        /// `DomainRecord.shownProcesses`: empty when only the app's main process connected.
+        public let processes: [String]
     }
 
     /// The rule's name when last recorded: the group stays readable after the rule is renamed or removed.
     public var name: String
     public var domains: [String: DomainRecord]
+    /// Names of the app's main processes: those its rule matches themselves, not their children.
+    public var mainProcesses: Set<String>
 
-    public init(name: String, domains: [String: DomainRecord] = [:]) {
+    public init(name: String, domains: [String: DomainRecord] = [:], mainProcesses: Set<String> = []) {
         self.name = name
         self.domains = domains
+        self.mainProcesses = mainProcesses
     }
 
     /// At least one domain went around the VPN or was dropped.
     public var wentAround: Bool { domains.values.contains { $0.wentAround } }
 
-    /// Latest first (then by name); only those containing `query` (case-insensitive) when it is not blank.
+    /// Latest first (then by name); only those whose name or shown process contains `query`
+    /// (case-insensitive) when it is not blank.
     public func rows(matching query: String = "") -> [Row] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return domains
-            .filter { needle.isEmpty || $0.key.contains(needle) }
-            .map { Row(domain: $0.key, record: $0.value) }
+            .map { Row(domain: $0.key, record: $0.value, processes: $0.value.shownProcesses(main: mainProcesses)) }
+            .filter { needle.isEmpty || $0.domain.contains(needle) || $0.processes.contains { $0.lowercased().contains(needle) } }
             .sorted { ($1.record.lastSeen, $0.domain) < ($0.record.lastSeen, $1.domain) }
     }
 }
@@ -104,12 +128,27 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         public let local: Bool
         /// The interface the connection went through, when known, as `DomainRecord.interfaces` keeps it.
         public let interface: String?
+        /// The process that made the connection, when known.
+        public let process: EntryProcess?
 
-        public init(name: String, source: HostSource?, local: Bool, interface: String? = nil) {
+        public init(name: String, source: HostSource?, local: Bool, interface: String? = nil, process: EntryProcess? = nil) {
             self.name = name
             self.source = source
             self.local = local
             self.interface = interface
+            self.process = process
+        }
+    }
+
+    /// A process as the history keeps it: its shown name, and whether the app's rule matches it itself.
+    public struct EntryProcess: Equatable, Sendable {
+        public let name: String
+        /// The rule matches this process, not one of its ancestors.
+        public let main: Bool
+
+        public init(name: String, main: Bool) {
+            self.name = name
+            self.main = main
         }
     }
 
@@ -143,15 +182,17 @@ public struct DomainHistory: Codable, Equatable, Sendable {
     /// What `flow` is recorded under, one name per connection: the name the app asked for (system,
     /// SNI, DNS); without one, the reverse DNS name (`ptr`, or the flow's own PTR name); without any,
     /// the address of a local connection. Nil for a remote connection without a name.
-    public static func entry(for flow: Flow, ptr: String?, local: Bool, interface: String? = nil) -> Entry? {
+    public static func entry(
+        for flow: Flow, ptr: String?, local: Bool, interface: String? = nil, process: EntryProcess? = nil
+    ) -> Entry? {
         if let host = flow.host, let source = flow.hostSource, source != .ptr, let name = domain(host) {
-            return Entry(name: name, source: source, local: local, interface: interface)
+            return Entry(name: name, source: source, local: local, interface: interface, process: process)
         }
         let reverse = flow.hostSource == .ptr ? flow.host : nil
         if let name = (reverse ?? ptr).flatMap(domain) {
-            return Entry(name: name, source: .ptr, local: local, interface: interface)
+            return Entry(name: name, source: .ptr, local: local, interface: interface, process: process)
         }
-        return local ? Entry(name: flow.remote.description, source: nil, local: true, interface: interface) : nil
+        return local ? Entry(name: flow.remote.description, source: nil, local: true, interface: interface, process: process) : nil
     }
 
     /// Notes a sighting, changing the stored records in place. Returns what changed.
@@ -171,6 +212,9 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             apps[app]?.name = name
             change = .content
         }
+        if let process = entry.process, process.main, apps[app]?.mainProcesses.insert(process.name).inserted == true {
+            change = .content
+        }
         let (record, recordChange) = Self.updated(
             apps[app]?.domains[entry.name], entry: entry, newConnection: newConnection, wentAround: wentAround, at: date
         )
@@ -181,7 +225,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
     /// What `record` with the same arguments would change, without changing anything.
     public func change(app: UUID, name: String, entry: Entry, newConnection: Bool, wentAround: Bool, at date: Date) -> Change {
         guard let group = apps[app] else { return .content }
-        let renamed: Change = group.name != name ? .content : .none
+        var renamed: Change = group.name != name ? .content : .none
+        if let process = entry.process, process.main, !group.mainProcesses.contains(process.name) { renamed = .content }
         let recordChange = Self.updated(
             group.domains[entry.name], entry: entry, newConnection: newConnection, wentAround: wentAround, at: date
         ).change
@@ -195,7 +240,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             let new = DomainRecord(
                 firstSeen: date, lastSeen: date, connections: 1, sources: entry.source.map { [$0] } ?? [],
                 wentAround: wentAround, local: entry.local,
-                interfaces: entry.interface.map { [$0] } ?? []
+                interfaces: entry.interface.map { [$0] } ?? [], processes: entry.process.map { [$0.name] } ?? []
             )
             return (new, .content)
         }
@@ -206,6 +251,10 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         }
         if let source = entry.source, record.sources.insert(source).inserted { change = .content }
         if let interface = entry.interface, record.interfaces.insert(interface).inserted { change = .content }
+        if let process = entry.process, record.processes.count < DomainRecord.maxProcesses,
+           record.processes.insert(process.name).inserted {
+            change = .content
+        }
         if wentAround, !record.wentAround {
             record.wentAround = true
             change = .content
@@ -230,6 +279,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
                 continue
             }
             apps[id]?.name = app.name
+            apps[id]?.mainProcesses.formUnion(app.mainProcesses)
             for (name, theirs) in app.domains {
                 guard let mine = apps[id]?.domains[name] else {
                     apps[id]?.domains[name] = theirs
@@ -239,7 +289,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
                     firstSeen: min(mine.firstSeen, theirs.firstSeen), lastSeen: max(mine.lastSeen, theirs.lastSeen),
                     connections: mine.connections + theirs.connections, sources: mine.sources.union(theirs.sources),
                     wentAround: mine.wentAround || theirs.wentAround, local: mine.local || theirs.local,
-                    interfaces: mine.interfaces.union(theirs.interfaces)
+                    interfaces: mine.interfaces.union(theirs.interfaces),
+                    processes: Set(mine.processes.union(theirs.processes).sorted().prefix(DomainRecord.maxProcesses))
                 )
             }
         }
@@ -261,6 +312,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         let id: UUID
         let name: String
         let domains: [String: DomainRecord]
+        /// Absent in files from before process names.
+        let mainProcesses: Set<String>?
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -276,7 +329,7 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             )
         }
         let stored = try container.decode([StoredApp].self, forKey: .apps)
-        apps = Dictionary(stored.map { ($0.id, AppDomains(name: $0.name, domains: $0.domains)) }, uniquingKeysWith: { first, _ in first })
+        apps = Dictionary(stored.map { ($0.id, AppDomains(name: $0.name, domains: $0.domains, mainProcesses: $0.mainProcesses ?? [])) }, uniquingKeysWith: { first, _ in first })
     }
 
     /// `{"version": 1, "apps": [{"id", "name", "domains": {"github.com": {...}}}]}`, apps by name.
@@ -284,7 +337,10 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(Self.currentVersion, forKey: .version)
         let stored = apps
-            .map { StoredApp(id: $0.key, name: $0.value.name, domains: $0.value.domains) }
+            .map { StoredApp(
+                id: $0.key, name: $0.value.name, domains: $0.value.domains,
+                mainProcesses: $0.value.mainProcesses.isEmpty ? nil : $0.value.mainProcesses
+            ) }
             .sorted { ($0.name, $0.id.uuidString) < ($1.name, $1.id.uuidString) }
         try container.encode(stored, forKey: .apps)
     }

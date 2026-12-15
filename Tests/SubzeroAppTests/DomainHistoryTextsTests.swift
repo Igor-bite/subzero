@@ -20,6 +20,12 @@ struct DomainHistoryTextsTests {
         )
     }
 
+    @Test func processesLine() {
+        #expect(RouteTexts.domainProcesses([]) == nil)
+        #expect(RouteTexts.domainProcesses(["git"]) == "процесс: git")
+        #expect(RouteTexts.domainProcesses(["Cursor", "git"]) == "процессы: Cursor, git")
+    }
+
     @Test func interfacesAreSortedAndOptional() {
         #expect(RouteTexts.domainInterfaces(record()) == nil)
         #expect(RouteTexts.domainInterfaces(record(interfaces: ["en0"])) == "через en0")

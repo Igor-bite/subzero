@@ -89,6 +89,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         let routeMatches: Bool
         let request: ProbeRequest
         let at: TimeInterval
+        let process: String?
     }
 
     private let queue = DispatchQueue(label: "subzero.filter")
@@ -230,6 +231,8 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
             interfaceName != nil
                 && InterfaceTable.interface(owning: local.address, in: snapshot.interfaces)?.name == interfaceName
         } ?? true
+        // Read here: a short-lived process may be gone before the app's next scan.
+        let processName = attribution.displayName(of: process, now: now)
         let flow = Flow(
             pid: process.pid, proto: proto, local: local?.address, localPort: local?.port ?? 0,
             remote: remote.address, remotePort: remote.port, host: host?.host, hostSource: host?.source)
@@ -241,16 +244,18 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
         case .allow(nil):
             return .allow()
         case .allow(let status?):
-            record(flow, rule: rule, interface: interfaceName, status: status, verdict: .allow, held: false)
+            record(flow, rule: rule, interface: interfaceName, status: status, verdict: .allow, held: false, process: processName)
             log.debug("allow \(flow.remote.description, privacy: .public):\(flow.remotePort) pid \(flow.pid) \(String(describing: status), privacy: .public)")
             return allowVerdict(socket.identifier, flow: flow, now: now)
         case .drop(let status):
-            record(flow, rule: rule, interface: interfaceName, status: status, verdict: .drop, held: false)
+            record(flow, rule: rule, interface: interfaceName, status: status, verdict: .drop, held: false, process: processName)
             log.info("drop \(flow.remote.description, privacy: .public):\(flow.remotePort) pid \(flow.pid) via \(interfaceName ?? "?", privacy: .public): \(String(describing: status), privacy: .public)")
             return .drop()
         case .hold(let request):
             guard let service, service.hasClient, heldFlows.count < Self.maxHeld else {
-                record(flow, rule: rule, interface: interfaceName, status: .checking, verdict: .allow, held: false)
+                record(
+                    flow, rule: rule, interface: interfaceName, status: .checking, verdict: .allow, held: false,
+                    process: processName)
                 return allowVerdict(socket.identifier, flow: flow, now: now)
             }
             let asked = heldFlows.values.contains { $0.request == request }
@@ -258,7 +263,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
             held.add(token, request: request, at: now)
             heldFlows[token] = HeldFlow(
                 flow: socket, info: flow, rule: rule, interface: interface, interfaceName: interfaceName,
-                routeMatches: routeMatches, request: request, at: now)
+                routeMatches: routeMatches, request: request, at: now, process: processName)
             if !asked { service.send(probe: request) }
             log.info("hold \(flow.remote.description, privacy: .public):\(flow.remotePort) pid \(flow.pid) until \(request.interface, privacy: .public) is probed")
             return .pause()
@@ -321,7 +326,9 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
             ? NEFilterNewFlowVerdict.drop() : allowVerdict(entry.flow.identifier, flow: entry.info, now: Clock.awake())
         resumeFlow(entry.flow, with: resumed)
         if let status {
-            record(entry.info, rule: entry.rule, interface: entry.interfaceName, status: status, verdict: verdict, held: true)
+            record(
+                entry.info, rule: entry.rule, interface: entry.interfaceName, status: status, verdict: verdict, held: true,
+                process: entry.process)
         }
         log.info("resume \(entry.info.remote.description, privacy: .public):\(entry.info.remotePort) pid \(entry.info.pid): \(verdict.rawValue, privacy: .public), \(status.map { String(describing: $0) } ?? "unchecked", privacy: .public)")
     }
@@ -428,12 +435,13 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
     // MARK: Events
 
     private func record(
-        _ flow: Flow, rule: UUID, interface: String?, status: RouteStatus, verdict: FilterVerdict, held: Bool
+        _ flow: Flow, rule: UUID, interface: String?, status: RouteStatus, verdict: FilterVerdict, held: Bool,
+        process: String?
     ) {
         guard service?.hasClient == true else { return }
         appendBounded(&flowEvents, FilterFlowEvent(
             id: UUID(), at: Date(), pid: flow.pid, rule: rule, flow: flow, interface: interface, status: status,
-            verdict: verdict, held: held))
+            verdict: verdict, held: held, process: process))
     }
 
     private func appendBounded<Event>(_ events: inout [Event], _ event: Event) {

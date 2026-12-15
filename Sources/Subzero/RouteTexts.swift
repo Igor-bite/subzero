@@ -367,6 +367,13 @@ extension RouteTexts {
         return "через " + parts.joined(separator: ", ")
     }
 
+    /// `процессы: Cursor, Cursor Helper (Plugin)`: who made the connections; nil when nothing is worth showing
+    /// (`AppDomains.Row.processes` is empty when only the app's main process connected).
+    static func domainProcesses(_ names: [String]) -> String? {
+        guard !names.isEmpty else { return nil }
+        return (names.count == 1 ? "процесс: " : "процессы: ") + names.joined(separator: ", ")
+    }
+
     static func connections(_ n: Int) -> String {
         "\(n) \(plural(n, "соединение", "соединения", "соединений"))"
     }

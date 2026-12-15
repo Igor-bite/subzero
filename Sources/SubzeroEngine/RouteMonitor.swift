@@ -286,6 +286,8 @@ final class RouteMonitor {
     @ObservationIgnored private var referenceWanted = false
     @ObservationIgnored private var scan: Scan?
     @ObservationIgnored private var owners: [Int32: UUID] = [:]
+    /// The owners' processes as the domain history names them, from the scan's process list.
+    @ObservationIgnored private var ownerProcesses: [Int32: DomainHistory.EntryProcess] = [:]
     @ObservationIgnored private var runningClient: String?
     @ObservationIgnored private var interfaceNameCache: [String: String] = [:]
     /// Paths an app's connection was seen on in the current network, kept for `pathRetention` after the last sighting.
@@ -373,6 +375,7 @@ final class RouteMonitor {
         sequence += 1
         let number = sequence
         let client = ProxyClients.runningClient(in: processes, extra: inputs.config.routeProxyClients)
+        let named = Self.entryProcesses(processes, owners: owners, rules: inputs.config.apps)
         let environment = dependencies.environment
         let source = dependencies.flows
         let pids = Set(owners.keys)
@@ -381,8 +384,21 @@ final class RouteMonitor {
         let known = reuseKey ? lastReadKey : nil
         scanTask = launch { [weak self] in
             let scan = await Self.read(environment: environment, source: source, pids: pids, known: known)
-            await self?.finishScan(scan, owners: owners, client: client, sequence: number)
+            await self?.finishScan(scan, owners: owners, processes: named, client: client, sequence: number)
         }
+    }
+
+    /// The owned processes by pid, named as the domain history keeps them; main when their rule matches them themselves.
+    static func entryProcesses(
+        _ processes: [ProcessRecord], owners: [Int32: UUID], rules: [AppRule]
+    ) -> [Int32: DomainHistory.EntryProcess] {
+        let kinds = Dictionary(rules.map { ($0.id, $0.kind) }, uniquingKeysWith: { first, _ in first })
+        var named: [Int32: DomainHistory.EntryProcess] = [:]
+        for record in processes {
+            guard let rule = owners[record.pid], let kind = kinds[rule] else { continue }
+            named[record.pid] = DomainHistory.EntryProcess(name: record.displayName, main: ProcessMatcher.matches(kind, record))
+        }
+        return named
     }
 
     /// After an IP check: (re)builds the reference paths when the verdict is "allowed"
@@ -633,7 +649,10 @@ final class RouteMonitor {
 
     // MARK: Results (main actor)
 
-    private func finishScan(_ result: Scan, owners: [Int32: UUID], client: String?, sequence number: Int) {
+    private func finishScan(
+        _ result: Scan, owners: [Int32: UUID], processes: [Int32: DomainHistory.EntryProcess], client: String?,
+        sequence number: Int
+    ) {
         scanTask = nil
         guard !Task.isCancelled, isEnabled else { return }
         lastReadKey = result.key
@@ -641,6 +660,7 @@ final class RouteMonitor {
         scan = result
         scanNumber = number
         self.owners = owners
+        ownerProcesses = processes
         runningClient = client
         // Rebuilt, not grown: a gone tunnel must not keep its old name, nor a reconnected one show twice.
         interfaceNameCache = Dictionary(result.interfaces.map { ($0.key, $0.name) }, uniquingKeysWith: { first, _ in first })
@@ -841,6 +861,14 @@ final class RouteMonitor {
         var leaking = Set<UUID>()
         var recentLeaking = Set<UUID>()
         var firmLeaking = Set<UUID>()
+        // The filter names a process as it opens the connection (with its script, even when the scan reads no arguments).
+        var filterNames: [Int32: String] = [:]
+        for (_, entry) in recentFlows { if let name = entry.event.process { filterNames[entry.event.pid] = name } }
+        func process(of pid: Int32, named name: String? = nil) -> DomainHistory.EntryProcess? {
+            let scanned = ownerProcesses[pid]
+            guard let name = name ?? filterNames[pid] ?? scanned?.name else { return nil }
+            return DomainHistory.EntryProcess(name: name, main: scanned?.main ?? false)
+        }
 
         /// The connection's status and path, the same way for a scanned flow and one the filter reported;
         /// takes the fingerprint when it is missing.
@@ -866,7 +894,7 @@ final class RouteMonitor {
         /// Publishes one connection and reacts to it (unless `react` is false).
         func judge(
             _ flow: Flow, id: String, rule: AppRule, interface: NetInterface?, interfaceName: String?, path: PathKey?,
-            status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true
+            status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true, process: DomainHistory.EntryProcess?
         ) {
             let killKey = ConnectionKey(flow, anyLocalPort: true)
             if killedFlows[killKey] != nil { killedFlows[killKey] = now }
@@ -880,7 +908,7 @@ final class RouteMonitor {
             ))
             domains.note(
                 flow, ptr: ptr, rule: rule, status: status, dropped: dropped, holdPTR: filterState == .running,
-                interface: interfaceName, now: now
+                interface: interfaceName, process: process, now: now
             )
             if let path {
                 paths[path, default: ([], false)].apps.insert(rule.name)
@@ -929,7 +957,7 @@ final class RouteMonitor {
             let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
             judge(
                 flow, id: id, rule: rule, interface: interface, interfaceName: interface?.name, path: path,
-                status: status, dropped: false, recent: false
+                status: status, dropped: false, recent: false, process: process(of: flow.pid)
             )
         }
 
@@ -953,7 +981,8 @@ final class RouteMonitor {
             let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
             judge(
                 flow, id: "filter/\(eventID.uuidString)", rule: rule, interface: interface, interfaceName: event.interface,
-                path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready
+                path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready,
+                process: process(of: event.flow.pid, named: event.process)
             )
         }
         if killedFlows.contains(where: { now.timeIntervalSince($0.value) >= Self.recentPeriod }) {

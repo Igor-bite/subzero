@@ -61,7 +61,7 @@ struct DomainHistorySection: View {
             if history.apps.values.allSatisfy(\.domains.isEmpty) {
                 Text(RouteTexts.domainsEmpty).foregroundStyle(.secondary)
             } else {
-                TextField("Поиск", text: $query, prompt: Text("Поиск по доменам"))
+                TextField("Поиск", text: $query, prompt: Text("Поиск по доменам и процессам"))
                 if groups.isEmpty {
                     Text(RouteTexts.domainsNoMatch).foregroundStyle(.secondary)
                 }
@@ -148,6 +148,14 @@ private struct DomainRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let processes = RouteTexts.domainProcesses(row.processes) {
+                    Text(verbatim: processes)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .help(processes)
+                }
             }
             Spacer(minLength: 4)
             if record.local {

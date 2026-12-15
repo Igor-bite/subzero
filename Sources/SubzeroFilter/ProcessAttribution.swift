@@ -30,6 +30,7 @@ final class ProcessAttribution {
 
     private var cache: [ProcessIdentity: (rule: UUID?, at: TimeInterval)] = [:]
     private var paths: [ProcessIdentity: (path: String?, at: TimeInterval)] = [:]
+    private var names: [ProcessIdentity: (name: String?, at: TimeInterval)] = [:]
 
     /// The rules changed: every answer may be wrong now.
     func reset() {
@@ -49,6 +50,22 @@ final class ProcessAttribution {
         if paths.count >= Self.maxEntries { paths.removeAll(keepingCapacity: true) }
         paths[process] = (path, now)
         return path
+    }
+
+    /// The name the app shows for the process (`ProcessRecord.displayName`), cached like paths.
+    func displayName(of process: ProcessIdentity, now: TimeInterval) -> String? {
+        if let hit = names[process], now - hit.at < Self.cacheLifetime { return hit.name }
+        let path = path(of: process, now: now)
+        let exeName = path.map { ($0 as NSString).lastPathComponent }
+        var name: String?
+        if let command = Self.command(of: process.pid) ?? exeName {
+            let arguments = ProcessMatcher.isInterpreter(exeName ?? command) || ProcessMatcher.isInterpreter(command)
+                ? ProcessScanner.arguments(process.pid) ?? [] : []
+            name = ProcessRecord(pid: process.pid, ppid: 0, name: command, path: path, arguments: arguments).displayName
+        }
+        if names.count >= Self.maxEntries { names.removeAll(keepingCapacity: true) }
+        names[process] = (name, now)
+        return name
     }
 
     /// The rule of `process`: the app's pid list first, then the nearest listed ancestor,
