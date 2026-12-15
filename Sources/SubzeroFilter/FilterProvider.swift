@@ -336,15 +336,19 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
 
     func received(snapshot next: FilterSnapshot?, size: Int) {
         heartbeat.beat()
+        // A snapshot this extension cannot read says the old one no longer holds: nothing is
+        // judged until a readable one comes (the app is alive, so everything goes through).
         guard let next else {
-            log.error("snapshot unreadable (\(size) bytes), kept the previous one")
+            log.error("snapshot unreadable (\(size) bytes): letting everything through")
+            forgetSnapshot()
             return
         }
         guard next.version <= FilterSnapshot.currentVersion else {
             if ignoredVersion != next.version {
                 ignoredVersion = next.version
-                log.error("snapshot version \(next.version) is newer than \(FilterSnapshot.currentVersion): ignored, the extension needs an update")
+                log.error("snapshot version \(next.version) is newer than \(FilterSnapshot.currentVersion): letting everything through, the extension needs an update")
             }
+            forgetSnapshot()
             return
         }
         let previous = snapshot
@@ -360,6 +364,13 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
             log.info("snapshot \(next.sequence): enabled \(next.enabled), action \(next.action.rawValue, privacy: .public), hold \(next.hold), rules \(next.rules.count), targets \(next.targets.count), references \(next.context.references.count), fingerprints \(next.fingerprints.count)")
         }
         // A fingerprint may have come with the snapshot, or protection may be off now.
+        for request in Set(heldFlows.values.map(\.request)) { recheck(request, final: false) }
+    }
+
+    /// No snapshot: every flow is let through, held ones too.
+    private func forgetSnapshot() {
+        guard snapshot != nil else { return }
+        snapshot = nil
         for request in Set(heldFlows.values.map(\.request)) { recheck(request, final: false) }
     }
 
