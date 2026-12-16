@@ -232,26 +232,31 @@ enum RouteTexts {
         }
     }
 
-    /// `glab: gitlab.com`
-    static func processEntry(_ e: ProcessRouteAllowEntry) -> String {
-        "\(e.process): \(entry(e.entry))"
+    /// A process rule's action in its picker: `.off` lets the connection through.
+    static func ruleAction(_ a: RouteLeakAction) -> String {
+        a == .off ? "Разрешить" : action(a)
     }
 
-    static let processAllowedTitle = "Мимо VPN только процессу"
+    static let processRulesTitle = "Правила для процессов"
 
-    static let processAllowMenuTitle = "Разрешить мимо VPN только процессу:"
+    static let processRulesEmpty = "Правил нет. Добавьте ниже или кнопкой «Правило» у домена в «Доменах программ»."
 
-    /// Help of the domain's button: what it does, and what is allowed already.
-    static func processAllowHelp(domain: String, processes: [String], allowed: [String]) -> String {
-        let base = processes.count == 1
-            ? (allowed.isEmpty
-                ? "Разрешить \(processes[0]) ходить на \(domain) мимо VPN"
-                : "\(processes[0]) ходит на \(domain) мимо VPN по правилу — нажмите, чтобы убрать")
-            : (allowed.isEmpty
-                ? "Разрешить одному из процессов ходить на \(domain) мимо VPN"
-                : "Мимо VPN на \(domain) разрешено: \(allowed.joined(separator: ", "))")
-        return base + ". Другие процессы — по общему правилу."
+    static let processRulesFooter = "Своё действие для соединений одного процесса защищаемой программы с одним назначением, если они идут мимо VPN: например, разрешить glab ходить на gitlab.com, а остальное из терминала сбрасывать. Все остальные соединения — по общему правилу «Если соединение идёт мимо VPN» выше. Имя процесса — как под доменом в «Доменах программ» («процесс: …»)."
+
+    /// The domain row's button: «Правило», or what the rules for this domain say.
+    static func domainRuleLabel(_ rules: [ProcessRouteRule]) -> String {
+        guard let first = rules.first else { return "Правило" }
+        if rules.count > 1 { return "Правил: \(rules.count)" }
+        return "\(first.process): \(ruleAction(first.action).lowercased())"
     }
+
+    static func domainRuleHelp(domain: String) -> String {
+        "Своё правило для \(domain) и процесса, который к нему ходил: что делать, если соединение пойдёт мимо VPN. Остальные процессы — по общему правилу. Все правила — в разделе «\(processRulesTitle)» выше."
+    }
+
+    static let domainRuleMenuTitle = "Если соединение пойдёт мимо VPN:"
+
+    static let commonRuleChoice = "По общему правилу"
 
     /// A labelled path of the same interface that differs from `key` in one position: a hint, never a label.
     static func similarLabeledPath(to key: PathKey, in paths: [KnownPath]) -> KnownPath? {

@@ -754,16 +754,17 @@ private func twoLeakingApps() -> Rig {
     rig.engine.shutdown()
 }
 
-/// A destination bound to one process (`zsh: …`) is allowed for that process only: the app's main
-/// process going to the same address still goes around the VPN, by the common rule.
+/// A process rule (`zsh → …`) decides for that process only: «Разрешить» lets zsh through while the app's
+/// main process going to the same address still goes around the VPN, by the common rule; removing it
+/// brings zsh back under the common rule.
 @MainActor
-@Test func processBoundDestinationAllowsOnlyThatProcess() async {
+@Test func processRuleAppliesToThatProcessOnly() async {
     let rig = Rig(flows: [leakFlow(), flow(9002, to: leakRemote, via: en0, port: 50_001)], action: .block)
     await rig.start()
     #expect(rig.processes.stopped == [9001, 9002])
 
-    let entry = ProcessRouteAllowEntry(process: "zsh", entry: RouteAllowEntry(parsing: "77.88.0.0/16")!)
-    rig.engine.setProcessDestination(entry, allowed: true, for: rig.cursor)
+    let destination = RouteAllowEntry(parsing: "77.88.0.0/16")!
+    rig.engine.setProcessRule(process: "zsh", destination: destination, action: .off)
 
     #expect(rig.status(9002, leakRemote)?.status == .allowed)
     if case .leak = rig.status(9001, leakRemote)?.status {} else {
@@ -771,11 +772,32 @@ private func twoLeakingApps() -> Rig {
     }
     #expect(rig.processes.stopped == [9001, 9002])
 
-    rig.engine.setProcessDestination(entry, allowed: false, for: rig.cursor)
-    #expect(rig.engine.config.apps.first { $0.id == rig.cursor }?.routeProcessAllowed == [])
+    rig.engine.setProcessRule(process: "zsh", destination: destination, action: .warn)
+    #expect(rig.engine.config.routeProcessRules.count == 1)
+    #expect(rig.engine.config.routeProcessRules.first?.action == .warn)
     if case .leak = rig.status(9002, leakRemote)?.status {} else {
-        Issue.record("taken back: zsh goes by the common rule again")
+        Issue.record("«Предупреждать»: zsh's connection is still a leak, only the reaction changes")
     }
+
+    rig.engine.setProcessRule(process: "zsh", destination: destination, action: nil)
+    #expect(rig.engine.config.routeProcessRules.isEmpty)
+    rig.engine.shutdown()
+}
+
+/// A stricter rule acts where the common setting only warns: «Заморозить программу» for zsh freezes
+/// the app, and a later config edit does not thaw it while the rule stays.
+@MainActor
+@Test func processRuleCanBeStricterThanTheCommonOne() async {
+    let rig = Rig(flows: [flow(9002, to: leakRemote, via: en0, port: 50_001)], action: .warn)
+    await rig.start()
+    #expect(rig.processes.stopped.isEmpty)
+
+    rig.engine.setProcessRule(process: "zsh", destination: RouteAllowEntry(parsing: "77.88.0.0/16")!, action: .block)
+    await rig.tick()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.config.routeProbeDepth = 4
+    #expect(rig.processes.stopped == [9001, 9002])
     rig.engine.shutdown()
 }
 

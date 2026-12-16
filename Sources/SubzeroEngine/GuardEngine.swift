@@ -610,15 +610,15 @@ public final class GuardEngine {
         // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
-    /// Lets a destination bypass the tunnel for one process of an app only, or takes that back.
-    public func setProcessDestination(_ entry: ProcessRouteAllowEntry, allowed: Bool, for app: UUID) {
-        guard let index = config.apps.firstIndex(where: { $0.id == app }) else { return }
-        let present = config.apps[index].routeProcessAllowed.contains(entry)
-        if allowed, !present {
-            config.apps[index].routeProcessAllowed.append(entry)
-        } else if !allowed, present {
-            config.apps[index].routeProcessAllowed.removeAll { $0 == entry }
+    /// Sets the user's rule for `process` and `destination` (one per pair), or removes it when `action` is nil.
+    public func setProcessRule(process: String, destination: RouteAllowEntry, action: RouteLeakAction?) {
+        let pair = ProcessRouteRule(process: process, destination: destination, action: action ?? .off)
+        if let index = config.routeProcessRules.firstIndex(where: { $0.samePair(pair) }) {
+            if let action { config.routeProcessRules[index].action = action } else { config.routeProcessRules.remove(at: index) }
+        } else if action != nil {
+            config.routeProcessRules.append(pair)
         }
+        // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
     /// Forgets the domains of one app, or of all of them when `app` is nil. Saved right away.
@@ -908,7 +908,10 @@ public final class GuardEngine {
             }
             if old.routeProbeDepth != config.routeProbeDepth { routes.depthChanged() }
         }
-        if config.routeLeakAction != .block { releaseRouteFreezes() }
+        // Nothing freezes for a route any more: neither the common action nor a process rule.
+        if config.routeLeakAction != .block, !config.routeProcessRules.contains(where: { $0.action == .block }) {
+            releaseRouteFreezes()
+        }
         tick()
         reconcile(force: true)
         // Builds the reference when the monitor was just turned on (or the depth changed), then re-judges.
@@ -916,7 +919,7 @@ public final class GuardEngine {
         routes.evaluate()
         // An allow-list edit, from `allowDestination` or straight in the config, thaws apps that no longer leak.
         if old.routeAllowed != config.routeAllowed || old.apps.map(\.routeAllowed) != config.apps.map(\.routeAllowed)
-            || old.apps.map(\.routeProcessAllowed) != config.apps.map(\.routeProcessAllowed) {
+            || old.routeProcessRules != config.routeProcessRules {
             releaseResolvedRouteFreezes()
         }
     }

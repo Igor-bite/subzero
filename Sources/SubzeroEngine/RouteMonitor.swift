@@ -874,12 +874,14 @@ final class RouteMonitor {
         /// takes the fingerprint when it is missing.
         func assess(
             _ flow: Flow, rule: AppRule, interface: NetInterface?, routeMatches: Bool, process: String?
-        ) -> (status: RouteStatus, path: PathKey?) {
+        ) -> (status: RouteStatus, path: PathKey?, action: RouteLeakAction) {
+            let effect = ProcessRuleEffect(
+                rules: config.routeProcessRules, process: process, flow: flow, appAllowed: rule.routeAllowed, action: action)
             let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
             let fingerprint = probeKey.flatMap { fresh($0, now: now) } ?? .unknown
             let status = routeStatus(
                 flow: flow, interface: interface, routeMatchesFlow: routeMatches, fingerprint: fingerprint,
-                appAllowed: rule.routeAllowed(forProcess: process), context: context
+                appAllowed: effect.allowed, context: context
             )
             var path: PathKey?
             if case .known(let known) = fingerprint, let interface { path = PathKey(interface: interface.key, fingerprint: known) }
@@ -888,13 +890,14 @@ final class RouteMonitor {
             if fingerprint == .unknown, routeMatches, let probeKey, status == .checking || status == .leak(auto: true) {
                 requestProbe(probeKey, depth: config.routeProbeDepth)
             }
-            return (status, path)
+            return (status, path, effect.action)
         }
 
         /// Publishes one connection and reacts to it (unless `react` is false).
         func judge(
             _ flow: Flow, id: String, rule: AppRule, interface: NetInterface?, interfaceName: String?, path: PathKey?,
-            status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true, process: DomainHistory.EntryProcess?
+            status: RouteStatus, dropped: Bool, recent: Bool, react: Bool = true, process: DomainHistory.EntryProcess?,
+            action: RouteLeakAction
         ) {
             let killKey = ConnectionKey(flow, anyLocalPort: true)
             if killedFlows[killKey] != nil { killedFlows[killKey] = now }
@@ -955,11 +958,11 @@ final class RouteMonitor {
             let interface = flow.local.flatMap { InterfaceTable.interface(owning: $0, in: interfaces) }
             let routeMatches = interface != nil && scan?.routes[flow.remote] == interface?.name
             let owner = process(of: flow.pid)
-            let (status, path) = assess(
+            let (status, path, flowAction) = assess(
                 flow, rule: rule, interface: interface, routeMatches: routeMatches, process: owner?.name)
             judge(
                 flow, id: id, rule: rule, interface: interface, interfaceName: interface?.name, path: path,
-                status: status, dropped: false, recent: false, process: owner
+                status: status, dropped: false, recent: false, process: owner, action: flowAction
             )
         }
 
@@ -981,12 +984,12 @@ final class RouteMonitor {
             let routeMatches = interface != nil
                 && (flow.local.map { InterfaceTable.interface(owning: $0, in: interfaces)?.name == event.interface } ?? true)
             let owner = process(of: event.flow.pid, named: event.process)
-            let (status, path) = assess(
+            let (status, path, flowAction) = assess(
                 flow, rule: rule, interface: interface, routeMatches: routeMatches, process: owner?.name)
             judge(
                 flow, id: "filter/\(eventID.uuidString)", rule: rule, interface: interface, interfaceName: event.interface,
                 path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready,
-                process: owner
+                process: owner, action: flowAction
             )
         }
         if killedFlows.contains(where: { now.timeIntervalSince($0.value) >= Self.recentPeriod }) {
@@ -1145,7 +1148,7 @@ final class RouteMonitor {
             enabled: config.routeMonitor && !inputs.paused && judging.ready, action: config.routeLeakAction,
             hold: config.routeHoldUntilKnown, rules: config.apps, targets: targets, context: judging.context,
             fingerprints: known, interfaces: judging.interfaces, networkID: judging.network,
-            sequence: lastSnapshot?.sequence ?? 0
+            sequence: lastSnapshot?.sequence ?? 0, processRules: config.routeProcessRules
         )
     }
 

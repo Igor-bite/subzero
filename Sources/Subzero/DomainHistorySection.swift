@@ -40,13 +40,16 @@ enum DomainHistoryList {
             .sorted { ($0.0, $0.1.name, $0.1.id.uuidString) < ($1.0, $1.1.name, $1.1.id.uuidString) }
             .map(\.1)
     }
-    /// What the domain's button can bind to a process: the domain as an exact name, one entry per process
-    /// that connected to it, by name. None for a reverse DNS name (it never allows anything) or an address.
-    static func processOptions(_ row: AppDomains.Row) -> [ProcessRouteAllowEntry] {
-        guard !row.record.isHint, let entry = RouteAllowEntry(parsing: row.domain), entry.kind == .domain else { return [] }
-        return row.record.processes
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { ProcessRouteAllowEntry(process: $0, entry: entry) }
+
+    /// What a process rule for this row would cover: the domain as an exact name, and the processes that
+    /// connected to it, by name. Nil for a reverse DNS name (it never matches a rule), an address, or a
+    /// domain no process name was kept for.
+    static func ruleTarget(_ row: AppDomains.Row) -> (destination: RouteAllowEntry, processes: [String])? {
+        guard !row.record.isHint, let entry = RouteAllowEntry(parsing: row.domain), entry.kind == .domain,
+              !row.record.processes.isEmpty
+        else { return nil }
+        let processes = row.record.processes.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return (entry, processes)
     }
 }
 
@@ -79,21 +82,10 @@ struct DomainHistorySection: View {
                 }
                 ForEach(groups) { group in
                     DisclosureGroup(isExpanded: expansion(of: group)) {
-                        let rule = engine.config.apps.first { $0.id == group.id }
                         ForEach(group.rows, id: \.domain) { row in
                             // Relative times move on even when nothing new comes in.
                             TimelineView(.everyMinute) { context in
-                                DomainRow(row: row, now: context.date) {
-                                    // A removed rule has nothing to keep the entry in.
-                                    if let rule {
-                                        ProcessAllowButton(
-                                            domain: row.domain, options: DomainHistoryList.processOptions(row),
-                                            allowed: Set(rule.routeProcessAllowed)
-                                        ) { entry, on in
-                                            engine.setProcessDestination(entry, allowed: on, for: rule.id)
-                                        }
-                                    }
-                                }
+                                DomainRow(row: row, now: context.date) { ruleButton(for: row) }
                             }
                         }
                         HStack {
@@ -134,6 +126,19 @@ struct DomainHistorySection: View {
             Button("Очистить", role: .destructive) { engine.clearDomainHistory(app: nil) }
         } message: {
             Text(RouteTexts.clearDomainsMessage)
+        }
+    }
+
+    /// «Правило» for a domain some process name was kept for.
+    @ViewBuilder
+    private func ruleButton(for row: AppDomains.Row) -> some View {
+        if let target = DomainHistoryList.ruleTarget(row) {
+            ProcessRuleButton(
+                domain: row.domain, destination: target.destination, processes: target.processes,
+                rules: engine.config.routeProcessRules
+            ) { process, action in
+                engine.setProcessRule(process: process, destination: target.destination, action: action)
+            }
         }
     }
 
@@ -208,48 +213,55 @@ private struct DomainRow<Accessory: View>: View {
     }
 }
 
-/// «+» next to a domain: lets one of the processes that connected to it go there around the VPN
-/// (`glab: gitlab.com`). One process: a click toggles it; several: a menu of them.
-private struct ProcessAllowButton: View {
+/// «Правило» next to a domain: the user's own action for one of the processes that connected to it,
+/// if such a connection goes around the VPN. Shows what is set once something is.
+private struct ProcessRuleButton: View {
     let domain: String
-    let options: [ProcessRouteAllowEntry]
-    let allowed: Set<ProcessRouteAllowEntry>
-    let set: (ProcessRouteAllowEntry, Bool) -> Void
+    let destination: RouteAllowEntry
+    let processes: [String]
+    let rules: [ProcessRouteRule]
+    let set: (String, RouteLeakAction?) -> Void
 
     var body: some View {
-        if !options.isEmpty {
-            let on = options.filter { allowed.contains($0) }
-            let help = RouteTexts.processAllowHelp(
-                domain: domain, processes: options.map(\.process), allowed: on.map(\.process))
-            Group {
-                if options.count == 1, let only = options.first {
-                    Button { set(only, on.isEmpty) } label: { icon(on: !on.isEmpty) }
-                        .buttonStyle(.plain)
-                } else {
-                    Menu {
-                        Section(RouteTexts.processAllowMenuTitle) {
-                            ForEach(options, id: \.self) { option in
-                                Toggle(
-                                    option.process,
-                                    isOn: Binding(get: { allowed.contains(option) }, set: { set(option, $0) })
-                                )
-                            }
-                        }
-                    } label: {
-                        icon(on: !on.isEmpty)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
+        let current = rules.filter { $0.destination == destination && processes.contains($0.process) }
+        Menu {
+            if processes.count == 1, let only = processes.first {
+                choices(for: only, title: "\(only) → \(domain). \(RouteTexts.domainRuleMenuTitle)")
+            } else {
+                Text(RouteTexts.domainRuleMenuTitle)
+                ForEach(processes, id: \.self) { process in
+                    Menu(label(for: process)) { choices(for: process, title: "\(process) → \(domain)") }
                 }
             }
-            .help(help)
-            .accessibilityLabel(help)
+        } label: {
+            Label(RouteTexts.domainRuleLabel(current), systemImage: current.isEmpty ? "slider.horizontal.3" : "checkmark.shield.fill")
+                .font(.caption)
         }
+        .menuStyle(.button)
+        .buttonStyle(.bordered)
+        .controlSize(.mini)
+        .tint(current.isEmpty ? nil : .teal)
+        .fixedSize()
+        .help(RouteTexts.domainRuleHelp(domain: domain))
     }
 
-    private func icon(on: Bool) -> some View {
-        Image(systemName: on ? "checkmark.shield.fill" : "plus.circle")
-            .foregroundStyle(on ? Color.teal : Color.secondary)
+    private func rule(for process: String) -> ProcessRouteRule? {
+        rules.first { $0.process == process && $0.destination == destination }
+    }
+
+    private func label(for process: String) -> String {
+        rule(for: process).map { "\(process) — \(RouteTexts.ruleAction($0.action).lowercased())" } ?? process
+    }
+
+    @ViewBuilder
+    private func choices(for process: String, title: String) -> some View {
+        Picker(title, selection: Binding(get: { rule(for: process)?.action }, set: { set(process, $0) })) {
+            Text(RouteTexts.commonRuleChoice).tag(RouteLeakAction?.none)
+            Divider()
+            ForEach(RouteLeakAction.allCases, id: \.self) { action in
+                Text(RouteTexts.ruleAction(action)).tag(Optional(action))
+            }
+        }
+        .pickerStyle(.inline)
     }
 }

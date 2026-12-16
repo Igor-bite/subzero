@@ -26,25 +26,32 @@ struct DomainHistoryTextsTests {
         #expect(RouteTexts.domainProcesses(["Cursor", "git"]) == "процессы: Cursor, git")
     }
 
-    @Test func processBoundEntryText() {
-        let entry = ProcessRouteAllowEntry(process: "glab", entry: RouteAllowEntry(parsing: "gitlab.com")!)
-        #expect(RouteTexts.processEntry(entry) == "glab: gitlab.com")
+    @Test func processRuleTexts() {
+        let gitlab = RouteAllowEntry(parsing: "gitlab.com")!
+        #expect(RouteTexts.ruleAction(.off) == "Разрешить")
+        #expect(RouteTexts.ruleAction(.drop) == "Сбросить соединение")
+        #expect(RouteTexts.domainRuleLabel([]) == "Правило")
+        #expect(RouteTexts.domainRuleLabel([ProcessRouteRule(process: "glab", destination: gitlab, action: .off)]) == "glab: разрешить")
+        #expect(RouteTexts.domainRuleLabel([
+            ProcessRouteRule(process: "glab", destination: gitlab, action: .off),
+            ProcessRouteRule(process: "git", destination: gitlab, action: .drop),
+        ]) == "Правил: 2")
     }
 
-    /// The domain's button offers each process that connected to it, by name; nothing for a PTR hint or an address.
-    @Test func processOptionsOfARow() {
+    /// The domain's button covers each process that connected to it, by name; nothing for a PTR hint,
+    /// an address, or a domain without process names.
+    @Test func ruleTargetOfARow() throws {
         func row(_ domain: String, sources: Set<HostSource> = [.sni], processes: Set<String>) -> AppDomains.Row {
             var r = record(sources: sources)
             r.processes = processes
             return AppDomains(name: "Terminal", domains: [domain: r]).rows()[0]
         }
-        let gitlab = RouteAllowEntry(kind: .domain, value: "gitlab.com")
-        #expect(DomainHistoryList.processOptions(row("gitlab.com", processes: ["glab", "git"])) == [
-            ProcessRouteAllowEntry(process: "git", entry: gitlab), ProcessRouteAllowEntry(process: "glab", entry: gitlab),
-        ])
-        #expect(DomainHistoryList.processOptions(row("gitlab.com", processes: [])).isEmpty)
-        #expect(DomainHistoryList.processOptions(row("host.example.net", sources: [.ptr], processes: ["glab"])).isEmpty)
-        #expect(DomainHistoryList.processOptions(row("192.168.1.5", sources: [], processes: ["glab"])).isEmpty)
+        let target = try #require(DomainHistoryList.ruleTarget(row("gitlab.com", processes: ["glab", "git"])))
+        #expect(target.destination == RouteAllowEntry(kind: .domain, value: "gitlab.com"))
+        #expect(target.processes == ["git", "glab"])
+        #expect(DomainHistoryList.ruleTarget(row("gitlab.com", processes: [])) == nil)
+        #expect(DomainHistoryList.ruleTarget(row("host.example.net", sources: [.ptr], processes: ["glab"])) == nil)
+        #expect(DomainHistoryList.ruleTarget(row("192.168.1.5", sources: [], processes: ["glab"])) == nil)
     }
 
     @Test func interfacesAreSortedAndOptional() {

@@ -61,19 +61,52 @@ public struct RouteAllowEntry: Codable, Hashable, Sendable {
     }
 }
 
-/// A destination allowed to bypass the tunnel for one process of an app only (`glab: gitlab.com`).
-/// Any other process of the app going there is judged as usual.
-public struct ProcessRouteAllowEntry: Codable, Hashable, Sendable {
+/// The user's own rule for one process of a protected program and one destination
+/// (`glab` → `gitlab.com`): what to do when such a connection goes around the VPN, in place of
+/// the common `routeLeakAction`. `.off` lets it through like an allow-list entry. Any other process
+/// going there, or this process going elsewhere, is judged by the common setting.
+public struct ProcessRouteRule: Codable, Hashable, Identifiable, Sendable {
+    public var id: UUID
     /// The process's shown name (`ProcessRecord.displayName`), compared exactly.
-    public let process: String
-    public let entry: RouteAllowEntry
+    public var process: String
+    public var destination: RouteAllowEntry
+    public var action: RouteLeakAction
 
-    public init(process: String, entry: RouteAllowEntry) {
+    public init(id: UUID = UUID(), process: String, destination: RouteAllowEntry, action: RouteLeakAction) {
+        self.id = id
         self.process = process
-        self.entry = entry
+        self.destination = destination
+        self.action = action
     }
 
-    public func applies(to process: String?) -> Bool {
-        process == self.process
+    public func matches(process: String?, flow: Flow) -> Bool {
+        guard let process, process == self.process else { return false }
+        return destination.matches(host: flow.host, hostSource: flow.hostSource, ip: flow.remote)
+    }
+
+    /// Same process and destination: one rule per pair.
+    public func samePair(_ other: ProcessRouteRule) -> Bool {
+        process == other.process && destination == other.destination
+    }
+}
+
+/// How the process rules change one connection's judgement.
+public struct ProcessRuleEffect: Equatable, Sendable {
+    /// The app's allow-list, plus the rule's destination when the rule lets it through.
+    public let allowed: [RouteAllowEntry]
+    /// What to do if it goes around the VPN.
+    public let action: RouteLeakAction
+    public let rule: ProcessRouteRule?
+
+    /// The first rule for `process` and `flow` wins; without one, the app's list and the common action.
+    public init(rules: [ProcessRouteRule], process: String?, flow: Flow, appAllowed: [RouteAllowEntry], action: RouteLeakAction) {
+        let rule = rules.first { $0.matches(process: process, flow: flow) }
+        self.rule = rule
+        if let rule, rule.action == .off {
+            allowed = appAllowed + [rule.destination]
+        } else {
+            allowed = appAllowed
+        }
+        self.action = rule?.action ?? action
     }
 }

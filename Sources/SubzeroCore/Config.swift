@@ -7,29 +7,20 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
     public var enabled: Bool
     /// Route allow-list entries that apply to this app only.
     public var routeAllowed: [RouteAllowEntry]
-    /// Route allow-list entries that apply to one named process of this app only.
-    public var routeProcessAllowed: [ProcessRouteAllowEntry]
 
-    public init(
-        id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true, routeAllowed: [RouteAllowEntry] = [],
-        routeProcessAllowed: [ProcessRouteAllowEntry] = []
-    ) {
+    public init(id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true, routeAllowed: [RouteAllowEntry] = []) {
         self.id = id
         self.name = name
         self.kind = kind
         self.enabled = enabled
         self.routeAllowed = routeAllowed
-        self.routeProcessAllowed = routeProcessAllowed
     }
 
-    /// What this app's connection made by `process` may bypass the tunnel to: the app's own entries,
-    /// plus those bound to that process. An unknown process gets only the app's own.
-    public func routeAllowed(forProcess process: String?) -> [RouteAllowEntry] {
-        guard let process, !routeProcessAllowed.isEmpty else { return routeAllowed }
-        return routeAllowed + routeProcessAllowed.filter { $0.applies(to: process) }.map(\.entry)
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, enabled, routeAllowed
     }
 
-    // Tolerates a missing `routeAllowed` / `routeProcessAllowed` so older config files keep loading.
+    // Tolerates a missing `routeAllowed` so older config files keep loading.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -37,7 +28,24 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
         kind = try c.decode(AppRuleKind.self, forKey: .kind)
         enabled = try c.decode(Bool.self, forKey: .enabled)
         routeAllowed = RouteAllowEntry.lossyList(in: c, forKey: .routeAllowed)
-        routeProcessAllowed = ProcessRouteAllowEntry.lossyList(in: c, forKey: .routeProcessAllowed)
+    }
+}
+
+/// 0.10.0 kept process-bound allow entries in each app's rule (`routeProcessAllowed`); read once
+/// to become `GuardConfig.routeProcessRules` that let the connection through.
+private struct LegacyProcessAllowed: Decodable {
+    struct Entry: Decodable {
+        let process: String
+        let entry: RouteAllowEntry
+    }
+
+    let entries: [Entry]
+
+    private enum CodingKeys: String, CodingKey { case routeProcessAllowed }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = Entry.lossyList(in: c, forKey: .routeProcessAllowed)
     }
 }
 
@@ -51,7 +59,7 @@ extension Decodable {
 }
 
 /// A value that may fail to decode without failing the list around it.
-private struct Lossy<Value: Decodable>: Decodable {
+struct Lossy<Value: Decodable>: Decodable {
     let value: Value?
 
     init(from decoder: Decoder) throws {
@@ -107,6 +115,8 @@ public struct GuardConfig: Codable, Equatable, Sendable {
     public var routeAllowed: [RouteAllowEntry] = []
     /// Names of VPN/proxy clients whose own traffic is not judged.
     public var routeProxyClients: [String] = []
+    /// The user's rules for one process and one destination, in place of `routeLeakAction`.
+    public var routeProcessRules: [ProcessRouteRule] = []
 
     public init() {}
 
@@ -150,6 +160,13 @@ extension GuardConfig {
         routeProbeDepth = min(6, max(2, try c.decodeIfPresent(Int.self, forKey: .routeProbeDepth) ?? d.routeProbeDepth))
         routeAllowed = RouteAllowEntry.lossyList(in: c, forKey: .routeAllowed)
         routeProxyClients = try c.decodeIfPresent([String].self, forKey: .routeProxyClients) ?? d.routeProxyClients
+        var rules = ProcessRouteRule.lossyList(in: c, forKey: .routeProcessRules)
+        let legacy = (try? c.decodeIfPresent([Lossy<LegacyProcessAllowed>].self, forKey: .apps)) ?? []
+        for item in legacy.compactMap(\.value).flatMap(\.entries) {
+            let rule = ProcessRouteRule(process: item.process, destination: item.entry, action: .off)
+            if !rules.contains(where: { $0.samePair(rule) }) { rules.append(rule) }
+        }
+        routeProcessRules = rules
     }
 }
 

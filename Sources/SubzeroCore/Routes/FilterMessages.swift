@@ -29,6 +29,8 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
     public var hold: Bool
     /// The protected programs, as in the config.
     public var rules: [AppRule]
+    /// The user's process rules (`GuardConfig.routeProcessRules`).
+    public var processRules: [ProcessRouteRule]
     /// Current pids of protected programs → their rule: the fast path for matching.
     public var targets: [Int32: UUID]
     public var context: RouteContext
@@ -42,9 +44,11 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
     public init(
         enabled: Bool, action: RouteLeakAction, hold: Bool, rules: [AppRule], targets: [Int32: UUID],
         context: RouteContext, fingerprints: [FingerprintKey: FingerprintState], interfaces: [NetInterface],
-        networkID: String, sequence: UInt64, version: Int = FilterSnapshot.currentVersion
+        networkID: String, sequence: UInt64, version: Int = FilterSnapshot.currentVersion,
+        processRules: [ProcessRouteRule] = []
     ) {
         self.version = version
+        self.processRules = processRules
         self.enabled = enabled
         self.action = action
         self.hold = hold
@@ -58,7 +62,7 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, enabled, action, hold, rules, targets, context, fingerprints, interfaces, networkID, sequence
+        case version, enabled, action, hold, rules, processRules, targets, context, fingerprints, interfaces, networkID, sequence
     }
 
     // A peer from before versioning sends no version: that is version 1.
@@ -69,6 +73,7 @@ public struct FilterSnapshot: Codable, Equatable, Sendable {
         action = try c.decode(RouteLeakAction.self, forKey: .action)
         hold = try c.decode(Bool.self, forKey: .hold)
         rules = try c.decode([AppRule].self, forKey: .rules)
+        processRules = ProcessRouteRule.lossyList(in: c, forKey: .processRules)
         targets = try c.decode([Int32: UUID].self, forKey: .targets)
         context = try c.decode(RouteContext.self, forKey: .context)
         fingerprints = try c.decode([FingerprintKey: FingerprintState].self, forKey: .fingerprints)

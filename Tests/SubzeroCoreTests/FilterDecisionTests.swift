@@ -28,7 +28,7 @@ import Testing
 
     private func snapshot(
         enabled: Bool = true, action: RouteLeakAction = .drop, hold: Bool = true,
-        routeAllowed: [RouteAllowEntry] = [], routeProcessAllowed: [ProcessRouteAllowEntry] = [], ruleEnabled: Bool = true,
+        routeAllowed: [RouteAllowEntry] = [], processRules: [ProcessRouteRule] = [], ruleEnabled: Bool = true,
         references: [PathKey]? = nil, referenceAllowed: Bool = true, labels: [PathKey: PathLabel] = [:],
         allowed: [RouteAllowEntry] = [], proxyInterfaces: [String: String] = [:],
         fingerprints: [FingerprintKey: FingerprintState] = [:]
@@ -37,13 +37,13 @@ import Testing
             enabled: enabled, action: action, hold: hold,
             rules: [AppRule(
                 id: ruleID, name: "Telegram", kind: .bundle(path: "/Applications/Telegram.app"),
-                enabled: ruleEnabled, routeAllowed: routeAllowed, routeProcessAllowed: routeProcessAllowed)],
+                enabled: ruleEnabled, routeAllowed: routeAllowed)],
             targets: [42: ruleID],
             context: RouteContext(
                 references: references ?? [tunnelReference], referenceAllowed: referenceAllowed, labels: labels,
                 allowed: allowed, proxyInterfaces: proxyInterfaces),
             fingerprints: fingerprints, interfaces: [en0, utun], networkID: "gw:192.168.88.1@aa:bb:cc:dd:ee:ff",
-            sequence: 7)
+            sequence: 7, processRules: processRules)
     }
 
     private func decide(
@@ -227,19 +227,47 @@ import Testing
         }
     }
 
-    /// `glab: gitlab.com`: allowed for glab only; another process of the app to the same name is dropped
-    /// by the common rule, and so is a flow whose process is unknown.
-    @Test func processBoundEntryAppliesToThatProcessOnly() {
+    private func rule(_ process: String, _ destination: String, _ action: RouteLeakAction) -> ProcessRouteRule {
+        ProcessRouteRule(process: process, destination: RouteAllowEntry(parsing: destination)!, action: action)
+    }
+
+    /// `glab → gitlab.com: Разрешить`: allowed for glab only; another process of the app to the same name
+    /// is dropped by the common rule, and so is a flow whose process is unknown or glab elsewhere.
+    @Test func processRuleThatAllows() {
         let gitlab = flow(to: "85.2.2.2", host: "gitlab.com", hostSource: .sni)
-        let bound = snapshot(routeProcessAllowed: [
-            ProcessRouteAllowEntry(process: "glab", entry: RouteAllowEntry(parsing: "gitlab.com")!),
-        ])
-        #expect(decide(gitlab, on: en0, snapshot: bound, process: "glab") == .allow(.allowed))
-        #expect(decide(gitlab, on: en0, snapshot: bound, process: "git") == .drop(.leak(auto: true)))
-        #expect(decide(gitlab, on: en0, snapshot: bound) == .drop(.leak(auto: true)))
-        // The same process to another name: the common rule too.
+        let rules = snapshot(processRules: [rule("glab", "gitlab.com", .off)])
+        #expect(decide(gitlab, on: en0, snapshot: rules, process: "glab") == .allow(.allowed))
+        #expect(decide(gitlab, on: en0, snapshot: rules, process: "git") == .drop(.leak(auto: true)))
+        #expect(decide(gitlab, on: en0, snapshot: rules) == .drop(.leak(auto: true)))
         let github = flow(to: "85.2.2.2", host: "github.com", hostSource: .sni)
-        #expect(decide(github, on: en0, snapshot: bound, process: "glab") == .drop(.leak(auto: true)))
+        #expect(decide(github, on: en0, snapshot: rules, process: "glab") == .drop(.leak(auto: true)))
+    }
+
+    /// A rule's action replaces the common one for its pair, both ways: softer and stricter.
+    @Test func processRuleActionReplacesTheCommonOne() {
+        let gitlab = flow(to: "85.2.2.2", host: "gitlab.com", hostSource: .sni)
+        let softer = snapshot(action: .drop, processRules: [rule("glab", "gitlab.com", .warn)])
+        #expect(decide(gitlab, on: en0, snapshot: softer, process: "glab") == .allow(.leak(auto: true)))
+        #expect(decide(gitlab, on: en0, snapshot: softer, process: "git") == .drop(.leak(auto: true)))
+
+        let stricter = snapshot(action: .warn, processRules: [rule("glab", "*.gitlab.com", .drop)])
+        let registry = flow(to: "85.2.2.2", host: "registry.gitlab.com", hostSource: .sni)
+        #expect(decide(registry, on: en0, snapshot: stricter, process: "glab") == .drop(.leak(auto: true)))
+        #expect(decide(registry, on: en0, snapshot: stricter, process: "git") == .allow(.leak(auto: true)))
+        // With the app gone, the rule's action still decides what passes.
+        #expect(decide(registry, on: en0, snapshot: stricter, appAlive: false, process: "glab") == .drop(.leak(auto: true)))
+        #expect(decide(registry, on: en0, snapshot: stricter, appAlive: false, process: "git") == .allow(.leak(auto: true)))
+    }
+
+    /// The snapshot carries the rules to the extension; one from an older app has none.
+    @Test func snapshotCarriesProcessRules() throws {
+        let original = snapshot(processRules: [rule("glab", "gitlab.com", .kill)])
+        let back = try JSONDecoder().decode(FilterSnapshot.self, from: JSONEncoder().encode(original))
+        #expect(back.processRules == original.processRules)
+        var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+        json["processRules"] = nil
+        let older = try JSONDecoder().decode(FilterSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(older.processRules.isEmpty)
     }
 
     // MARK: - Wire format

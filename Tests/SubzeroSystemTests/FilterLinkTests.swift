@@ -112,8 +112,8 @@ import Testing
         // The field names are the contract with an extension of another build.
         let object = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(object.keys) == [
-            "version", "enabled", "action", "hold", "rules", "targets", "context", "fingerprints", "interfaces",
-            "networkID", "sequence",
+            "version", "enabled", "action", "hold", "rules", "processRules", "targets", "context", "fingerprints",
+            "interfaces", "networkID", "sequence",
         ])
         #expect(object["version"] as? Int == FilterSnapshot.currentVersion)
 

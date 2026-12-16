@@ -59,6 +59,14 @@ struct RoutesTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section {
+                ProcessRuleRows(rules: $engine.config.routeProcessRules)
+            } header: {
+                Label { Text(RouteTexts.processRulesTitle) } icon: { IconTile(symbol: "terminal.fill", color: .purple) }
+            } footer: {
+                Text(RouteTexts.processRulesFooter).font(.caption).foregroundStyle(.secondary)
+            }
+
             DomainHistorySection(engine: engine)
         }
         .formStyle(.grouped)
@@ -266,13 +274,10 @@ struct RouteAllowRows: View {
 /// The app's own allowed destinations, in its card under «Программы».
 struct AppRouteAllowed: View {
     @Binding var entries: [RouteAllowEntry]
-    @Binding var processEntries: [ProcessRouteAllowEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if !entries.isEmpty {
-                Text("Разрешено мимо VPN").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            }
+            Text("Разрешено мимо VPN").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(entries, id: \.self) { entry in
                 HStack(spacing: 6) {
                     Image(systemName: entry.kind == .network ? "number" : "globe")
@@ -289,30 +294,71 @@ struct AppRouteAllowed: View {
                     .help("Убрать")
                 }
             }
-            if !processEntries.isEmpty {
-                Text(RouteTexts.processAllowedTitle).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    .help("Остальные процессы программы ходят на эти домены по общему правилу.")
-            }
-            ForEach(processEntries, id: \.self) { entry in
-                HStack(spacing: 6) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.teal)
-                    Text(RouteTexts.processEntry(entry)).font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 4)
-                    Button {
-                        processEntries.removeAll { $0 == entry }
-                    } label: {
-                        Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Убрать")
-                }
-            }
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 6)
         .background(Chamfer(cut: 4).fill(Arcade.night.opacity(0.45)))
+    }
+}
+
+/// The user's process rules: «процесс → назначение» with the action for it, and a row to add one.
+struct ProcessRuleRows: View {
+    @Binding var rules: [ProcessRouteRule]
+    @State private var process = ""
+    @State private var destination = ""
+    @State private var action = RouteLeakAction.off
+
+    private var parsed: RouteAllowEntry? { RouteAllowEntry(parsing: destination) }
+    private var trimmedProcess: String { process.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canAdd: Bool { !trimmedProcess.isEmpty && parsed != nil }
+
+    var body: some View {
+        if rules.isEmpty {
+            Text(RouteTexts.processRulesEmpty).font(.callout).foregroundStyle(.secondary)
+        }
+        ForEach($rules) { $rule in
+            HStack(spacing: 8) {
+                Text(rule.process).font(.body.monospaced()).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "arrow.right").font(.caption).foregroundStyle(.secondary)
+                Text(RouteTexts.entry(rule.destination)).font(.body.monospaced()).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 8)
+                Picker("", selection: $rule.action) {
+                    ForEach(RouteLeakAction.allCases, id: \.self) { Text(RouteTexts.ruleAction($0)).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                IconButton(symbol: "minus", color: Palette.danger, help: "Убрать правило") {
+                    rules.removeAll { $0.id == rule.id }
+                }
+            }
+        }
+        HStack {
+            TextField("Процесс", text: $process, prompt: Text("glab"))
+                .frame(maxWidth: 140)
+            TextField("Назначение", text: $destination, prompt: Text("gitlab.com или *.gitlab.com"))
+                .onSubmit(add)
+            Picker("", selection: $action) {
+                ForEach(RouteLeakAction.allCases, id: \.self) { Text(RouteTexts.ruleAction($0)).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
+            Button("Добавить", action: add)
+                .buttonStyle(.borderedProminent)
+                .tint(.purple)
+                .disabled(!canAdd)
+        }
+    }
+
+    private func add() {
+        guard canAdd, let entry = parsed else { return }
+        let rule = ProcessRouteRule(process: trimmedProcess, destination: entry, action: action)
+        if let index = rules.firstIndex(where: { $0.samePair(rule) }) {
+            rules[index].action = action
+        } else {
+            rules.append(rule)
+        }
+        process = ""
+        destination = ""
+        action = .off
     }
 }
