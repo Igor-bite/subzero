@@ -17,8 +17,10 @@ private final class FakeFeed: ReleaseFetching, @unchecked Sendable {
     let result = Mutex<Result<GitHubRelease, ReleaseFeedError>>(.success(release("0.5.0")))
     let delay = Mutex<Duration>(.zero)
     let changelogText = Mutex<String?>(nil)
+    let calls = Mutex(0)
     func changelog(tag: String) async throws -> String? { changelogText.withLock { $0 } }
     func latestRelease() async throws -> GitHubRelease {
+        calls.withLock { $0 += 1 }
         let delay = delay.withLock { $0 }
         if delay > .zero { try? await Task.sleep(for: delay) }
         return try result.withLock { $0 }.get()
@@ -74,6 +76,8 @@ private final class FakeInstaller: BundleInstalling, @unchecked Sendable {
     var frozen = false
     var pausedUntil: Date?
     var terminated = 0
+    /// Moves the model's clock this far past the harness's `now`.
+    var elapsed: TimeInterval = 0
 }
 
 @MainActor
@@ -107,7 +111,7 @@ private struct Harness {
                 InstallConditions(hasTeamID: true, appPath: app.path, volumeIsReadOnly: false, folderIsWritable: true, somethingFrozen: frozen)
             },
             terminate: { box.terminated += 1 },
-            now: { now }
+            now: { now.addingTimeInterval(box.elapsed) }
         )
     }
 }
@@ -168,6 +172,42 @@ struct UpdateModelTests {
         #expect(h.model.state == .idle)
         #expect(!h.model.showsMenuCard)
         #expect(h.model.lastCheckError != nil)
+    }
+
+    /// Opening «Обновления» checks at once, but not again within a minute.
+    @Test func openingThePageChecksUnlessJustChecked() async {
+        let h = Harness()
+        await h.model.checkOnOpen()
+        #expect(h.feed.calls.withLock { $0 } == 1)
+        #expect(h.model.offer?.version == AppVersion("0.5.0"))
+
+        h.box.elapsed = 30
+        await h.model.checkOnOpen()
+        #expect(h.feed.calls.withLock { $0 } == 1)
+
+        h.box.elapsed = 60
+        await h.model.checkOnOpen()
+        #expect(h.feed.calls.withLock { $0 } == 2)
+    }
+
+    /// With an update offered, a failed check on opening the page keeps the offer.
+    @Test func openingThePageKeepsTheOfferOnFailure() async {
+        let h = Harness()
+        await h.model.check(userInitiated: true)
+        h.feed.result.withLock { $0 = .failure(.rateLimited) }
+        h.box.elapsed = 120
+        await h.model.checkOnOpen()
+        #expect(h.feed.calls.withLock { $0 } == 2)
+        #expect(h.model.offer?.version == AppVersion("0.5.0"))
+        #expect(h.model.lastCheckError != nil)
+    }
+
+    /// Automatic checks off: opening the page sends nothing.
+    @Test func openingThePageRespectsAutoCheckOff() async {
+        let h = Harness()
+        h.model.autoCheck = false
+        await h.model.checkOnOpen()
+        #expect(h.feed.calls.withLock { $0 } == 0)
     }
 
     @Test func manualCheckFailureIsShown() async {

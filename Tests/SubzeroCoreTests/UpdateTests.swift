@@ -130,8 +130,8 @@ struct UpdateTests {
     @Test func scheduleIsDue() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(UpdateSchedule.isDue(lastCheck: nil, now: now))
-        #expect(!UpdateSchedule.isDue(lastCheck: now.addingTimeInterval(-86_399), now: now))
-        #expect(UpdateSchedule.isDue(lastCheck: now.addingTimeInterval(-86_400), now: now))
+        #expect(!UpdateSchedule.isDue(lastCheck: now.addingTimeInterval(-3599), now: now))
+        #expect(UpdateSchedule.isDue(lastCheck: now.addingTimeInterval(-3600), now: now))
         #expect(UpdateSchedule.isDue(lastCheck: now.addingTimeInterval(60), now: now))
     }
 }

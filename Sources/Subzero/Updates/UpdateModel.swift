@@ -131,6 +131,16 @@ import SubzeroSystem
 
     // MARK: Actions
 
+    /// «Обновления» opened: checks right away, unless automatic checks are off or the last one is under
+    /// a minute old (switching pages back and forth must not run into GitHub's hourly limit).
+    /// Shows its progress like «Проверить сейчас» while nothing is offered; with an offer it checks quietly
+    /// so a failure cannot hide the offer.
+    func checkOnOpen() async {
+        guard autoCheck, !isBusy else { return }
+        if let lastCheck, (0..<UpdateSchedule.reopenGap).contains(now().timeIntervalSince(lastCheck)) { return }
+        await check(userInitiated: offer == nil)
+    }
+
     /// Asks GitHub for the latest release. Automatic checks fail silently (see `lastCheckError`)
     /// and never disturb an update already offered.
     func check(userInitiated: Bool) async {
@@ -256,7 +266,8 @@ import SubzeroSystem
         defaults.set(dismissedVersion, forKey: Keys.dismissed)
     }
 
-    /// First automatic check 10 s after launch, then hourly looks whether a day has passed.
+    /// First automatic check 10 s after launch, then every 5 minutes looks whether an hour has passed
+    /// (waking hourly would often land just short of the hour after a slow answer and skip a whole one).
     func startSchedule() {
         guard scheduleTask == nil else { return }
         scheduleTask = Task { [weak self] in
@@ -266,7 +277,7 @@ import SubzeroSystem
                 if self.autoCheck, UpdateSchedule.isDue(lastCheck: self.lastCheck, now: self.now()) {
                     await self.check(userInitiated: false)
                 }
-                try? await Task.sleep(for: .seconds(3600))
+                try? await Task.sleep(for: .seconds(300))
             }
         }
     }

@@ -135,7 +135,9 @@ private func sha256(fromDigest digest: String?) -> String? {
 
 /// When automatic update checks run.
 public enum UpdateSchedule {
-    public static let interval: TimeInterval = 86_400
+    public static let interval: TimeInterval = 3600
+    /// Opening «Обновления» checks again only after this long.
+    public static let reopenGap: TimeInterval = 60
 
     /// A check is due when there was none, the last one is at least `interval` old, or the clock moved back.
     public static func isDue(lastCheck: Date?, now: Date) -> Bool {

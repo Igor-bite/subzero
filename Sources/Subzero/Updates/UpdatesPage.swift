@@ -76,11 +76,12 @@ struct UpdatesPage: View {
                     Label { Text("Проверять обновления автоматически") } icon: { IconTile(symbol: "clock.arrow.circlepath", color: .blue) }
                 }
             } footer: {
-                Text("Раз в сутки Subzero спрашивает у api.github.com, вышла ли новая версия, и берёт список изменений с raw.githubusercontent.com. Кроме номера версии, ничего не передаётся. Обновление ставится только по кнопке и только если подписано тем же разработчиком.")
+                Text("Раз в час и при открытии этой страницы Subzero спрашивает у api.github.com, вышла ли новая версия, и берёт список изменений с raw.githubusercontent.com. Кроме номера версии, ничего не передаётся. Обновление ставится только по кнопке и только если подписано тем же разработчиком.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
+        .task { await updates.checkOnOpen() }
     }
 
     private var isFailed: Bool {
