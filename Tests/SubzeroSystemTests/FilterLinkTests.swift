@@ -153,10 +153,13 @@ import Testing
     // MARK: - State machine (fake system)
 
     /// - Parameter quiet: how long after its own NetworkExtension call the link ignores change notifications.
-    private func makeLink(_ system: FakeFilterSystem, quiet: Duration = .zero) -> FilterLink {
+    private func makeLink(
+        _ system: FakeFilterSystem, quiet: Duration = .zero, uninstallTimeout: Duration = .seconds(30)
+    ) -> FilterLink {
         FilterLink(
             configuration: resolve(), bundleURL: appURL, system: system,
-            settleDelay: .milliseconds(20), reconnectDelay: .milliseconds(20), ownChangeQuiet: quiet)
+            settleDelay: .milliseconds(20), reconnectDelay: .milliseconds(20), ownChangeQuiet: quiet,
+            uninstallTimeout: uninstallTimeout)
     }
 
     private func waitUntil(_ condition: @MainActor () -> Bool) async -> Bool {
@@ -335,6 +338,37 @@ import Testing
         #expect(system.connections.first?.invalidated == true)
     }
 
+    /// The system often finishes removing a network extension only on restart: the link says so
+    /// instead of a plain «выключено», since it is still listed in System Settings until then.
+    @Test func uninstallFinishedOnRebootSaysSo() async throws {
+        let system = FakeFilterSystem()
+        system.deactivationResult = .completedAfterReboot
+        let link = try await connectedLink(system)
+        await link.uninstall()
+        #expect(link.state == .removedPendingReboot)
+        #expect(system.saved == .missing)
+    }
+
+    /// A removal waiting on the user (an administrator's password) past the timeout reports it, then
+    /// takes the request's own outcome when it comes.
+    @Test func uninstallPastTheTimeoutTakesTheLateOutcome() async throws {
+        let system = FakeFilterSystem()
+        system.deactivationResult = nil
+        let link = makeLink(system, uninstallTimeout: .milliseconds(20))
+        link.enable(explicit: true)
+        system.finishActivation(.completed)
+        await link.configurationIdle()
+        try #require(await waitUntil { link.state == .waitingForApp })
+
+        await link.uninstall()
+        guard case .failed = link.state else {
+            Issue.record("expected a timeout failure, got \(link.state)")
+            return
+        }
+        system.finishDeactivation(.completed)
+        #expect(await waitUntil { link.state == .off })
+    }
+
     // MARK: - Final review fixes
 
     /// I1. `flush` hands the latest snapshot over and waits for the extension to take it; without a
@@ -473,9 +507,18 @@ private final class FakeFilterSystem: FilterSystemControl {
         activations.append(events)
     }
 
+    /// What a deactivation request answers at once; nil holds it until `finishDeactivation`.
+    var deactivationResult: ExtensionRequestEvent? = .completed
+    private var heldDeactivation: (@MainActor (ExtensionRequestEvent) -> Void)?
+
     func deactivate(extensionID: String, events: @escaping @MainActor (ExtensionRequestEvent) -> Void) {
         calls.append("deactivate \(extensionID)")
-        events(.completed)
+        if let deactivationResult { events(deactivationResult) } else { heldDeactivation = events }
+    }
+
+    func finishDeactivation(_ event: ExtensionRequestEvent) {
+        heldDeactivation?(event)
+        heldDeactivation = nil
     }
 
     func enableFilter() async throws {

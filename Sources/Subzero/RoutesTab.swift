@@ -125,7 +125,7 @@ private struct FilterStatusRow: View {
         switch state {
         case .running: Palette.running
         case .notInApplications, .needsApproval, .needsFilterPermission, .disabledInSettings, .failed: Palette.warning
-        case .unavailable, .off, .starting, .waitingForApp: .secondary
+        case .unavailable, .off, .starting, .waitingForApp, .removedPendingReboot: .secondary
         }
     }
 }

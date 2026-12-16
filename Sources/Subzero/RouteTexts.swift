@@ -290,6 +290,7 @@ enum RouteTexts {
         case .starting: "запускается…"
         case .running: "работает ✓"
         case .waitingForApp: "ждёт Subzero"
+        case .removedPendingReboot: "удалено — исчезнет из списка расширений после перезагрузки Mac"
         case .failed(let message): message
         }
     }

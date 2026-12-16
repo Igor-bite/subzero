@@ -56,6 +56,7 @@ struct RouteTextsTests {
         #expect(RouteTexts.filterState(.starting) == "запускается…")
         #expect(RouteTexts.filterState(.running) == "работает ✓")
         #expect(RouteTexts.filterState(.waitingForApp) == "ждёт Subzero")
+        #expect(RouteTexts.filterState(.removedPendingReboot) == "удалено — исчезнет из списка расширений после перезагрузки Mac")
         // The reason already reads as an instruction («перезагрузите Mac…»): shown as is.
         #expect(RouteTexts.filterState(.failed("перезагрузите Mac и включите снова")) == "перезагрузите Mac и включите снова")
 

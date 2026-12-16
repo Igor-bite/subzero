@@ -173,6 +173,9 @@ public enum FilterLinkState: Equatable, Sendable {
     case running
     /// The extension runs but has no snapshot from the app.
     case waitingForApp
+    /// Removed, but the system unloads the extension only on the next restart: until then it is
+    /// still listed (terminated) in System Settings.
+    case removedPendingReboot
     case failed(String)
 }
 

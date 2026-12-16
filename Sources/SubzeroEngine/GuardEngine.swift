@@ -123,6 +123,18 @@ public final class GuardEngine {
     @ObservationIgnored private let defaults: UserDefaults?
     private static let manualKey = "manualFreezes"
     private static let manualSitesKey = "manualSiteFreezes"
+    private static let filterRemovedKey = "filterRemovedByUser"
+
+    /// The user removed the extension («Удалить расширение»): a launch does not install it again,
+    /// only «Включить расширение» or turning the route monitor on does. Kept in `defaults`.
+    public private(set) var filterRemovedByUser: Bool {
+        get { filterRemovedValue }
+        set {
+            filterRemovedValue = newValue
+            defaults?.set(newValue, forKey: Self.filterRemovedKey)
+        }
+    }
+    @ObservationIgnored private var filterRemovedValue = false
     @ObservationIgnored private let safari: (any SafariLinking)?
     @ObservationIgnored private var lastSafariCommand: SafariCommand?
     @ObservationIgnored private var lastSafariPublish = Date.distantPast
@@ -192,6 +204,7 @@ public final class GuardEngine {
         if let data = defaults?.data(forKey: Self.manualKey), let saved = try? JSONDecoder().decode([ManualFreeze].self, from: data) {
             manualFreezes = saved
         }
+        filterRemovedValue = defaults?.bool(forKey: Self.filterRemovedKey) ?? false
         if let saved = defaults?.stringArray(forKey: Self.manualSitesKey) {
             manualSiteFreezes = saved.filter { SafariSite.site(id: $0) != nil }
         }
@@ -236,7 +249,8 @@ public final class GuardEngine {
         RunLoop.main.add(timer, forMode: .common)
         ticker = timer
 
-        if config.routeMonitor { routes.enableFilter(explicit: false) }
+        // Removed by the user: left alone, or every launch (an update's relaunch too) would install it again.
+        if config.routeMonitor, !filterRemovedByUser { routes.enableFilter(explicit: false) }
         tick()
         requestCheck()
     }
@@ -618,6 +632,7 @@ public final class GuardEngine {
     /// Only while the route monitor is on: the filter has nothing to go by otherwise.
     public func enableFilter() {
         guard config.routeMonitor else { return }
+        filterRemovedByUser = false
         routes.enableFilter(explicit: true)
     }
 
@@ -626,8 +641,9 @@ public final class GuardEngine {
         routes.disableFilter()
     }
 
-    /// Removes the filter configuration and the extension.
+    /// Removes the filter configuration and the extension, for good: the next launch leaves it removed.
     public func uninstallFilter() async {
+        filterRemovedByUser = true
         await routes.uninstallFilter()
     }
 
@@ -886,7 +902,10 @@ public final class GuardEngine {
             }
             releaseRouteFreezes()
         } else {
-            if !old.routeMonitor { routes.enableFilter(explicit: true) }
+            if !old.routeMonitor {
+                filterRemovedByUser = false
+                routes.enableFilter(explicit: true)
+            }
             if old.routeProbeDepth != config.routeProbeDepth { routes.depthChanged() }
         }
         if config.routeLeakAction != .block { releaseRouteFreezes() }

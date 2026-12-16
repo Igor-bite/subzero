@@ -74,7 +74,7 @@ enum PermissionTexts {
         let text = RouteTexts.filterState(state)
         switch state {
         case .running: return PermissionState(status: .ok, text: text)
-        case .unavailable, .starting, .waitingForApp: return PermissionState(status: .unknown, text: text)
+        case .unavailable, .starting, .waitingForApp, .removedPendingReboot: return PermissionState(status: .unknown, text: text)
         // The first row already warns about this: one problem is counted once.
         case .notInApplications:
             return PermissionState(status: .unknown, text: "сначала перенесите Subzero в «Программы» — строка выше")

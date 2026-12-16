@@ -33,7 +33,6 @@ public final class FilterLink {
     static let stableDelay: Duration = .seconds(30)
     /// Connection drops in a row before the link reports a failure.
     static let failingAfter = 5
-    static let uninstallTimeout: Duration = .seconds(30)
 
     /// Sent on a (re)connect before the engine's first snapshot: protection off, so the
     /// filter passes everything, but the extension accepts the connection.
@@ -65,6 +64,8 @@ public final class FilterLink {
     private let reconnectDelay: Duration
     /// Change notifications this soon after our own NetworkExtension call are its echo.
     private let ownChangeQuiet: Duration
+    /// How long «Удалить расширение» waits before it says the removal has not finished.
+    private let uninstallTimeout: Duration
 
     /// The app wants the filter on.
     private var wanted = false
@@ -98,7 +99,8 @@ public final class FilterLink {
         system: (any FilterSystemControl)? = nil,
         settleDelay: Duration = .seconds(1),
         reconnectDelay: Duration = .seconds(2),
-        ownChangeQuiet: Duration = .seconds(1)
+        ownChangeQuiet: Duration = .seconds(1),
+        uninstallTimeout: Duration = .seconds(30)
     ) {
         self.configuration = configuration
         self.inApplications = FilterActivation.isInApplications(bundleURL)
@@ -106,6 +108,7 @@ public final class FilterLink {
         self.settleDelay = settleDelay
         self.reconnectDelay = reconnectDelay
         self.ownChangeQuiet = ownChangeQuiet
+        self.uninstallTimeout = uninstallTimeout
         if configuration == nil {
             state = .unavailable
         } else {
@@ -160,7 +163,9 @@ public final class FilterLink {
         }
     }
 
-    /// Removes the filter configuration and deactivates the extension; `.failed` after 30 s.
+    /// Removes the filter configuration and deactivates the extension. `.removedPendingReboot` when
+    /// the system finishes only on restart. After `uninstallTimeout` (the system may be waiting for an
+    /// administrator's password) `.failed`, and the request's own outcome replaces it when it comes.
     public func uninstall() async {
         guard let configuration else { return }
         stopLink()
@@ -170,20 +175,28 @@ public final class FilterLink {
         let extensionID = configuration.filterBundleID
         let deactivate = inApplications
         await configure { link, system in
-            let outcome = await FilterActivation.withTimeout(Self.uninstallTimeout) { () -> FilterLinkState? in
+            let request = Task { @MainActor () -> FilterLinkState? in
                 do {
-                    try await FilterActivation.uninstall(extensionID: extensionID, deactivate: deactivate, system: system)
-                    return nil
+                    let afterReboot = try await FilterActivation.uninstall(
+                        extensionID: extensionID, deactivate: deactivate, system: system)
+                    return afterReboot ? .removedPendingReboot : nil
                 } catch {
                     return FilterActivation.state(for: error)
                 }
             }
+            let outcome = await FilterActivation.withTimeout(link.uninstallTimeout) { await request.value }
             guard link.generation == current else { return }
-            switch outcome {
-            case .none: link.state = .failed("удаление расширения не закончилось за 30 секунд")
-            case .some(.none): link.state = link.idleState
-            case .some(.some(let failure)): link.state = failure
+            guard let outcome else {
+                link.state = .failed("удаление не закончилось за 30 секунд — возможно, система ждёт пароль администратора")
+                // Not awaited here: the chain must not wait on the user. A later enable bumps the generation.
+                Task { @MainActor [weak link] in
+                    let late = await request.value
+                    guard let link, link.generation == current else { return }
+                    link.state = late ?? link.idleState
+                }
+                return
             }
+            link.state = outcome ?? link.idleState
         }.value
     }
 

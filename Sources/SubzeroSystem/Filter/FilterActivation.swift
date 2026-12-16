@@ -187,25 +187,40 @@ public enum FilterActivation {
     /// Removes the filter configuration and (if `deactivate`) deactivates the extension. Both
     /// steps run even if the first fails; the first error is thrown. An extension that is not
     /// installed, or cannot be managed from this location, counts as removed.
+    /// - Returns: true when the system finishes the removal only on the next restart.
     @MainActor
-    public static func uninstall(extensionID: String, deactivate: Bool, system: any FilterSystemControl) async throws {
+    @discardableResult
+    public static func uninstall(extensionID: String, deactivate: Bool, system: any FilterSystemControl) async throws -> Bool {
         var first: NSError?
+        var afterReboot = false
         do {
             try await system.removeFilter()
         } catch {
             filterLog.error("removing the filter configuration failed: \(error as NSError, privacy: .public)")
             first = error as NSError
         }
-        if deactivate, let failure = await deactivation(extensionID: extensionID, system: system) {
-            filterLog.error("deactivating the extension failed: \(failure, privacy: .public)")
-            first = first ?? failure
+        if deactivate {
+            switch await deactivation(extensionID: extensionID, system: system) {
+            case .done: break
+            case .afterReboot:
+                filterLog.info("the extension is removed on the next restart")
+                afterReboot = true
+            case .failed(let failure):
+                filterLog.error("deactivating the extension failed: \(failure, privacy: .public)")
+                first = first ?? failure
+            }
         }
         if let first { throw first }
+        return afterReboot
     }
 
-    /// nil on success.
+    private enum Deactivation: @unchecked Sendable {
+        case done, afterReboot
+        case failed(NSError)
+    }
+
     @MainActor
-    private static func deactivation(extensionID: String, system: any FilterSystemControl) async -> NSError? {
+    private static func deactivation(extensionID: String, system: any FilterSystemControl) async -> Deactivation {
         await withCheckedContinuation { continuation in
             var finished = false
             system.deactivate(extensionID: extensionID) { event in
@@ -213,15 +228,18 @@ public enum FilterActivation {
                 switch event {
                 case .needsApproval:
                     return
-                case .completed, .completedAfterReboot:
+                case .completed:
                     finished = true
-                    continuation.resume(returning: nil)
+                    continuation.resume(returning: .done)
+                case .completedAfterReboot:
+                    finished = true
+                    continuation.resume(returning: .afterReboot)
                 case .failed(let error):
                     finished = true
                     let harmless = error.domain == OSSystemExtensionError.errorDomain
                         && [OSSystemExtensionError.Code.extensionNotFound.rawValue,
                             OSSystemExtensionError.Code.unsupportedParentBundleLocation.rawValue].contains(error.code)
-                    continuation.resume(returning: harmless ? nil : error)
+                    continuation.resume(returning: harmless ? .done : .failed(error))
                 }
             }
         }

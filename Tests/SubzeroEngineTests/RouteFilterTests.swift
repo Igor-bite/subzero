@@ -295,7 +295,7 @@ private final class Rig {
     init(
         flows: [Flow], prober: any PathProbing = FakeProber(), monitor: Bool = true, action: RouteLeakAction = .warn,
         filter: FakeFilter = FakeFilter(), routes: [IPAddress: String] = [leakRemote: "en0"],
-        names: [IPAddress: String] = [:], domains: (any DomainHistoryStoring)? = nil
+        names: [IPAddress: String] = [:], domains: (any DomainHistoryStoring)? = nil, defaults: UserDefaults? = nil
     ) {
         processes = FakeProcesses(cursorProcesses)
         self.filter = filter
@@ -303,7 +303,7 @@ private final class Rig {
         self.flows = FakeFlows(flows)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("subzero-filter-\(UUID())")
         engine = GuardEngine(
-            store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: nil,
+            store: ConfigStore(url: url.appendingPathComponent("config.json")), defaults: defaults,
             probe: FakeProbe(result: allowedIP), processes: processes, safari: nil, journal: nil, observesSystem: false,
             routes: RouteDependencies(
                 flows: self.flows, prober: prober, environment: environment,
@@ -660,6 +660,49 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
     #expect(running.processes.stopped.isEmpty)
     #expect(running.processes.pids(sent: SIGKILL).isEmpty)
     running.engine.shutdown()
+}
+
+/// «Удалить расширение» holds across launches: with the monitor still on, a launch (an update's
+/// relaunch too) does not install it again. «Включить расширение» does, and is remembered as well.
+@MainActor
+@Test func removedFilterStaysRemovedOnLaunch() async throws {
+    let suite = "subzero-tests-\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+
+    let first = Rig(flows: [leakFlow()], defaults: defaults)
+    await first.start()
+    #expect(first.filter.calls == ["enable"])
+    await first.engine.uninstallFilter()
+    #expect(first.engine.filterRemovedByUser)
+    first.engine.shutdown()
+
+    let second = Rig(flows: [leakFlow()], defaults: defaults)
+    await second.start()
+    #expect(second.filter.calls.isEmpty)
+    #expect(second.engine.filterState == .off)
+    second.engine.enableFilter()
+    #expect(second.filter.calls == ["enable"])
+    #expect(!second.engine.filterRemovedByUser)
+    second.engine.shutdown()
+
+    let third = Rig(flows: [leakFlow()], defaults: defaults)
+    await third.start()
+    #expect(third.filter.calls == ["enable"])
+    third.engine.shutdown()
+}
+
+/// Turning the monitor on is asking for the filter too: the removal is forgotten.
+@MainActor
+@Test func turningMonitorOnForgetsTheRemoval() async {
+    let rig = Rig(flows: [leakFlow()])
+    await rig.start()
+    await rig.engine.uninstallFilter()
+    rig.engine.config.routeMonitor = false
+    rig.engine.config.routeMonitor = true
+    #expect(!rig.engine.filterRemovedByUser)
+    #expect(rig.filter.calls.last == "enable")
+    rig.engine.shutdown()
 }
 
 @MainActor
