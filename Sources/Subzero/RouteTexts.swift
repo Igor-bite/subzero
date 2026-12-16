@@ -348,6 +348,8 @@ extension RouteTexts {
     static let domainsEmpty = "Пока ни одного домена."
     static let domainsNoMatch = "Ничего не найдено."
     static let wentAroundMark = "мимо VPN"
+    static let wentAroundAllowedMark = "мимо VPN, разрешено"
+    static let wentAroundAllowedHelp = "Соединения шли мимо VPN, но теперь всё это разрешено: общим списком, списком программы или правилом «Разрешить» для процесса. Поэтому у программы нет ⚠️."
     static let localMark = "локальная сеть"
     /// Mirrors `RouteAddress.isLocal`.
     static let localExplanation = "Локальная сеть — соединения, которые не уходят дальше вашей сети: этот Mac (127.0.0.0/8, ::1), локальные адреса канала (169.254.0.0/16, fe80::/10), многоадресные, а также адреса подсети, подключённой к Wi-Fi или Ethernet напрямую, без шлюза. Частные адреса (10.x, 192.168.x…) за шлюзом или через VPN-туннель локальными не считаются и проверяются как обычные соединения."

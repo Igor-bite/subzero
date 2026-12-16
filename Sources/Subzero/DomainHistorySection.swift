@@ -20,7 +20,12 @@ enum DomainHistoryList {
     }
 
     /// Groups with domains; while searching, only those with a domain containing `query`.
-    static func groups(_ history: DomainHistory, rules: [AppRule], query: String, expanded: Set<UUID>) -> [Group] {
+    /// `allowance` gives what each app may send around the VPN now: a domain all of whose trips around
+    /// it are allowed does not mark its group (nil: every trip around counts, as for a removed rule).
+    static func groups(
+        _ history: DomainHistory, rules: [AppRule], query: String, expanded: Set<UUID>,
+        allowance: (UUID) -> AroundAllowance? = { _ in nil }
+    ) -> [Group] {
         let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let current = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let order = Dictionary(rules.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -34,7 +39,8 @@ enum DomainHistoryList {
                 let name = rule?.name ?? app.name
                 let title = RouteTexts.domainGroupTitle(name, count: app.domains.count, removed: rule == nil)
                 return (order[id] ?? Int.max, Group(
-                    id: id, name: name, title: title, wentAround: app.wentAround, isOpen: isOpen, rows: rows
+                    id: id, name: name, title: title, wentAround: app.wentAround(beyond: rule.flatMap { _ in allowance(id) }),
+                    isOpen: isOpen, rows: rows
                 ))
             }
             .sorted { ($0.0, $0.1.name, $0.1.id.uuidString) < ($1.0, $1.1.name, $1.1.id.uuidString) }
@@ -63,7 +69,9 @@ struct DomainHistorySection: View {
 
     var body: some View {
         let history = engine.domainHistory
-        let groups = DomainHistoryList.groups(history, rules: engine.config.apps, query: query, expanded: expanded)
+        let config = engine.config
+        let groups = DomainHistoryList.groups(
+            history, rules: config.apps, query: query, expanded: expanded, allowance: { config.aroundAllowance(app: $0) })
         Section {
             if let notice = RouteTexts.domainsFileNotice(engine.domainHistoryStatus) {
                 Label(notice, systemImage: "exclamationmark.triangle.fill")
@@ -85,7 +93,9 @@ struct DomainHistorySection: View {
                         ForEach(group.rows, id: \.domain) { row in
                             // Relative times move on even when nothing new comes in.
                             TimelineView(.everyMinute) { context in
-                                DomainRow(row: row, now: context.date) { ruleButton(for: row) }
+                                DomainRow(row: row, now: context.date, allowed: allowed(row, in: group.id)) {
+                                    ruleButton(for: row)
+                                }
                             }
                         }
                         HStack {
@@ -129,6 +139,12 @@ struct DomainHistorySection: View {
         }
     }
 
+    /// Its trips around the VPN are all allowed now (by a list or a «Разрешить» rule); false for a removed rule.
+    private func allowed(_ row: AppDomains.Row, in app: UUID) -> Bool {
+        guard row.record.wentAround, engine.config.apps.contains(where: { $0.id == app }) else { return false }
+        return !row.record.wentAround(beyond: engine.config.aroundAllowance(app: app), name: row.domain)
+    }
+
     /// «Правило» for a domain some process name was kept for.
     @ViewBuilder
     private func ruleButton(for row: AppDomains.Row) -> some View {
@@ -164,6 +180,8 @@ struct DomainHistorySection: View {
 private struct DomainRow<Accessory: View>: View {
     let row: AppDomains.Row
     let now: Date
+    /// Went around the VPN, but all of that is allowed now: shown, not as a warning.
+    let allowed: Bool
     @ViewBuilder let accessory: Accessory
 
     var body: some View {
@@ -194,7 +212,10 @@ private struct DomainRow<Accessory: View>: View {
                 Badge(text: RouteTexts.localMark, color: .secondary, symbol: "house.fill")
                     .help(RouteTexts.localExplanation)
             }
-            if record.wentAround {
+            if record.wentAround, allowed {
+                Badge(text: RouteTexts.wentAroundAllowedMark, color: .secondary, symbol: "checkmark.shield.fill")
+                    .help(RouteTexts.wentAroundAllowedHelp)
+            } else if record.wentAround {
                 Badge(text: RouteTexts.wentAroundMark, color: Palette.warning, symbol: "exclamationmark.triangle.fill")
             }
             accessory

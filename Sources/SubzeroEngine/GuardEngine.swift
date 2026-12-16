@@ -621,6 +621,11 @@ public final class GuardEngine {
         // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
+    /// Some domain of app `id` went around the VPN and not all of that is allowed now (the «⚠️» mark).
+    public func domainsWentAround(_ id: UUID) -> Bool {
+        domainHistory.apps[id]?.wentAround(beyond: config.aroundAllowance(app: id)) == true
+    }
+
     /// Forgets the domains of one app, or of all of them when `app` is nil. Saved right away.
     public func clearDomainHistory(app: UUID?) {
         routes.clearDomainHistory(app: app)

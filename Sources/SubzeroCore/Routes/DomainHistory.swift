@@ -16,6 +16,20 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     public var interfaces: Set<String>
     /// Names of the processes that made its connections (`ProcessRecord.displayName`), at most `maxProcesses`.
     public var processes: Set<String>
+    /// Names of the processes whose connections went around the VPN, at most `maxProcesses`;
+    /// `unknownProcess` for one made by a process without a name. Nil in records from before it was
+    /// kept: then any of `processes` may have.
+    public var aroundProcesses: Set<String>?
+
+    /// A connection around the VPN by a process whose name is not known: no process rule covers it.
+    public static let unknownProcess = ""
+
+    /// The processes that went around the VPN, as far as the record knows.
+    public var knownAroundProcesses: Set<String> {
+        guard wentAround else { return [] }
+        if let aroundProcesses { return aroundProcesses }
+        return processes.isEmpty ? [Self.unknownProcess] : processes
+    }
 
     /// More process names are not kept: a domain hit by dozens of short-lived helpers says enough with these.
     public static let maxProcesses = 16
@@ -32,7 +46,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     public var isHint: Bool { sources == [.ptr] }
 
     public init(firstSeen: Date, lastSeen: Date, connections: Int, sources: Set<HostSource>, wentAround: Bool, local: Bool,
-        interfaces: Set<String> = [], processes: Set<String> = []
+        interfaces: Set<String> = [], processes: Set<String> = [], aroundProcesses: Set<String>? = []
     ) {
         self.firstSeen = firstSeen
         self.lastSeen = lastSeen
@@ -42,6 +56,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         self.local = local
         self.interfaces = interfaces
         self.processes = processes
+        self.aroundProcesses = aroundProcesses
     }
 
     /// The process names worth showing: none when every one is a main process of the app (`main`),
@@ -56,7 +71,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case firstSeen, lastSeen, connections, sources, wentAround, local, interfaces, processes
+        case firstSeen, lastSeen, connections, sources, wentAround, local, interfaces, processes, aroundProcesses
     }
 
     public init(from decoder: any Decoder) throws {
@@ -71,6 +86,7 @@ public struct DomainRecord: Codable, Equatable, Sendable {
         local = try container.decodeIfPresent(Bool.self, forKey: .local) ?? false
         interfaces = try container.decodeIfPresent(Set<String>.self, forKey: .interfaces) ?? []
         processes = try container.decodeIfPresent(Set<String>.self, forKey: .processes) ?? []
+        aroundProcesses = try container.decodeIfPresent(Set<String>.self, forKey: .aroundProcesses)
     }
 }
 
@@ -106,6 +122,45 @@ public struct AppDomains: Codable, Equatable, Sendable {
             .map { Row(domain: $0.key, record: $0.value, processes: $0.value.shownProcesses(main: mainProcesses)) }
             .filter { needle.isEmpty || $0.domain.contains(needle) || $0.processes.contains { $0.lowercased().contains(needle) } }
             .sorted { ($1.record.lastSeen, $0.domain) < ($0.record.lastSeen, $1.domain) }
+    }
+}
+
+/// What the user has allowed to go around the VPN for one protected app, as the domain history
+/// checks it: a domain that went around counts only while something there is not allowed.
+public struct AroundAllowance: Sendable {
+    public let allowed: [RouteAllowEntry]
+    /// Only rules that let the connection through («Разрешить»).
+    public let processRules: [ProcessRouteRule]
+
+    public init(allowed: [RouteAllowEntry], processRules: [ProcessRouteRule]) {
+        self.allowed = allowed
+        self.processRules = processRules.filter { $0.action == .off }
+    }
+
+    /// Everything around the VPN to `name` is allowed: by an allow-list, or for each process that went
+    /// there by a rule that lets it through.
+    public func covers(_ name: String, _ record: DomainRecord) -> Bool {
+        if allowed.contains(where: { $0.matches(name: name) }) { return true }
+        let around = record.knownAroundProcesses
+        return !around.isEmpty && around.allSatisfy { process in
+            processRules.contains { $0.process == process && $0.destination.matches(name: name) }
+        }
+    }
+}
+
+extension DomainRecord {
+    /// Went around the VPN, and not everything of that is allowed now.
+    public func wentAround(beyond allowance: AroundAllowance?, name: String) -> Bool {
+        guard wentAround else { return false }
+        guard let allowance else { return true }
+        return !allowance.covers(name, self)
+    }
+}
+
+extension AppDomains {
+    /// Some domain went around the VPN, and not everything of that is allowed now.
+    public func wentAround(beyond allowance: AroundAllowance?) -> Bool {
+        domains.contains { $0.value.wentAround(beyond: allowance, name: $0.key) }
     }
 }
 
@@ -240,7 +295,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
             let new = DomainRecord(
                 firstSeen: date, lastSeen: date, connections: 1, sources: entry.source.map { [$0] } ?? [],
                 wentAround: wentAround, local: entry.local,
-                interfaces: entry.interface.map { [$0] } ?? [], processes: entry.process.map { [$0.name] } ?? []
+                interfaces: entry.interface.map { [$0] } ?? [], processes: entry.process.map { [$0.name] } ?? [],
+                aroundProcesses: wentAround ? [entry.process?.name ?? DomainRecord.unknownProcess] : []
             )
             return (new, .content)
         }
@@ -255,9 +311,18 @@ public struct DomainHistory: Codable, Equatable, Sendable {
            record.processes.insert(process.name).inserted {
             change = .content
         }
-        if wentAround, !record.wentAround {
-            record.wentAround = true
-            change = .content
+        if wentAround {
+            // Started from what the record knew, so an older one keeps its «any of them may have».
+            var around = record.knownAroundProcesses
+            if around.count < DomainRecord.maxProcesses,
+               around.insert(entry.process?.name ?? DomainRecord.unknownProcess).inserted || record.aroundProcesses == nil {
+                record.aroundProcesses = around
+                change = .content
+            }
+            if !record.wentAround {
+                record.wentAround = true
+                change = .content
+            }
         }
         if entry.local, !record.local {
             record.local = true
@@ -290,7 +355,9 @@ public struct DomainHistory: Codable, Equatable, Sendable {
                     connections: mine.connections + theirs.connections, sources: mine.sources.union(theirs.sources),
                     wentAround: mine.wentAround || theirs.wentAround, local: mine.local || theirs.local,
                     interfaces: mine.interfaces.union(theirs.interfaces),
-                    processes: Set(mine.processes.union(theirs.processes).sorted().prefix(DomainRecord.maxProcesses))
+                    processes: Set(mine.processes.union(theirs.processes).sorted().prefix(DomainRecord.maxProcesses)),
+                    aroundProcesses: Set(mine.knownAroundProcesses.union(theirs.knownAroundProcesses).sorted()
+                        .prefix(DomainRecord.maxProcesses))
                 )
             }
         }

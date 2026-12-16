@@ -54,6 +54,35 @@ struct DomainHistoryTextsTests {
         #expect(DomainHistoryList.ruleTarget(row("192.168.1.5", sources: [], processes: ["glab"])) == nil)
     }
 
+    /// The group's ⚠️ follows the config: gone once a «Разрешить» rule covers every trip around the VPN;
+    /// a removed rule's group keeps it.
+    @Test func groupMarkFollowsWhatIsAllowed() {
+        var config = GuardConfig()
+        config.apps = [cursor]
+        var history = DomainHistory()
+        history.record(
+            app: cursor.id, name: "Cursor",
+            entry: .init(name: "gitlab.com", source: .sni, local: false, process: .init(name: "glab", main: false)),
+            newConnection: true, wentAround: true, at: t0)
+        history.record(
+            app: chrome.id, name: "Chrome",
+            entry: .init(name: "gitlab.com", source: .sni, local: false, process: .init(name: "glab", main: false)),
+            newConnection: true, wentAround: true, at: t0)
+        func marks() -> [String: Bool] {
+            Dictionary(uniqueKeysWithValues: DomainHistoryList.groups(
+                history, rules: config.apps, query: "", expanded: [], allowance: { config.aroundAllowance(app: $0) }
+            ).map { ($0.name, $0.wentAround) })
+        }
+        #expect(marks() == ["Cursor": true, "Chrome": true])
+        config.routeProcessRules = [ProcessRouteRule(process: "glab", destination: RouteAllowEntry(parsing: "gitlab.com")!, action: .off)]
+        #expect(marks() == ["Cursor": false, "Chrome": true])
+        config.routeProcessRules[0].action = .warn
+        #expect(marks() == ["Cursor": true, "Chrome": true])
+        config.routeProcessRules = []
+        config.apps[0].routeAllowed = [RouteAllowEntry(parsing: "*.gitlab.com")!]
+        #expect(marks() == ["Cursor": false, "Chrome": true])
+    }
+
     @Test func interfacesAreSortedAndOptional() {
         #expect(RouteTexts.domainInterfaces(record()) == nil)
         #expect(RouteTexts.domainInterfaces(record(interfaces: ["en0"])) == "через en0")

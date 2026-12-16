@@ -571,7 +571,7 @@ private struct AppsCard: View {
 
     /// Some domain of the app went around the VPN (see «Маршруты» → «Домены программ»).
     private func wentAround(_ id: UUID) -> Bool {
-        engine.domainHistory.apps[id]?.wentAround == true
+        engine.domainsWentAround(id)
     }
 
     private func rows(_ apps: [ControlledApp]) -> some View {

@@ -231,7 +231,8 @@ struct DomainHistoryTests {
         #expect(saved.apps[cursor]?.name == "Cursor IDE")
         #expect(saved.apps[cursor]?.domains["old.example"]?.connections == 1)
         #expect(saved.apps[cursor]?.domains["github.com"] == DomainRecord(
-            firstSeen: t0, lastSeen: t0 + 100, connections: 2, sources: [.sni, .dns], wentAround: true, local: false
+            firstSeen: t0, lastSeen: t0 + 100, connections: 2, sources: [.sni, .dns], wentAround: true, local: false,
+            aroundProcesses: [DomainRecord.unknownProcess]
         ))
         #expect(saved.apps[chrome] == fresh.apps[chrome])
     }
@@ -420,5 +421,86 @@ struct DomainHistoryTests {
         let decoded = try JSONDecoder().decode(DomainHistory.self, from: Data(old.utf8))
         #expect(decoded.apps[id]?.mainProcesses == [])
         #expect(decoded.apps[id]?.domains["github.com"]?.processes == [])
+    }
+
+    // MARK: Around the VPN, and what is allowed
+
+    private func rule(_ process: String, _ destination: String, _ action: RouteLeakAction = .off) -> ProcessRouteRule {
+        ProcessRouteRule(process: process, destination: RouteAllowEntry(parsing: destination)!, action: action)
+    }
+
+    /// The history keeps which processes went around the VPN, not only that something did.
+    @Test func aroundProcessesAreRecorded() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Terminal", entry: entry(process: "git", main: false, domain: "gitlab.com"),
+                       newConnection: true, wentAround: false, at: t0)
+        #expect(history.apps[cursor]?.domains["gitlab.com"]?.aroundProcesses == [])
+        #expect(history.record(app: cursor, name: "Terminal", entry: entry(process: "glab", main: false, domain: "gitlab.com"),
+                               newConnection: true, wentAround: true, at: t0 + 1) == .content)
+        let record = history.apps[cursor]?.domains["gitlab.com"]
+        #expect(record?.processes == ["git", "glab"])
+        #expect(record?.aroundProcesses == ["glab"])
+        // Unnamed process: kept as unknown, so no process rule covers it.
+        history.record(app: cursor, name: "Terminal", entry: .init(name: "gitlab.com", source: .sni, local: false),
+                       newConnection: true, wentAround: true, at: t0 + 2)
+        #expect(history.apps[cursor]?.domains["gitlab.com"]?.aroundProcesses == ["glab", DomainRecord.unknownProcess])
+    }
+
+    /// ⚠️ only while something around the VPN is not allowed: a «Разрешить» rule for every process that
+    /// went around, or an allow-list entry, clears it; a rule of another action, process or domain does not.
+    @Test func wentAroundBeyondWhatIsAllowed() {
+        var history = DomainHistory()
+        history.record(app: cursor, name: "Terminal", entry: entry(process: "git", main: false, domain: "gitlab.com"),
+                       newConnection: true, wentAround: false, at: t0)
+        history.record(app: cursor, name: "Terminal", entry: entry(process: "glab", main: false, domain: "gitlab.com"),
+                       newConnection: true, wentAround: true, at: t0 + 1)
+        let app = history.apps[cursor]!
+        #expect(app.wentAround)
+        #expect(app.wentAround(beyond: nil))
+        #expect(app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [])))
+        #expect(!app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [rule("glab", "gitlab.com")])))
+        #expect(!app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [rule("glab", "*.gitlab.com")])))
+        #expect(app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [rule("glab", "gitlab.com", .warn)])))
+        #expect(app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [rule("git", "gitlab.com")])))
+        #expect(app.wentAround(beyond: AroundAllowance(allowed: [], processRules: [rule("glab", "github.com")])))
+        #expect(!app.wentAround(beyond: AroundAllowance(allowed: [RouteAllowEntry(parsing: "gitlab.com")!], processRules: [])))
+        // A network entry says nothing about a name.
+        #expect(app.wentAround(beyond: AroundAllowance(allowed: [RouteAllowEntry(parsing: "0.0.0.0/0")!], processRules: [])))
+    }
+
+    /// A record from before the processes around the VPN were kept: any of its processes may have gone
+    /// around, so a rule must cover them all; once a new trip around is recorded, that is what counts.
+    @Test func olderRecordsCountEveryProcess() throws {
+        let json = #"{"firstSeen":0,"lastSeen":0,"connections":2,"sources":["sni"],"wentAround":true,"local":false,"processes":["git","glab"]}"#
+        var record = try JSONDecoder().decode(DomainRecord.self, from: Data(json.utf8))
+        #expect(record.aroundProcesses == nil)
+        #expect(record.knownAroundProcesses == ["git", "glab"])
+        let glabOnly = AroundAllowance(allowed: [], processRules: [rule("glab", "gitlab.com")])
+        #expect(record.wentAround(beyond: glabOnly, name: "gitlab.com"))
+        let both = AroundAllowance(allowed: [], processRules: [rule("glab", "gitlab.com"), rule("git", "gitlab.com")])
+        #expect(!record.wentAround(beyond: both, name: "gitlab.com"))
+
+        var history = DomainHistory(apps: [cursor: AppDomains(name: "Terminal", domains: ["gitlab.com": record])])
+        history.record(app: cursor, name: "Terminal", entry: entry(process: "glab", main: false, domain: "gitlab.com"),
+                       newConnection: false, wentAround: true, at: t0)
+        record = history.apps[cursor]!.domains["gitlab.com"]!
+        #expect(record.aroundProcesses == ["git", "glab"])
+        // Without process names at all: only an allow-list covers it.
+        let bare = DomainRecord(firstSeen: t0, lastSeen: t0, connections: 1, sources: [.sni], wentAround: true, local: false,
+                                aroundProcesses: nil)
+        #expect(bare.wentAround(beyond: glabOnly, name: "gitlab.com"))
+        #expect(!bare.wentAround(beyond: AroundAllowance(allowed: [RouteAllowEntry(parsing: "*.gitlab.com")!], processRules: []),
+                                 name: "gitlab.com"))
+    }
+
+    /// Merging histories joins what went around, an older side counting all of its processes.
+    @Test func mergeJoinsAroundProcesses() {
+        let old = DomainRecord(firstSeen: t0, lastSeen: t0, connections: 1, sources: [.sni], wentAround: true, local: false,
+                               processes: ["git"], aroundProcesses: nil)
+        let new = DomainRecord(firstSeen: t0, lastSeen: t0 + 1, connections: 1, sources: [.sni], wentAround: true, local: false,
+                               processes: ["glab"], aroundProcesses: ["glab"])
+        var history = DomainHistory(apps: [cursor: AppDomains(name: "T", domains: ["gitlab.com": old])])
+        history.merge(DomainHistory(apps: [cursor: AppDomains(name: "T", domains: ["gitlab.com": new])]))
+        #expect(history.apps[cursor]?.domains["gitlab.com"]?.aroundProcesses == ["git", "glab"])
     }
 }

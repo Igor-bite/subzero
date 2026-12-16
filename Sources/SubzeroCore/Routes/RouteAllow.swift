@@ -48,6 +48,14 @@ public struct RouteAllowEntry: Codable, Hashable, Sendable {
         }
     }
 
+    /// Matches a name as the domain history keeps it: a domain, or the address of a local connection.
+    public func matches(name: String) -> Bool {
+        if let ip = IPAddress(name) { return kind == .network && (IPNetwork(value)?.contains(ip) ?? false) }
+        // A network entry knows no names; the address given here is never looked at.
+        guard kind != .network else { return false }
+        return matches(host: name, hostSource: .system, ip: IPAddress("0.0.0.0")!)
+    }
+
     private static func normalizedDomain(_ raw: String) -> String? {
         var name = raw.lowercased()
         if name.hasSuffix(".") { name.removeLast() }

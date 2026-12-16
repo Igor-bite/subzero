@@ -134,6 +134,14 @@ public struct GuardConfig: Codable, Equatable, Sendable {
 }
 
 extension GuardConfig {
+    /// What app `id` may send around the VPN: the common list, its own list and the process rules that let it through.
+    public func aroundAllowance(app id: UUID) -> AroundAllowance {
+        let own = apps.first { $0.id == id }?.routeAllowed ?? []
+        return AroundAllowance(allowed: routeAllowed + own, processRules: routeProcessRules)
+    }
+}
+
+extension GuardConfig {
     // Tolerates missing keys so older config files keep loading.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
