@@ -64,3 +64,38 @@ extension UpdateModel.State {
         }
     }
 }
+
+enum ChangesTexts {
+    /// «Версия 0.10.0 · 16 декабря 2026»
+    static func versionTitle(_ release: Changelog.Release) -> String {
+        "Версия \(release.version)" + (release.date.map { " · \($0)" } ?? "")
+    }
+
+    /// Above the list when the update skips versions: «С вашей 0.6.0 вышло 4 версии».
+    static func span(_ changes: [Changelog.Release], current: AppVersion?) -> String? {
+        guard changes.count > 1 else { return nil }
+        let n = changes.count
+        let since = current.map { "С вашей \($0) " } ?? ""
+        let verb = n % 10 == 1 && n % 100 != 11 ? "вышла" : "вышло"
+        return (since.isEmpty ? "Вышло " : since + verb + " ") + "\(n) \(plural(n, "версия", "версии", "версий"))"
+    }
+
+    /// The menu card's line: «3 новых возможности, 2 исправления».
+    static func summary(_ changes: [Changelog.Release]) -> String? {
+        let sections = changes.flatMap(\.sections)
+        let added = sections.filter { $0.kind == .added }.reduce(0) { $0 + $1.items.count }
+        let fixed = sections.filter { $0.kind == .fixed }.reduce(0) { $0 + $1.items.count }
+        let changed = sections.filter { $0.kind == .changed }.reduce(0) { $0 + $1.items.count }
+        let parts = [
+            added > 0 ? "\(added) \(plural(added, "новая возможность", "новых возможности", "новых возможностей"))" : nil,
+            fixed > 0 ? "\(fixed) \(plural(fixed, "исправление", "исправления", "исправлений"))" : nil,
+            changed > 0 ? "\(changed) \(plural(changed, "изменение", "изменения", "изменений"))" : nil,
+        ].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
+    }
+
+    static func sectionTitle(_ section: Changelog.Section) -> String {
+        if !section.title.isEmpty { return section.title }
+        return "Изменения"
+    }
+}

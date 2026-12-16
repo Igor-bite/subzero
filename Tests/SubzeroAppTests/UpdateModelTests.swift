@@ -16,6 +16,8 @@ private func release(_ version: String) -> GitHubRelease {
 private final class FakeFeed: ReleaseFetching, @unchecked Sendable {
     let result = Mutex<Result<GitHubRelease, ReleaseFeedError>>(.success(release("0.5.0")))
     let delay = Mutex<Duration>(.zero)
+    let changelogText = Mutex<String?>(nil)
+    func changelog(tag: String) async throws -> String? { changelogText.withLock { $0 } }
     func latestRelease() async throws -> GitHubRelease {
         let delay = delay.withLock { $0 }
         if delay > .zero { try? await Task.sleep(for: delay) }
@@ -122,6 +124,34 @@ struct UpdateModelTests {
         #expect(h.model.lastCheck == h.now)
         #expect(h.defaults.object(forKey: "lastUpdateCheck") as? Date == h.now)
         #expect(h.model.showsMenuCard)
+    }
+
+    /// The page shows every version between the installed one and the offered one, from the changelog.
+    @Test func checkLoadsChangesSinceTheInstalledVersion() async {
+        let h = Harness(current: "0.4.2")
+        h.feed.changelogText.withLock {
+            $0 = "## 0.5.0 — 1 декабря\n### Новое\n- a\n## 0.4.3\n### Исправлено\n- b\n## 0.4.2\n### Новое\n- old"
+        }
+        await h.model.check(userInitiated: true)
+        #expect(h.model.changes.map(\.version.description) == ["0.5.0", "0.4.3"])
+        #expect(ChangesTexts.summary(h.model.changes) == "1 новая возможность, 1 исправление")
+        #expect(ChangesTexts.span(h.model.changes, current: h.model.currentVersion) == "С вашей 0.4.2 вышло 2 версии")
+    }
+
+    /// No changelog: the release's own notes, if they say anything; the generated compare link does not.
+    @Test func changesFallBackToReleaseNotes() async {
+        let h = Harness()
+        await h.model.check(userInitiated: true)
+        #expect(h.model.changes.isEmpty)
+
+        let notes = Harness()
+        notes.feed.result.withLock {
+            let r = release("0.5.0")
+            $0 = .success(GitHubRelease(tag: r.tag, notes: "**Исправлено**\n- c", pageURL: r.pageURL, assets: r.assets))
+        }
+        await notes.model.check(userInitiated: true)
+        #expect(notes.model.changes.first?.sections.first?.items == ["c"])
+        #expect(ChangesTexts.versionTitle(notes.model.changes[0]) == "Версия 0.5.0")
     }
 
     @Test func checkReportsUpToDate() async {

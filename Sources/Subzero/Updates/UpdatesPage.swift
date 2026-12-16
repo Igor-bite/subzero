@@ -55,9 +55,15 @@ struct UpdatesPage: View {
                 Label { Text("Версия") } icon: { IconTile(symbol: "arrow.down.circle.fill", color: .green) }
             }
 
-            if let notes = updates.offer?.release.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+            if updates.offer != nil, !updates.changes.isEmpty {
                 Section {
-                    Text(markdown(notes))
+                    ChangesView(changes: updates.changes, current: updates.currentVersion)
+                } header: {
+                    Label { Text("Что нового") } icon: { IconTile(symbol: "sparkles", color: .orange) }
+                }
+            } else if let notes = updates.offer?.release.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !notes.isEmpty {
+                Section {
+                    Text(inlineMarkdown(notes))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 } header: {
@@ -70,7 +76,7 @@ struct UpdatesPage: View {
                     Label { Text("Проверять обновления автоматически") } icon: { IconTile(symbol: "clock.arrow.circlepath", color: .blue) }
                 }
             } footer: {
-                Text("Раз в сутки Subzero спрашивает у api.github.com, вышла ли новая версия. Кроме номера версии, ничего не передаётся. Обновление ставится только по кнопке и только если подписано тем же разработчиком.")
+                Text("Раз в сутки Subzero спрашивает у api.github.com, вышла ли новая версия, и берёт список изменений с raw.githubusercontent.com. Кроме номера версии, ничего не передаётся. Обновление ставится только по кнопке и только если подписано тем же разработчиком.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -88,10 +94,5 @@ struct UpdatesPage: View {
         case .available, .ready: Palette.running
         default: .secondary
         }
-    }
-
-    private func markdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 }

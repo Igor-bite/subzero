@@ -24,7 +24,12 @@
 #   ARCHES          Architectures to build (default: "arm64 x86_64").
 #   BUILD_NUMBER    CFBundleVersion (default: number of git commits).
 #
+# Requires a section for <version> in CHANGELOG.md (`## <version> — date`, `### Новое` / `### Исправлено`
+# / `### Изменено`, items `- …`). It becomes the release notes; the app shows CHANGELOG.md of the tag
+# on its «Обновления» page, so commit and push it before the release is created.
+#
 # Output (in dist/):
+#   Subzero-<version>-notes.md  release notes, from CHANGELOG.md
 #   Subzero-<version>.zip   archive to attach to the GitHub release (cask and in-app updates use it)
 #   Subzero-<version>.dmg   disk image for manual downloads (app + link to /Applications)
 #   subzero.rb              ready-to-commit cask for the tap repository
@@ -78,6 +83,29 @@ warn() { printf 'WARNING: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 # --- Preconditions -----------------------------------------------------------
+
+# Release notes: this version's section of CHANGELOG.md, its `### Раздел` headings as bold lines
+# (older Subzero versions render release notes as inline Markdown only).
+CHANGELOG="$ROOT/CHANGELOG.md"
+NOTES="$DIST/${APP_NAME}-${VERSION}-notes.md"
+[[ -f "$CHANGELOG" ]] || die "CHANGELOG.md not found"
+NOTES_TEXT=$(awk -v v="$VERSION" '
+  /^## / { tok = $2; gsub(/^\[|\]$/, "", tok); sub(/^v/, "", tok); inside = (tok == v); next }
+  /^# / { inside = 0; next }
+  !inside { next }
+  /^### / { t = $0; sub(/^### +/, "", t); lines[++n] = "**" t "**"; next }
+  { lines[++n] = $0 }
+  END {
+    first = 1; while (first <= n && lines[first] ~ /^[[:space:]]*$/) first++
+    last = n; while (last >= first && lines[last] ~ /^[[:space:]]*$/) last--
+    for (i = first; i <= last; i++) print lines[i]
+  }
+' "$CHANGELOG")
+grep -q '^[-*] ' <<<"$NOTES_TEXT" \
+  || die "CHANGELOG.md has no items for ${VERSION}: add a '## ${VERSION} — <date>' section with '### Новое' / '### Исправлено' and '- …' items"
+if git rev-parse --git-dir >/dev/null 2>&1 && [[ -n "$(git status --porcelain -- "$CHANGELOG")" ]]; then
+  warn "CHANGELOG.md has uncommitted changes: the app reads it from the release tag"
+fi
 
 if [[ -z "${GITHUB_REPO:-}" ]]; then
   REMOTE=$(git remote get-url origin 2>/dev/null || true)
@@ -161,6 +189,7 @@ fi
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
+printf '%s\n' "$NOTES_TEXT" > "$NOTES"
 
 make_zip() {
   rm -f "$ZIP"
@@ -238,7 +267,7 @@ if [[ $PUBLISH -eq 1 ]]; then
   gh release create "$TAG" "$ZIP" "$DMG" \
     --repo "$GITHUB_REPO" \
     --title "${APP_NAME} ${VERSION}" \
-    --generate-notes
+    --notes-file "$NOTES"
 fi
 
 # --- Summary -------------------------------------------------------------------
@@ -251,6 +280,7 @@ Done.
   DMG:        ${DMG}
   SHA-256:    ${SHA256}
   Cask:       ${CASK}
+  Notes:      ${NOTES}
   Signed:     $([[ $SIGNED -eq 1 ]] && echo "Developer ID" || echo "ad-hoc (NOT for distribution)")
   Notarized:  $([[ $NOTARIZED -eq 1 ]] && echo yes || echo no)
   Filter:     $([[ $NETWORK_EXTENSION -eq 1 ]] && echo "embedded (${FILTER_BUNDLE_ID})" || echo "not embedded")
@@ -260,7 +290,7 @@ if [[ $PUBLISH -eq 0 && $NOTARIZED -eq 1 ]]; then
   cat <<EOF
 
 Next:
-  gh release create ${TAG} "${ZIP}" "${DMG}" --repo ${GITHUB_REPO} --generate-notes
+  gh release create ${TAG} "${ZIP}" "${DMG}" --repo ${GITHUB_REPO} --title "${APP_NAME} ${VERSION}" --notes-file "${NOTES}" --target main
   cp "${CASK}" <tap-repo>/Casks/ && commit && push
 EOF
 fi

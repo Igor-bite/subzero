@@ -31,6 +31,9 @@ import SubzeroSystem
     /// Failures of automatic checks: shown in the «Обновления» page only.
     private(set) var lastCheckError: String?
     private(set) var dismissedVersion: String?
+    /// What changed from the running version up to the offered one, newest first: from `CHANGELOG.md`
+    /// of the offered tag, else from the release's own notes. Empty when neither says anything.
+    private(set) var changes: [Changelog.Release] = []
     var autoCheck: Bool {
         didSet { defaults.set(autoCheck, forKey: Keys.autoCheck) }
     }
@@ -146,6 +149,7 @@ import SubzeroSystem
             let current = currentVersion ?? AppVersion("0.0.0")!
             guard let offer = try updateOffer(for: release, appName: appName, current: current) else {
                 state = .upToDate
+                changes = []
                 return
             }
             if case .ready(let staged, _) = previous, staged.version == offer.version {
@@ -153,6 +157,7 @@ import SubzeroSystem
             } else {
                 state = .available(offer)
             }
+            await loadChanges(for: offer)
         } catch {
             let text = updateErrorText(error)
             guard state == started else {
@@ -166,6 +171,20 @@ import SubzeroSystem
                 state = previous
             }
         }
+    }
+
+    /// Best effort: a changelog that cannot be had leaves the release notes, never a failed check.
+    private func loadChanges(for offer: UpdateOffer) async {
+        var releases: [Changelog.Release] = []
+        if let text = try? await feed.changelog(tag: offer.release.tag) {
+            releases = Changelog(markdown: text).releases(after: currentVersion, upTo: offer.version)
+        }
+        if releases.isEmpty, let notes = offer.release.notes {
+            releases = Changelog(markdown: "## \(offer.version)\n" + notes).releases(after: nil, upTo: offer.version)
+        }
+        // Another check or a dismissal moved on meanwhile.
+        guard self.offer?.version == offer.version else { return }
+        changes = releases
     }
 
     /// Downloads and verifies the offered update, then installs it unless something blocks that.

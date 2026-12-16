@@ -65,6 +65,23 @@ struct ReleaseFeedTests {
         return dir
     }
 
+    /// The changelog comes from the tag's `CHANGELOG.md` on raw.githubusercontent.com; a tag without one is nil.
+    @Test func changelogOfATag() async throws {
+        let repository = "test/\(UUID().uuidString)"
+        let feed = ReleaseFeed(repository: repository, userAgent: "Subzero/0.5.0", session: StubProtocol.session)
+        let path = "/\(repository)/v0.6.0/CHANGELOG.md"
+        StubProtocol.serve(path, .init(status: 200, body: Data("## 0.6.0\n### Новое\n- x".utf8)))
+        #expect(try await feed.changelog(tag: "v0.6.0") == "## 0.6.0\n### Новое\n- x")
+        let request = try #require(StubProtocol.request(for: path))
+        #expect(request.url?.host() == "raw.githubusercontent.com")
+        #expect(request.value(forHTTPHeaderField: "User-Agent") == "Subzero/0.5.0")
+
+        StubProtocol.serve("/\(repository)/v0.7.0/CHANGELOG.md", .init(status: 404))
+        #expect(try await feed.changelog(tag: "v0.7.0") == nil)
+        // Only a version tag goes into the URL.
+        #expect(try await feed.changelog(tag: "../main") == nil)
+    }
+
     @Test func sendsUserAgentAndAccept() async throws {
         let (feed, path) = feed()
         StubProtocol.serve(path, .init(status: 200, body: Data(releaseJSON.utf8)))

@@ -23,6 +23,18 @@ struct UpdateCard: View {
                 if case .downloading(_, let progress) = updates.state {
                     ProgressView(value: progress).tint(Palette.running)
                 }
+                if let summary = ChangesTexts.summary(updates.changes) {
+                    Button { WindowOpener.shared.openSettings(page: .updates) } label: {
+                        HStack(spacing: 4) {
+                            Text(summary)
+                            Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Что нового — подробно в «Обновлениях»")
+                }
                 UpdateNotices(updates: updates)
                 UpdateButton(updates: updates, offer: offer, title: "Обновить", fullWidth: true)
             }
