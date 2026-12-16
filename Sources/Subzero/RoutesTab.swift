@@ -2,7 +2,7 @@ import SubzeroCore
 import SubzeroEngine
 import SwiftUI
 
-/// «Маршруты»: the route monitor's settings, the paths of the current network, the shared allow-list
+/// «Мониторинг трафика»: the route monitor's settings, the paths of the current network, the shared allow-list
 /// and the domains each protected app connected to.
 struct RoutesTab: View {
     @Bindable var engine: GuardEngine

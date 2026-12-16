@@ -602,7 +602,7 @@ private struct AppsCard: View {
         }
     }
 
-    /// Some domain of the app went around the VPN (see «Маршруты» → «Домены программ»).
+    /// Some domain of the app went around the VPN (see «Мониторинг трафика» → «Домены программ»).
     private func wentAround(_ id: UUID) -> Bool {
         engine.domainsWentAround(id)
     }

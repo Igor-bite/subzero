@@ -18,7 +18,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .allow: "Разрешено"
         case .ipCheck: "Проверка IP"
         case .behavior: "Поведение"
-        case .routes: "Маршруты"
+        case .routes: "Мониторинг трафика"
         case .journal: "Журнал"
         case .stats: "Статистика"
         case .photos: "Фото"

@@ -22,7 +22,7 @@ struct SettingsPageTests {
 
     @Test func routesPageInSidebar() {
         #expect(SettingsPage.allCases == [.apps, .allow, .ipCheck, .behavior, .routes, .journal, .stats, .photos, .updates])
-        #expect(SettingsPage.routes.title == "Маршруты")
+        #expect(SettingsPage.routes.title == "Мониторинг трафика")
         #expect(SettingsPage.routes.symbol == "point.3.connected.trianglepath.dotted")
         let defaults = UserDefaults(suiteName: "subzero-tests-\(UUID().uuidString)")!
         defaults.set("routes", forKey: "settingsPage")

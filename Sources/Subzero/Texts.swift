@@ -69,7 +69,7 @@ extension GuardEvent {
             let outcome = RouteTexts.outcome(action).map { " \($0)" } ?? ""
             return ("Мимо VPN: \(app)", "Соединение с \(what) идёт мимо VPN.\(outcome)")
         case .routeUnknownPath(let app, let path):
-            return ("Новый путь: \(app)", "\(path) — не как у проверки IP и не размечен. Разметьте его в «Маршрутах».")
+            return ("Новый путь: \(app)", "\(path) — не как у проверки IP и не размечен. Разметьте его в «Мониторинге трафика».")
         case .proxyClient(let name):
             return (RouteTexts.proxyClientTitle(name), RouteTexts.proxyClient(name))
         }

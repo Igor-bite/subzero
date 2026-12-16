@@ -801,7 +801,7 @@ private func twoLeakingApps() -> Rig {
     rig.engine.shutdown()
 }
 
-/// The «Маршруты» list writes the config directly: the frozen app thaws all the same.
+/// The «Мониторинг трафика» list writes the config directly: the frozen app thaws all the same.
 @MainActor
 @Test func editingAllowListInConfigThawsTheApp() async {
     let rig = Rig(flows: [leakFlow()], action: .block)
