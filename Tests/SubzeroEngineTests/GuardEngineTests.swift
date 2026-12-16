@@ -168,6 +168,47 @@ private func makeEngine(_ snap: NetworkSnapshot, processes: FakeProcesses, journ
 }
 
 @MainActor
+@Test func freezeAllFreezesEveryRunningAppAtOnce() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("185.10.10.10", country: "NL"), processes: processes)
+
+    engine.start()
+    await engine.checkNow()
+    engine.freezeAllManually()
+
+    #expect(processes.pids(sent: SIGSTOP).isSuperset(of: [9001, 9002]))
+    let cursor = engine.controlledApps.first { $0.name == "Cursor" }
+    #expect(cursor?.state == .frozen)
+    #expect(cursor?.isManuallyFrozen == true)
+    #expect(engine.lastHit?.kind == .freeze)
+    #expect(engine.lastHit?.names == ["Cursor"])
+    engine.shutdown()
+    #expect(events(engine).contains(.frozen(targets: ["Cursor"], manual: true)))
+}
+
+@MainActor
+@Test func unfreezeAllReleasesManualAndBlockFreezes() async {
+    let processes = FakeProcesses(cursorProcesses)
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)
+
+    engine.start()
+    await engine.checkNow()
+    engine.freezeManually(kind: .bundle(path: "/Applications/Safari.app"), name: "Safari")
+    #expect(engine.controlledApps.allSatisfy { $0.state == .frozen })
+
+    engine.unfreezeAll()
+
+    #expect(processes.pids(sent: SIGCONT).isSuperset(of: [9001, 9002, 9100]))
+    #expect(engine.controlledApps.allSatisfy { $0.state == .running })
+    // Cursor runs past the IP block until it ends; Safari is no longer frozen by hand.
+    #expect(engine.controlledApps.first { $0.name == "Cursor" }?.isOverridden == true)
+    #expect(engine.manualFreezes.isEmpty)
+    #expect(engine.lastHit?.kind == .thaw)
+    #expect(Set(engine.lastHit?.names ?? []) == ["Cursor", "Safari"])
+    engine.shutdown()
+}
+
+@MainActor
 @Test func allowingTheCountryResumesRightAway() async {
     let processes = FakeProcesses(cursorProcesses)
     let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)

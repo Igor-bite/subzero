@@ -482,17 +482,35 @@ public final class GuardEngine {
 
     /// Freeze now and keep frozen until unfrozen by hand, whatever the IP.
     public func freezeManually(kind: AppRuleKind, name: String) {
+        markFrozenByHand(kind: kind, name: name)
+        saveManualFreezes()
+        reconcile(force: true)
+        lastHit = EnforcementHit(names: [name], kinds: [kind], at: Date(), kind: .freeze)
+        recordTargets(byUser: true)
+    }
+
+    /// «Заморозить всё»: every running app of the list, frozen by hand at once (one pass, one journal entry).
+    public func freezeAllManually() {
+        let running = controlledApps.filter { $0.state == .running }
+        guard !running.isEmpty else { return }
+        for app in running {
+            markFrozenByHand(kind: app.kind, name: app.name)
+        }
+        saveManualFreezes()
+        reconcile(force: true)
+        lastHit = EnforcementHit(names: running.map(\.name), kinds: running.map(\.kind), at: Date(), kind: .freeze)
+        recordTargets(byUser: true)
+    }
+
+    /// Kept frozen until unfrozen by hand: drops an «unfreeze anyway» of its rule. Not saved yet.
+    private func markFrozenByHand(kind: AppRuleKind, name: String) {
         if let rule = enabledRules.first(where: { $0.kind == kind }) {
             overrides.remove(rule.id)
             routeOverrides.remove(rule.id)
         }
         if !manualFreezes.contains(where: { $0.kind == kind }) {
             manualFreezes.append(ManualFreeze(id: UUID(), name: name, kind: kind))
-            saveManualFreezes()
         }
-        reconcile(force: true)
-        lastHit = EnforcementHit(names: [name], kinds: [kind], at: Date(), kind: .freeze)
-        recordTargets(byUser: true)
     }
 
     public func freeze(_ app: ControlledApp) {
@@ -501,8 +519,33 @@ public final class GuardEngine {
 
     /// Unfreeze now. A protected app unfrozen during a block runs until the block ends.
     public func unfreeze(_ app: ControlledApp) {
-        manualFreezes.removeAll { $0.kind == app.kind }
+        release(app)
         saveManualFreezes()
+        reconcile(force: true)
+        if app.state == .frozen {
+            lastHit = EnforcementHit(names: [app.name], kinds: [app.kind], at: Date(), kind: .thaw)
+        }
+        recordTargets(byUser: true)
+    }
+
+    /// «Разморозить всё»: every frozen app of the list, unfrozen at once (one pass, one journal entry),
+    /// each as by `unfreeze(_:)`.
+    public func unfreezeAll() {
+        let frozen = controlledApps.filter { $0.state == .frozen }
+        guard !frozen.isEmpty else { return }
+        for app in frozen {
+            release(app)
+        }
+        saveManualFreezes()
+        reconcile(force: true)
+        lastHit = EnforcementHit(names: frozen.map(\.name), kinds: frozen.map(\.kind), at: Date(), kind: .thaw)
+        recordTargets(byUser: true)
+    }
+
+    /// Lets the app run: drops its manual freeze; a protected app blocked by the IP or frozen because of
+    /// a route runs until the block ends or the network changes. Not saved yet.
+    private func release(_ app: ControlledApp) {
+        manualFreezes.removeAll { $0.kind == app.kind }
         if app.isProtected && shouldBlock {
             overrides.insert(app.id)
         }
@@ -511,11 +554,6 @@ public final class GuardEngine {
             routeFrozenRuleIDs.remove(app.id)
             routeOverrides.insert(app.id)
         }
-        reconcile(force: true)
-        if app.state == .frozen {
-            lastHit = EnforcementHit(names: [app.name], kinds: [app.kind], at: Date(), kind: .thaw)
-        }
-        recordTargets(byUser: true)
     }
 
     /// SIGKILL every process of the app right now.

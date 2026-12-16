@@ -567,7 +567,38 @@ private struct AppsCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 rows(apps)
+                bulkActions(apps)
             }
+        }
+    }
+
+    /// «Заморозить всё» while something runs, «Разморозить всё» while something is frozen.
+    @ViewBuilder
+    private func bulkActions(_ apps: [ControlledApp]) -> some View {
+        let anyRunning = apps.contains { $0.state == .running }
+        let anyFrozen = apps.contains { $0.state == .frozen }
+        if anyRunning || anyFrozen {
+            HStack(spacing: 12) {
+                Spacer()
+                if anyRunning {
+                    Button {
+                        engine.freezeAllManually()
+                    } label: {
+                        Label("Заморозить всё", systemImage: "snowflake").foregroundStyle(Palette.frozen)
+                    }
+                    .help("Заморозить вручную все запущенные программы списка, до разморозки")
+                }
+                if anyFrozen {
+                    Button {
+                        engine.unfreezeAll()
+                    } label: {
+                        Label("Разморозить всё", systemImage: "play.fill").foregroundStyle(Palette.running)
+                    }
+                    .help("Разморозить все программы списка. Защищённые работают до конца текущей блокировки")
+                }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderless)
         }
     }
 
