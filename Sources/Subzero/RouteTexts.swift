@@ -364,7 +364,7 @@ extension RouteTexts {
     /// Why the list may be short: nothing new while the monitor is off; without the extension only
     /// reverse DNS names and local addresses are known.
     static func domainsCaption(filter: FilterLinkState, monitor: Bool) -> String? {
-        if !monitor { return "Монитор маршрутов выключен: новые домены не записываются." }
+        if !monitor { return "Мониторинг трафика выключен: новые домены не записываются." }
         guard filter != .running else { return nil }
         return "Домены собираются, пока работает сетевое расширение. Без него видны только имена из обратного DNS (PTR) и адреса локальной сети."
     }

@@ -11,7 +11,7 @@ struct RoutesTab: View {
         Form {
             Section {
                 Toggle(isOn: $engine.config.routeMonitor) {
-                    row("Монитор маршрутов", "point.3.connected.trianglepath.dotted", .indigo)
+                    row("Мониторинг трафика", "point.3.connected.trianglepath.dotted", .indigo)
                 }
                 FilterStatusRow(engine: engine)
                 Picker(selection: $engine.config.routeLeakAction) {
@@ -113,7 +113,7 @@ private struct FilterStatusRow: View {
             if RouteTexts.canEnableFilter(state) {
                 Button("Включить расширение") { engine.enableFilter() }
                     .disabled(!engine.config.routeMonitor || state == .starting || uninstalling)
-                    .help(engine.config.routeMonitor ? "Активировать расширение и включить фильтр" : "Сначала включите монитор маршрутов")
+                    .help(engine.config.routeMonitor ? "Активировать расширение и включить фильтр" : "Сначала включите мониторинг трафика")
             }
             if RouteTexts.canUninstallFilter(state) {
                 if uninstalling { ProgressView().controlSize(.small) }
@@ -146,7 +146,7 @@ private struct NetworkPathsSection: View {
         let paths = engine.knownPaths
         Section {
             if !engine.config.routeMonitor {
-                Text("Монитор маршрутов выключен.").foregroundStyle(.secondary)
+                Text("Мониторинг трафика выключен.").foregroundStyle(.secondary)
             } else if paths.isEmpty {
                 Text("Пути появятся после проверки IP и первых соединений программ.").foregroundStyle(.secondary)
             }

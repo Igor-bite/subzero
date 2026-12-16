@@ -44,7 +44,7 @@ enum PermissionTexts {
     // MARK: Titles
 
     static let applicationsTitle = "Subzero в «Программах»"
-    static let routeMonitorTitle = "Монитор маршрутов"
+    static let routeMonitorTitle = "Мониторинг трафика"
     static let filterTitle = "Сетевое расширение"
     static let notificationsTitle = "Уведомления"
     static let safariTitle = "Расширение Safari"
@@ -257,7 +257,7 @@ struct PermissionsView: View {
         if RouteTexts.canEnableFilter(state) {
             Button("Включить расширение") { engine.enableFilter() }
                 .disabled(!engine.config.routeMonitor || state == .starting)
-                .help(engine.config.routeMonitor ? "Активировать расширение и включить фильтр" : "Сначала включите монитор маршрутов")
+                .help(engine.config.routeMonitor ? "Активировать расширение и включить фильтр" : "Сначала включите мониторинг трафика")
         }
     }
 

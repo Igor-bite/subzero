@@ -124,7 +124,7 @@ struct DomainHistoryTextsTests {
         #expect(RouteTexts.domainsCaption(filter: .off, monitor: true)
             == "Домены собираются, пока работает сетевое расширение. Без него видны только имена из обратного DNS (PTR) и адреса локальной сети.")
         #expect(RouteTexts.domainsCaption(filter: .unavailable, monitor: true) == RouteTexts.domainsCaption(filter: .off, monitor: true))
-        #expect(RouteTexts.domainsCaption(filter: .running, monitor: false) == "Монитор маршрутов выключен: новые домены не записываются.")
+        #expect(RouteTexts.domainsCaption(filter: .running, monitor: false) == "Мониторинг трафика выключен: новые домены не записываются.")
         #expect(RouteTexts.wentAroundMark == "мимо VPN")
         #expect(RouteTexts.localMark == "локальная сеть")
         #expect(RouteTexts.clearDomainsTitle(app: "Cursor") == "Очистить домены «Cursor»?")
