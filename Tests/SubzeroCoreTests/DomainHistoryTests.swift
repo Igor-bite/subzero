@@ -51,6 +51,12 @@ struct DomainHistoryTests {
             == DomainHistory.Entry(name: "printer.home", source: .ptr, local: true))
         #expect(DomainHistory.entry(for: flow("fe80::1"), ptr: nil, local: true)
             == DomainHistory.Entry(name: "fe80::1", source: nil, local: true))
+        // Around the VPN without a name: by address, so the leak notified by address is in the history too.
+        #expect(DomainHistory.entry(for: flow("10.52.10.28"), ptr: nil, local: false, wentAround: true)
+            == DomainHistory.Entry(name: "10.52.10.28", source: nil, local: false))
+        // A name still wins.
+        #expect(DomainHistory.entry(for: flow("10.52.10.28"), ptr: "git.corp.example", local: false, wentAround: true)
+            == DomainHistory.Entry(name: "git.corp.example", source: .ptr, local: false))
     }
 
     @Test func onlyReverseDNSNameIsAHint() {

@@ -1396,6 +1396,32 @@ private let directKey = PathKey(interface: en0.key, fingerprint: directPath)
     let domains = try #require(rig.engine.domainHistory.apps[rig.cursor]?.domains)
     #expect(domains["yandex.ru"]?.interfaces == ["en0"])
     #expect(domains["github.com"]?.interfaces == [DomainRecord.tunnelToken])
+    // The leak waited for its reverse DNS name: not recorded by address as well.
+    #expect(domains[leakRemote.description] == nil)
     #expect(rig.engine.domainHistory.apps[rig.cursor]?.wentAround == true)
+    rig.engine.shutdown()
+}
+
+/// A connection around the VPN with no name at all (SSH by address) is in the history by address,
+/// like the notification names it; one through the tunnel without a name is not.
+@MainActor
+@Test func namelessLeakIsRecordedByAddress() async throws {
+    let tunnelRemote = IPAddress("140.82.112.21")!
+    let rig = Rig(
+        flows: [leakFlow(), flow(9001, to: tunnelRemote, via: utun10, port: 50_002)],
+        routes: [leakRemote: "en0"]
+    )
+    await rig.start()
+    await rig.tick()
+    await until { rig.engine.domainHistory.apps[rig.cursor]?.domains[leakRemote.description] != nil }
+    await rig.tick()
+
+    let domains = try #require(rig.engine.domainHistory.apps[rig.cursor]?.domains)
+    let record = try #require(domains[leakRemote.description])
+    #expect(record.wentAround)
+    #expect(!record.local)
+    #expect(record.sources.isEmpty)
+    #expect(record.interfaces == ["en0"])
+    #expect(domains[tunnelRemote.description] == nil)
     rig.engine.shutdown()
 }

@@ -168,7 +168,8 @@ extension AppDomains {
 ///
 /// Connections are recorded under the domain the app asked for (system, SNI or DNS name), or else
 /// under the reverse DNS name of the address (a hint about its owner, marked by its `.ptr` source).
-/// Connections that stay in the local network are recorded too, by address when they have no name.
+/// Connections that stay in the local network are recorded too, by address when they have no name;
+/// so are those without a name that went around the VPN.
 public struct DomainHistory: Codable, Equatable, Sendable {
     public static let currentVersion = 1
     /// A connection is counted once per this window, however often it is seen.
@@ -236,9 +237,11 @@ public struct DomainHistory: Codable, Equatable, Sendable {
 
     /// What `flow` is recorded under, one name per connection: the name the app asked for (system,
     /// SNI, DNS); without one, the reverse DNS name (`ptr`, or the flow's own PTR name); without any,
-    /// the address of a local connection. Nil for a remote connection without a name.
+    /// the address of a local connection or of one that went around the VPN (`wentAround`), so a
+    /// leak notified by address is in the history too. Nil for any other remote connection without a name.
     public static func entry(
-        for flow: Flow, ptr: String?, local: Bool, interface: String? = nil, process: EntryProcess? = nil
+        for flow: Flow, ptr: String?, local: Bool, wentAround: Bool = false, interface: String? = nil,
+        process: EntryProcess? = nil
     ) -> Entry? {
         if let host = flow.host, let source = flow.hostSource, source != .ptr, let name = domain(host) {
             return Entry(name: name, source: source, local: local, interface: interface, process: process)
@@ -247,7 +250,8 @@ public struct DomainHistory: Codable, Equatable, Sendable {
         if let name = (reverse ?? ptr).flatMap(domain) {
             return Entry(name: name, source: .ptr, local: local, interface: interface, process: process)
         }
-        return local ? Entry(name: flow.remote.description, source: nil, local: true, interface: interface, process: process) : nil
+        guard local || wentAround else { return nil }
+        return Entry(name: flow.remote.description, source: nil, local: local, interface: interface, process: process)
     }
 
     /// Notes a sighting, changing the stored records in place. Returns what changed.

@@ -726,7 +726,8 @@ final class RouteMonitor {
         guard !Task.isCancelled, isEnabled else { return }
         let now = clock()
         if names.count >= Self.cacheLimit { names = names.filter { now.timeIntervalSince($0.value.at) < Self.cachePeriod } }
-        let changed = names[ip]?.name != name
+        // A first answer counts even without a name: a connection around the VPN waits for it to be recorded by address.
+        let changed = names[ip] == nil || names[ip]?.name != name
         names[ip] = (name, now)
         if changed { evaluate() }
     }
@@ -911,7 +912,7 @@ final class RouteMonitor {
             ))
             domains.note(
                 flow, ptr: ptr, rule: rule, status: status, dropped: dropped, holdPTR: filterState == .running,
-                interface: interfaceName, process: process, now: now
+                interface: interfaceName, process: process, ptrPending: ptr == nil && naming.contains(flow.remote), now: now
             )
             if let path {
                 paths[path, default: ([], false)].apps.insert(rule.name)

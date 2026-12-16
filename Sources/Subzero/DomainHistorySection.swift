@@ -47,11 +47,12 @@ enum DomainHistoryList {
             .map(\.1)
     }
 
-    /// What a process rule for this row would cover: the domain as an exact name, and the processes that
-    /// connected to it, by name. Nil for a reverse DNS name (it never matches a rule), an address, or a
-    /// domain no process name was kept for.
+    /// What a process rule for this row would cover: the domain as an exact name (or the single address
+    /// of a connection around the VPN), and the processes that connected to it, by name. Nil for a reverse
+    /// DNS name (it never matches a rule), a local address, or a row no process name was kept for.
     static func ruleTarget(_ row: AppDomains.Row) -> (destination: RouteAllowEntry, processes: [String])? {
-        guard !row.record.isHint, let entry = RouteAllowEntry(parsing: row.domain), entry.kind == .domain,
+        guard !row.record.isHint, let entry = RouteAllowEntry(parsing: row.domain),
+              entry.kind == .domain || (entry.kind == .network && !row.record.local),
               !row.record.processes.isEmpty
         else { return nil }
         let processes = row.record.processes.sorted { $0.localizedStandardCompare($1) == .orderedAscending }

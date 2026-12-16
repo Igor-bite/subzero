@@ -81,28 +81,32 @@ final class DomainRecorder {
     ///   - holdPTR: the filter runs, so a better name may still come for this connection.
     ///   - interface: BSD name of the interface the connection went through, when known (a tunnel is recorded as a token).
     ///   - process: the process that made the connection, when known.
+    ///   - ptrPending: a reverse DNS lookup for the address is under way: a connection around the VPN
+    ///     without a name waits for it rather than being recorded by address.
     func note(
         _ flow: Flow, ptr: String?, rule: AppRule, status: RouteStatus, dropped: Bool, holdPTR: Bool,
-        interface: String? = nil, process: DomainHistory.EntryProcess? = nil, now: Date
+        interface: String? = nil, process: DomainHistory.EntryProcess? = nil, ptrPending: Bool = false, now: Date
     ) {
+        var wentAround = dropped
+        if case .leak = status { wentAround = true }
         let token = interface.map(DomainRecord.interfaceToken(forBSDName:))
         guard let entry = DomainHistory.entry(
-            for: flow, ptr: ptr, local: status == .local, interface: token, process: process
+            for: flow, ptr: ptr, local: status == .local, wentAround: wentAround, interface: token, process: process
         ) else { return }
         let connection = Connection(rule: rule.id, pid: flow.pid, proto: flow.proto, remote: flow.remote, remotePort: flow.remotePort)
         var sighting = sightings[connection] ?? Sighting(since: now, last: now, named: false)
         sighting.last = now
         if let source = entry.source, source != .ptr { sighting.named = true }
         sightings[connection] = sighting
-        if entry.source == .ptr {
+        if entry.source == .ptr || (entry.source == nil && !entry.local) {
             if sighting.named { return }
             if holdPTR, Self.within(Self.ptrGrace, from: sighting.since, to: now) { return }
         }
+        // By address only once no reverse DNS name is coming: else the leak shows twice, by address and by name.
+        if entry.source == nil, !entry.local, ptrPending { return }
 
         let seen = counted.updateValue(now, forKey: Counted(connection: connection, name: entry.name))
         let newConnection = seen.map { !Self.within(DomainHistory.connectionWindow, from: $0, to: now) } ?? true
-        var wentAround = dropped
-        if case .leak = status { wentAround = true }
         // Asked first, so a sighting with nothing new does not count as a change of the observed history.
         let change = history.change(
             app: rule.id, name: rule.name, entry: entry, newConnection: newConnection, wentAround: wentAround, at: now

@@ -38,11 +38,11 @@ struct DomainHistoryTextsTests {
         ]) == "Правил: 2")
     }
 
-    /// The domain's button covers each process that connected to it, by name; nothing for a PTR hint,
-    /// an address, or a domain without process names.
+    /// The domain's button covers each process that connected to it, by name; an address around the VPN
+    /// as itself; nothing for a PTR hint, a local address, or a row without process names.
     @Test func ruleTargetOfARow() throws {
-        func row(_ domain: String, sources: Set<HostSource> = [.sni], processes: Set<String>) -> AppDomains.Row {
-            var r = record(sources: sources)
+        func row(_ domain: String, sources: Set<HostSource> = [.sni], local: Bool = false, processes: Set<String>) -> AppDomains.Row {
+            var r = record(sources: sources, local: local)
             r.processes = processes
             return AppDomains(name: "Terminal", domains: [domain: r]).rows()[0]
         }
@@ -51,7 +51,11 @@ struct DomainHistoryTextsTests {
         #expect(target.processes == ["git", "glab"])
         #expect(DomainHistoryList.ruleTarget(row("gitlab.com", processes: [])) == nil)
         #expect(DomainHistoryList.ruleTarget(row("host.example.net", sources: [.ptr], processes: ["glab"])) == nil)
-        #expect(DomainHistoryList.ruleTarget(row("192.168.1.5", sources: [], processes: ["glab"])) == nil)
+        #expect(DomainHistoryList.ruleTarget(row("192.168.1.5", sources: [], local: true, processes: ["glab"])) == nil)
+        let address = try #require(DomainHistoryList.ruleTarget(row("10.52.10.28", sources: [], processes: ["ssh"])))
+        #expect(address.destination == RouteAllowEntry(parsing: "10.52.10.28"))
+        #expect(address.destination.matches(name: "10.52.10.28"))
+        #expect(address.processes == ["ssh"])
     }
 
     /// The group's ⚠️ follows the config: gone once a «Разрешить» rule covers every trip around the VPN;
