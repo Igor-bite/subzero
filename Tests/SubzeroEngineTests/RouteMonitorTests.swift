@@ -754,6 +754,31 @@ private func twoLeakingApps() -> Rig {
     rig.engine.shutdown()
 }
 
+/// A destination bound to one process (`zsh: …`) is allowed for that process only: the app's main
+/// process going to the same address still goes around the VPN, by the common rule.
+@MainActor
+@Test func processBoundDestinationAllowsOnlyThatProcess() async {
+    let rig = Rig(flows: [leakFlow(), flow(9002, to: leakRemote, via: en0, port: 50_001)], action: .block)
+    await rig.start()
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    let entry = ProcessRouteAllowEntry(process: "zsh", entry: RouteAllowEntry(parsing: "77.88.0.0/16")!)
+    rig.engine.setProcessDestination(entry, allowed: true, for: rig.cursor)
+
+    #expect(rig.status(9002, leakRemote)?.status == .allowed)
+    if case .leak = rig.status(9001, leakRemote)?.status {} else {
+        Issue.record("Cursor's own connection should still go around the VPN")
+    }
+    #expect(rig.processes.stopped == [9001, 9002])
+
+    rig.engine.setProcessDestination(entry, allowed: false, for: rig.cursor)
+    #expect(rig.engine.config.apps.first { $0.id == rig.cursor }?.routeProcessAllowed == [])
+    if case .leak = rig.status(9002, leakRemote)?.status {} else {
+        Issue.record("taken back: zsh goes by the common rule again")
+    }
+    rig.engine.shutdown()
+}
+
 /// The «Маршруты» list writes the config directly: the frozen app thaws all the same.
 @MainActor
 @Test func editingAllowListInConfigThawsTheApp() async {

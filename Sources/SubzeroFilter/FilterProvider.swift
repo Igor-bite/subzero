@@ -239,7 +239,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
 
         let decision = filterDecision(
             flow: flow, rule: rule, interface: interface, routeMatchesFlow: routeMatches, snapshot: snapshot,
-            appAlive: isAppAlive())
+            appAlive: isAppAlive(), process: processName)
         switch decision {
         case .allow(nil):
             return .allow()
@@ -305,7 +305,7 @@ final class FilterProvider: NEFilterDataProvider, FilterServiceHandler, @uncheck
             guard let entry = heldFlows[token] else { continue }
             let decision = filterDecision(
                 flow: entry.info, rule: entry.rule, interface: entry.interface,
-                routeMatchesFlow: entry.routeMatches, snapshot: snapshot, appAlive: alive)
+                routeMatchesFlow: entry.routeMatches, snapshot: snapshot, appAlive: alive, process: entry.process)
             switch decision {
             case .hold where !final:
                 held.add(token, request: request, at: entry.at)

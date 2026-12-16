@@ -266,10 +266,13 @@ struct RouteAllowRows: View {
 /// The app's own allowed destinations, in its card under «Программы».
 struct AppRouteAllowed: View {
     @Binding var entries: [RouteAllowEntry]
+    @Binding var processEntries: [ProcessRouteAllowEntry]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Разрешено мимо VPN").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            if !entries.isEmpty {
+                Text("Разрешено мимо VPN").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
             ForEach(entries, id: \.self) { entry in
                 HStack(spacing: 6) {
                     Image(systemName: entry.kind == .network ? "number" : "globe")
@@ -279,6 +282,27 @@ struct AppRouteAllowed: View {
                     Spacer(minLength: 4)
                     Button {
                         entries.removeAll { $0 == entry }
+                    } label: {
+                        Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Убрать")
+                }
+            }
+            if !processEntries.isEmpty {
+                Text(RouteTexts.processAllowedTitle).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .help("Остальные процессы программы ходят на эти домены по общему правилу.")
+            }
+            ForEach(processEntries, id: \.self) { entry in
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.teal)
+                    Text(RouteTexts.processEntry(entry)).font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button {
+                        processEntries.removeAll { $0 == entry }
                     } label: {
                         Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
                     }

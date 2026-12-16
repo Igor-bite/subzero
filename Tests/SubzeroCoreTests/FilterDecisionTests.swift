@@ -28,7 +28,7 @@ import Testing
 
     private func snapshot(
         enabled: Bool = true, action: RouteLeakAction = .drop, hold: Bool = true,
-        routeAllowed: [RouteAllowEntry] = [], ruleEnabled: Bool = true,
+        routeAllowed: [RouteAllowEntry] = [], routeProcessAllowed: [ProcessRouteAllowEntry] = [], ruleEnabled: Bool = true,
         references: [PathKey]? = nil, referenceAllowed: Bool = true, labels: [PathKey: PathLabel] = [:],
         allowed: [RouteAllowEntry] = [], proxyInterfaces: [String: String] = [:],
         fingerprints: [FingerprintKey: FingerprintState] = [:]
@@ -37,7 +37,7 @@ import Testing
             enabled: enabled, action: action, hold: hold,
             rules: [AppRule(
                 id: ruleID, name: "Telegram", kind: .bundle(path: "/Applications/Telegram.app"),
-                enabled: ruleEnabled, routeAllowed: routeAllowed)],
+                enabled: ruleEnabled, routeAllowed: routeAllowed, routeProcessAllowed: routeProcessAllowed)],
             targets: [42: ruleID],
             context: RouteContext(
                 references: references ?? [tunnelReference], referenceAllowed: referenceAllowed, labels: labels,
@@ -48,11 +48,11 @@ import Testing
 
     private func decide(
         _ flow: Flow, on interface: NetInterface?, rule: UUID?? = nil, routeMatchesFlow: Bool = true,
-        snapshot: FilterSnapshot?, appAlive: Bool = true
+        snapshot: FilterSnapshot?, appAlive: Bool = true, process: String? = nil
     ) -> FilterDecisionResult {
         filterDecision(
             flow: flow, rule: rule ?? ruleID, interface: interface, routeMatchesFlow: routeMatchesFlow,
-            snapshot: snapshot, appAlive: appAlive)
+            snapshot: snapshot, appAlive: appAlive, process: process)
     }
 
     /// A flow over the physical interface while the reference goes through a tunnel: an automatic leak.
@@ -225,6 +225,21 @@ import Testing
             let proxy = snapshot(action: action, proxyInterfaces: [utun.key: "Hiddify"])
             #expect(decide(flow(to: "95.1.1.1"), on: utun, snapshot: proxy, appAlive: false) == .allow(.proxyClient("Hiddify")))
         }
+    }
+
+    /// `glab: gitlab.com`: allowed for glab only; another process of the app to the same name is dropped
+    /// by the common rule, and so is a flow whose process is unknown.
+    @Test func processBoundEntryAppliesToThatProcessOnly() {
+        let gitlab = flow(to: "85.2.2.2", host: "gitlab.com", hostSource: .sni)
+        let bound = snapshot(routeProcessAllowed: [
+            ProcessRouteAllowEntry(process: "glab", entry: RouteAllowEntry(parsing: "gitlab.com")!),
+        ])
+        #expect(decide(gitlab, on: en0, snapshot: bound, process: "glab") == .allow(.allowed))
+        #expect(decide(gitlab, on: en0, snapshot: bound, process: "git") == .drop(.leak(auto: true)))
+        #expect(decide(gitlab, on: en0, snapshot: bound) == .drop(.leak(auto: true)))
+        // The same process to another name: the common rule too.
+        let github = flow(to: "85.2.2.2", host: "github.com", hostSource: .sni)
+        #expect(decide(github, on: en0, snapshot: bound, process: "glab") == .drop(.leak(auto: true)))
     }
 
     // MARK: - Wire format

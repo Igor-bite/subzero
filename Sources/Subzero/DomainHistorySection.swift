@@ -40,6 +40,14 @@ enum DomainHistoryList {
             .sorted { ($0.0, $0.1.name, $0.1.id.uuidString) < ($1.0, $1.1.name, $1.1.id.uuidString) }
             .map(\.1)
     }
+    /// What the domain's button can bind to a process: the domain as an exact name, one entry per process
+    /// that connected to it, by name. None for a reverse DNS name (it never allows anything) or an address.
+    static func processOptions(_ row: AppDomains.Row) -> [ProcessRouteAllowEntry] {
+        guard !row.record.isHint, let entry = RouteAllowEntry(parsing: row.domain), entry.kind == .domain else { return [] }
+        return row.record.processes
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { ProcessRouteAllowEntry(process: $0, entry: entry) }
+    }
 }
 
 /// «Домены программ»: names each protected app connected to, kept until the user clears them.
@@ -71,10 +79,21 @@ struct DomainHistorySection: View {
                 }
                 ForEach(groups) { group in
                     DisclosureGroup(isExpanded: expansion(of: group)) {
+                        let rule = engine.config.apps.first { $0.id == group.id }
                         ForEach(group.rows, id: \.domain) { row in
                             // Relative times move on even when nothing new comes in.
                             TimelineView(.everyMinute) { context in
-                                DomainRow(row: row, now: context.date)
+                                DomainRow(row: row, now: context.date) {
+                                    // A removed rule has nothing to keep the entry in.
+                                    if let rule {
+                                        ProcessAllowButton(
+                                            domain: row.domain, options: DomainHistoryList.processOptions(row),
+                                            allowed: Set(rule.routeProcessAllowed)
+                                        ) { entry, on in
+                                            engine.setProcessDestination(entry, allowed: on, for: rule.id)
+                                        }
+                                    }
+                                }
                             }
                         }
                         HStack {
@@ -137,9 +156,10 @@ struct DomainHistorySection: View {
 }
 
 /// One name: where it came from, how often, when last, and whether it ever went around the VPN.
-private struct DomainRow: View {
+private struct DomainRow<Accessory: View>: View {
     let row: AppDomains.Row
     let now: Date
+    @ViewBuilder let accessory: Accessory
 
     var body: some View {
         let record = row.record
@@ -172,6 +192,7 @@ private struct DomainRow: View {
             if record.wentAround {
                 Badge(text: RouteTexts.wentAroundMark, color: Palette.warning, symbol: "exclamationmark.triangle.fill")
             }
+            accessory
         }
     }
 
@@ -184,5 +205,51 @@ private struct DomainRow: View {
         ]
             .compactMap { $0 }
             .joined(separator: " · ")
+    }
+}
+
+/// «+» next to a domain: lets one of the processes that connected to it go there around the VPN
+/// (`glab: gitlab.com`). One process: a click toggles it; several: a menu of them.
+private struct ProcessAllowButton: View {
+    let domain: String
+    let options: [ProcessRouteAllowEntry]
+    let allowed: Set<ProcessRouteAllowEntry>
+    let set: (ProcessRouteAllowEntry, Bool) -> Void
+
+    var body: some View {
+        if !options.isEmpty {
+            let on = options.filter { allowed.contains($0) }
+            let help = RouteTexts.processAllowHelp(
+                domain: domain, processes: options.map(\.process), allowed: on.map(\.process))
+            Group {
+                if options.count == 1, let only = options.first {
+                    Button { set(only, on.isEmpty) } label: { icon(on: !on.isEmpty) }
+                        .buttonStyle(.plain)
+                } else {
+                    Menu {
+                        Section(RouteTexts.processAllowMenuTitle) {
+                            ForEach(options, id: \.self) { option in
+                                Toggle(
+                                    option.process,
+                                    isOn: Binding(get: { allowed.contains(option) }, set: { set(option, $0) })
+                                )
+                            }
+                        }
+                    } label: {
+                        icon(on: !on.isEmpty)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                }
+            }
+            .help(help)
+            .accessibilityLabel(help)
+        }
+    }
+
+    private func icon(on: Bool) -> some View {
+        Image(systemName: on ? "checkmark.shield.fill" : "plus.circle")
+            .foregroundStyle(on ? Color.teal : Color.secondary)
     }
 }

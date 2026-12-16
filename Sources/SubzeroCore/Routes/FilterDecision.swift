@@ -9,10 +9,11 @@ public enum FilterDecisionResult: Equatable, Sendable {
 }
 
 /// What the content filter does with a new flow. `rule` is the protected program the flow
-/// belongs to (nil for anything else); `appAlive` is false once the app's heartbeat is lost.
+/// belongs to (nil for anything else); `process` the shown name of the process that opened it,
+/// for allow entries bound to a process; `appAlive` is false once the app's heartbeat is lost.
 public func filterDecision(
     flow: Flow, rule: UUID?, interface: NetInterface?, routeMatchesFlow: Bool, snapshot: FilterSnapshot?,
-    appAlive: Bool
+    appAlive: Bool, process: String? = nil
 ) -> FilterDecisionResult {
     // Started without the app, protection off, or not a protected program: nothing to check.
     guard let rule, let snapshot, snapshot.enabled,
@@ -24,7 +25,7 @@ public func filterDecision(
     } ?? .unknown
     let status = routeStatus(
         flow: flow, interface: interface, routeMatchesFlow: routeMatchesFlow, fingerprint: fingerprint,
-        appAllowed: appRule.routeAllowed, context: snapshot.context)
+        appAllowed: appRule.routeAllowed(forProcess: process), context: snapshot.context)
 
     // The app crashed mid-run: nobody answers probes or reacts, so under a stopping action
     // only what is known to be fine goes through, by the last rules in memory.

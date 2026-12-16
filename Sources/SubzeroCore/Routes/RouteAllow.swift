@@ -60,3 +60,20 @@ public struct RouteAllowEntry: Codable, Hashable, Sendable {
         return name
     }
 }
+
+/// A destination allowed to bypass the tunnel for one process of an app only (`glab: gitlab.com`).
+/// Any other process of the app going there is judged as usual.
+public struct ProcessRouteAllowEntry: Codable, Hashable, Sendable {
+    /// The process's shown name (`ProcessRecord.displayName`), compared exactly.
+    public let process: String
+    public let entry: RouteAllowEntry
+
+    public init(process: String, entry: RouteAllowEntry) {
+        self.process = process
+        self.entry = entry
+    }
+
+    public func applies(to process: String?) -> Bool {
+        process == self.process
+    }
+}

@@ -26,6 +26,27 @@ struct DomainHistoryTextsTests {
         #expect(RouteTexts.domainProcesses(["Cursor", "git"]) == "процессы: Cursor, git")
     }
 
+    @Test func processBoundEntryText() {
+        let entry = ProcessRouteAllowEntry(process: "glab", entry: RouteAllowEntry(parsing: "gitlab.com")!)
+        #expect(RouteTexts.processEntry(entry) == "glab: gitlab.com")
+    }
+
+    /// The domain's button offers each process that connected to it, by name; nothing for a PTR hint or an address.
+    @Test func processOptionsOfARow() {
+        func row(_ domain: String, sources: Set<HostSource> = [.sni], processes: Set<String>) -> AppDomains.Row {
+            var r = record(sources: sources)
+            r.processes = processes
+            return AppDomains(name: "Terminal", domains: [domain: r]).rows()[0]
+        }
+        let gitlab = RouteAllowEntry(kind: .domain, value: "gitlab.com")
+        #expect(DomainHistoryList.processOptions(row("gitlab.com", processes: ["glab", "git"])) == [
+            ProcessRouteAllowEntry(process: "git", entry: gitlab), ProcessRouteAllowEntry(process: "glab", entry: gitlab),
+        ])
+        #expect(DomainHistoryList.processOptions(row("gitlab.com", processes: [])).isEmpty)
+        #expect(DomainHistoryList.processOptions(row("host.example.net", sources: [.ptr], processes: ["glab"])).isEmpty)
+        #expect(DomainHistoryList.processOptions(row("192.168.1.5", sources: [], processes: ["glab"])).isEmpty)
+    }
+
     @Test func interfacesAreSortedAndOptional() {
         #expect(RouteTexts.domainInterfaces(record()) == nil)
         #expect(RouteTexts.domainInterfaces(record(interfaces: ["en0"])) == "через en0")

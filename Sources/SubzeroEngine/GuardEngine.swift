@@ -596,6 +596,17 @@ public final class GuardEngine {
         // The config change re-judges the connections and thaws apps that no longer leak.
     }
 
+    /// Lets a destination bypass the tunnel for one process of an app only, or takes that back.
+    public func setProcessDestination(_ entry: ProcessRouteAllowEntry, allowed: Bool, for app: UUID) {
+        guard let index = config.apps.firstIndex(where: { $0.id == app }) else { return }
+        let present = config.apps[index].routeProcessAllowed.contains(entry)
+        if allowed, !present {
+            config.apps[index].routeProcessAllowed.append(entry)
+        } else if !allowed, present {
+            config.apps[index].routeProcessAllowed.removeAll { $0 == entry }
+        }
+    }
+
     /// Forgets the domains of one app, or of all of them when `app` is nil. Saved right away.
     public func clearDomainHistory(app: UUID?) {
         routes.clearDomainHistory(app: app)
@@ -885,7 +896,8 @@ public final class GuardEngine {
         routes.checkCompleted()
         routes.evaluate()
         // An allow-list edit, from `allowDestination` or straight in the config, thaws apps that no longer leak.
-        if old.routeAllowed != config.routeAllowed || old.apps.map(\.routeAllowed) != config.apps.map(\.routeAllowed) {
+        if old.routeAllowed != config.routeAllowed || old.apps.map(\.routeAllowed) != config.apps.map(\.routeAllowed)
+            || old.apps.map(\.routeProcessAllowed) != config.apps.map(\.routeProcessAllowed) {
             releaseResolvedRouteFreezes()
         }
     }

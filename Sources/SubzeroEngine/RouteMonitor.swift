@@ -873,13 +873,13 @@ final class RouteMonitor {
         /// The connection's status and path, the same way for a scanned flow and one the filter reported;
         /// takes the fingerprint when it is missing.
         func assess(
-            _ flow: Flow, rule: AppRule, interface: NetInterface?, routeMatches: Bool
+            _ flow: Flow, rule: AppRule, interface: NetInterface?, routeMatches: Bool, process: String?
         ) -> (status: RouteStatus, path: PathKey?) {
             let probeKey = interface.map { ProbeKey(network: network, interface: $0.key, address: flow.remote) }
             let fingerprint = probeKey.flatMap { fresh($0, now: now) } ?? .unknown
             let status = routeStatus(
                 flow: flow, interface: interface, routeMatchesFlow: routeMatches, fingerprint: fingerprint,
-                appAllowed: rule.routeAllowed, context: context
+                appAllowed: rule.routeAllowed(forProcess: process), context: context
             )
             var path: PathKey?
             if case .known(let known) = fingerprint, let interface { path = PathKey(interface: interface.key, fingerprint: known) }
@@ -954,10 +954,12 @@ final class RouteMonitor {
             let flow = withFilterHost(scannedFlow, now: now)
             let interface = flow.local.flatMap { InterfaceTable.interface(owning: $0, in: interfaces) }
             let routeMatches = interface != nil && scan?.routes[flow.remote] == interface?.name
-            let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
+            let owner = process(of: flow.pid)
+            let (status, path) = assess(
+                flow, rule: rule, interface: interface, routeMatches: routeMatches, process: owner?.name)
             judge(
                 flow, id: id, rule: rule, interface: interface, interfaceName: interface?.name, path: path,
-                status: status, dropped: false, recent: false, process: process(of: flow.pid)
+                status: status, dropped: false, recent: false, process: owner
             )
         }
 
@@ -978,11 +980,13 @@ final class RouteMonitor {
             let interface = event.interface.flatMap { name in interfaces.first { $0.name == name } }
             let routeMatches = interface != nil
                 && (flow.local.map { InterfaceTable.interface(owning: $0, in: interfaces)?.name == event.interface } ?? true)
-            let (status, path) = assess(flow, rule: rule, interface: interface, routeMatches: routeMatches)
+            let owner = process(of: event.flow.pid, named: event.process)
+            let (status, path) = assess(
+                flow, rule: rule, interface: interface, routeMatches: routeMatches, process: owner?.name)
             judge(
                 flow, id: "filter/\(eventID.uuidString)", rule: rule, interface: interface, interfaceName: event.interface,
                 path: path, status: status, dropped: event.verdict == .drop, recent: true, react: ready,
-                process: process(of: event.flow.pid, named: event.process)
+                process: owner
             )
         }
         if killedFlows.contains(where: { now.timeIntervalSince($0.value) >= Self.recentPeriod }) {

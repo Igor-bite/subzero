@@ -24,7 +24,9 @@ import SubzeroCore
     config.routeAllowed = [RouteAllowEntry(kind: .domainSuffix, value: "example.com")]
     config.routeProxyClients = ["Clash"]
     config.apps = [AppRule(name: "Cursor", kind: .bundle(path: "/Applications/Cursor.app"),
-                           routeAllowed: [RouteAllowEntry(kind: .network, value: "10.0.0.0/8")])]
+                           routeAllowed: [RouteAllowEntry(kind: .network, value: "10.0.0.0/8")],
+                           routeProcessAllowed: [ProcessRouteAllowEntry(
+                               process: "glab", entry: RouteAllowEntry(kind: .domain, value: "gitlab.com"))])]
     let back = try JSONDecoder().decode(GuardConfig.self, from: JSONEncoder().encode(config))
     #expect(back == config)
 }
@@ -61,4 +63,19 @@ import SubzeroCore
     #expect(config.routeAllowed.isEmpty)
     #expect(config.apps.count == 1)
     #expect(config.apps[0].routeAllowed.isEmpty)
+}
+
+/// One unreadable process entry is skipped, the rest of the list stays; an older config has none.
+@Test func processBoundEntriesDecodeLossily() throws {
+    let json = #"{"apps":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Terminal","kind":{"bundle":{"path":"/System/Applications/Utilities/Terminal.app"}},"enabled":true,"routeProcessAllowed":[{"process":"glab","entry":{"kind":"domain","value":"gitlab.com"}},{"process":"x","entry":{"kind":"regex","value":".*"}},{"entry":{"kind":"domain","value":"a.b"}}]}]}"#
+    let config = try JSONDecoder().decode(GuardConfig.self, from: Data(json.utf8))
+    #expect(config.apps[0].routeProcessAllowed == [
+        ProcessRouteAllowEntry(process: "glab", entry: RouteAllowEntry(kind: .domain, value: "gitlab.com")),
+    ])
+    #expect(config.apps[0].routeAllowed(forProcess: "glab") == [RouteAllowEntry(kind: .domain, value: "gitlab.com")])
+    #expect(config.apps[0].routeAllowed(forProcess: "git").isEmpty)
+    #expect(config.apps[0].routeAllowed(forProcess: nil).isEmpty)
+
+    let older = #"{"apps":[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"Terminal","kind":{"bundle":{"path":"/System/Applications/Utilities/Terminal.app"}},"enabled":true}]}"#
+    #expect(try JSONDecoder().decode(GuardConfig.self, from: Data(older.utf8)).apps[0].routeProcessAllowed.isEmpty)
 }

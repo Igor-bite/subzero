@@ -232,6 +232,27 @@ enum RouteTexts {
         }
     }
 
+    /// `glab: gitlab.com`
+    static func processEntry(_ e: ProcessRouteAllowEntry) -> String {
+        "\(e.process): \(entry(e.entry))"
+    }
+
+    static let processAllowedTitle = "Мимо VPN только процессу"
+
+    static let processAllowMenuTitle = "Разрешить мимо VPN только процессу:"
+
+    /// Help of the domain's button: what it does, and what is allowed already.
+    static func processAllowHelp(domain: String, processes: [String], allowed: [String]) -> String {
+        let base = processes.count == 1
+            ? (allowed.isEmpty
+                ? "Разрешить \(processes[0]) ходить на \(domain) мимо VPN"
+                : "\(processes[0]) ходит на \(domain) мимо VPN по правилу — нажмите, чтобы убрать")
+            : (allowed.isEmpty
+                ? "Разрешить одному из процессов ходить на \(domain) мимо VPN"
+                : "Мимо VPN на \(domain) разрешено: \(allowed.joined(separator: ", "))")
+        return base + ". Другие процессы — по общему правилу."
+    }
+
     /// A labelled path of the same interface that differs from `key` in one position: a hint, never a label.
     static func similarLabeledPath(to key: PathKey, in paths: [KnownPath]) -> KnownPath? {
         paths.first {

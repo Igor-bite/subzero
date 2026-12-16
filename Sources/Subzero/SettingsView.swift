@@ -430,8 +430,8 @@ private struct RuleRow: View {
             .help(AppCatalog.subtitle(for: rule))
             processes.list
                 .padding(.leading, 76)   // under the name: switch + icon
-            if !rule.routeAllowed.isEmpty {
-                AppRouteAllowed(entries: $rule.routeAllowed)
+            if !rule.routeAllowed.isEmpty || !rule.routeProcessAllowed.isEmpty {
+                AppRouteAllowed(entries: $rule.routeAllowed, processEntries: $rule.routeProcessAllowed)
                     .padding(.leading, 76)
             }
         }

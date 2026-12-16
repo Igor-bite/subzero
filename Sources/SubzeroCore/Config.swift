@@ -7,16 +7,29 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
     public var enabled: Bool
     /// Route allow-list entries that apply to this app only.
     public var routeAllowed: [RouteAllowEntry]
+    /// Route allow-list entries that apply to one named process of this app only.
+    public var routeProcessAllowed: [ProcessRouteAllowEntry]
 
-    public init(id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true, routeAllowed: [RouteAllowEntry] = []) {
+    public init(
+        id: UUID = UUID(), name: String, kind: AppRuleKind, enabled: Bool = true, routeAllowed: [RouteAllowEntry] = [],
+        routeProcessAllowed: [ProcessRouteAllowEntry] = []
+    ) {
         self.id = id
         self.name = name
         self.kind = kind
         self.enabled = enabled
         self.routeAllowed = routeAllowed
+        self.routeProcessAllowed = routeProcessAllowed
     }
 
-    // Tolerates a missing `routeAllowed` so older config files keep loading.
+    /// What this app's connection made by `process` may bypass the tunnel to: the app's own entries,
+    /// plus those bound to that process. An unknown process gets only the app's own.
+    public func routeAllowed(forProcess process: String?) -> [RouteAllowEntry] {
+        guard let process, !routeProcessAllowed.isEmpty else { return routeAllowed }
+        return routeAllowed + routeProcessAllowed.filter { $0.applies(to: process) }.map(\.entry)
+    }
+
+    // Tolerates a missing `routeAllowed` / `routeProcessAllowed` so older config files keep loading.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
@@ -24,14 +37,15 @@ public struct AppRule: Codable, Hashable, Identifiable, Sendable {
         kind = try c.decode(AppRuleKind.self, forKey: .kind)
         enabled = try c.decode(Bool.self, forKey: .enabled)
         routeAllowed = RouteAllowEntry.lossyList(in: c, forKey: .routeAllowed)
+        routeProcessAllowed = ProcessRouteAllowEntry.lossyList(in: c, forKey: .routeProcessAllowed)
     }
 }
 
-extension RouteAllowEntry {
+extension Decodable {
     /// The entries under `key` that read; unreadable ones (a newer kind, a hand edit) are skipped,
     /// and a list that is not a list counts as empty, so one bad entry never costs the whole config.
-    static func lossyList<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> [RouteAllowEntry] {
-        guard let items = try? container.decodeIfPresent([Lossy<RouteAllowEntry>].self, forKey: key) else { return [] }
+    static func lossyList<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> [Self] {
+        guard let items = try? container.decodeIfPresent([Lossy<Self>].self, forKey: key) else { return [] }
         return items.compactMap(\.value)
     }
 }
