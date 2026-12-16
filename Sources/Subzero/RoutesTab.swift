@@ -186,9 +186,10 @@ private struct PathRow: View {
     let names: [String: String]
     let gateway: String?
     let engine: GuardEngine
+    @State private var isExpanded = false
 
     var body: some View {
-        DisclosureGroup {
+        DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 6) {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(RouteTexts.hopLines(path, gateway: gateway).enumerated()), id: \.offset) { _, line in
@@ -206,12 +207,12 @@ private struct PathRow: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(RouteTexts.pathSummary(path, names: names, gateway: gateway)).lineLimit(1).truncationMode(.tail)
+                    // Not selectable: a click anywhere on the row opens it.
                     Text(verbatim: path.id.fingerprint.display)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .textSelection(.enabled)
                     // A path kept after its connections closed; the minute hand moves on its own.
                     if !path.isActive, let lastSeen = path.lastSeen {
                         TimelineView(.everyMinute) { context in
@@ -228,6 +229,7 @@ private struct PathRow: View {
                     PathLabelMenu(key: path.id, label: path.label, engine: engine, title: RouteTexts.label(path))
                 }
             }
+            .togglesOnTap($isExpanded)
         }
     }
 }

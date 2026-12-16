@@ -581,6 +581,13 @@ private struct AppsCard: View {
             ForEach(apps) { app in
                 let processes = app.state == .notRunning ? [] : engine.appProcesses[app.id] ?? []
                 let expanded = !processes.isEmpty && engine.expandedApps.contains(app.id)
+                let toggle = {
+                    if expanded {
+                        engine.expandedApps.remove(app.id)
+                    } else {
+                        engine.expandedApps.insert(app.id)
+                    }
+                }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         AppIcon(kind: app.kind, size: 26)
@@ -591,13 +598,7 @@ private struct AppsCard: View {
                                 if wentAround(app.id) { DomainsAroundMark() }
                                 if !processes.isEmpty {
                                     ProcessToggle(processes: processes, expanded: expanded) {
-                                        withAnimation(.snappy(duration: 0.2)) {
-                                            if expanded {
-                                                engine.expandedApps.remove(app.id)
-                                            } else {
-                                                engine.expandedApps.insert(app.id)
-                                            }
-                                        }
+                                        withAnimation(.snappy(duration: 0.2), toggle)
                                     }
                                 }
                             }
@@ -606,6 +607,8 @@ private struct AppsCard: View {
                         Spacer(minLength: 4)
                         AppControls(app: app, engine: engine)
                     }
+                    // The whole row opens the process list, not only «N процессов ›».
+                    .togglesOnTap { if !processes.isEmpty { toggle() } }
                     if expanded {
                         VStack(alignment: .leading, spacing: 6) {
                             ProcessList(processes: processes)

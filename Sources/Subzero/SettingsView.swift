@@ -452,6 +452,8 @@ private struct RuleRow: View {
                 }
                 IconButton(symbol: "trash", color: .secondary, help: "Убрать из защиты", action: onDelete)
             }
+            // The whole row opens the process list, not only «N процессов ›».
+            .togglesOnTap(processes.toggleExpanded)
             .opacity(rule.enabled ? 1 : 0.65)
             .help(AppCatalog.subtitle(for: rule))
             processes.list
@@ -481,17 +483,20 @@ private struct AppProcesses {
     }
 
     @ViewBuilder var toggle: some View {
-        if let app, !processes.isEmpty {
-            let expanded = expanded
+        if !processes.isEmpty {
             ProcessToggle(processes: processes, expanded: expanded) {
-                withAnimation(.snappy(duration: 0.2)) {
-                    if expanded {
-                        engine.expandedApps.remove(app.id)
-                    } else {
-                        engine.expandedApps.insert(app.id)
-                    }
-                }
+                withAnimation(.snappy(duration: 0.2), toggleExpanded)
             }
+        }
+    }
+
+    /// Opens or closes the process list; nothing while the app has no processes.
+    func toggleExpanded() {
+        guard let app, !processes.isEmpty else { return }
+        if expanded {
+            engine.expandedApps.remove(app.id)
+        } else {
+            engine.expandedApps.insert(app.id)
         }
     }
 

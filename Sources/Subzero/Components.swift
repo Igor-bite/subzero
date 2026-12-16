@@ -314,6 +314,22 @@ extension CountryInfo {
     }
 }
 
+// MARK: - Disclosure
+
+extension View {
+    /// The whole row opens and closes, not only its chevron; buttons and menus inside keep their own clicks.
+    func togglesOnTap(_ isExpanded: Binding<Bool>) -> some View {
+        togglesOnTap { isExpanded.wrappedValue.toggle() }
+    }
+
+    /// The whole row runs `toggle` on a click (animated); buttons and menus inside keep their own clicks.
+    func togglesOnTap(_ toggle: @escaping () -> Void) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation(.snappy(duration: 0.2), toggle) }
+    }
+}
+
 // MARK: - Process tree
 
 /// "14 процессов ›": count of caught processes, expands the list.

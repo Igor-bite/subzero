@@ -89,12 +89,17 @@ struct DomainHistorySection: View {
                     Text(RouteTexts.domainsNoMatch).foregroundStyle(.secondary)
                 }
                 ForEach(groups) { group in
-                    DisclosureGroup(isExpanded: expansion(of: group)) {
-                        ForEach(group.rows, id: \.domain) { row in
-                            // Relative times move on even when nothing new comes in.
-                            TimelineView(.everyMinute) { context in
-                                DomainRow(row: row, now: context.date, allowed: allowed(row, in: group.id)) {
-                                    ruleButton(for: row)
+                    let isExpanded = expansion(of: group)
+                    DisclosureGroup(isExpanded: isExpanded) {
+                        // Relative times move on even when nothing new comes in.
+                        TimelineView(.everyMinute) { context in
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(group.rows.enumerated()), id: \.element.domain) { index, row in
+                                    if index > 0 { Divider() }
+                                    DomainRow(row: row, now: context.date, allowed: allowed(row, in: group.id)) {
+                                        ruleButton(for: row)
+                                    }
+                                    .padding(.vertical, 7)
                                 }
                             }
                         }
@@ -108,6 +113,7 @@ struct DomainHistorySection: View {
                             Text(group.title)
                             if group.wentAround { DomainsAroundMark(help: DomainsAroundMark.groupHelp) }
                         }
+                        .togglesOnTap(isExpanded)
                     }
                 }
                 HStack {
