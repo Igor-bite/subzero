@@ -97,6 +97,7 @@ private struct PanelHeightSync: NSViewRepresentable {
 
 private struct HeaderCard: View {
     let engine: GuardEngine
+    @AppStorage(EasterEggs.goldenKey) private var golden = false
 
     var body: some View {
         let phase = engine.phase
@@ -109,8 +110,9 @@ private struct HeaderCard: View {
             HStack(alignment: .bottom, spacing: 6) {
                 TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
                     let pose = throwing(at: timeline.date) ? .cast : pose(phase)
-                    SpriteView(sprite: Frost.sprite(pose), scale: 3, bob: pose == .stance, dim: isPaused(phase))
+                    SpriteView(sprite: Frost.dressed(pose, golden: golden), scale: 3, bob: pose == .stance, dim: isPaused(phase))
                 }
+                .modifier(FighterTricks(height: 30))
                 VStack(alignment: .leading, spacing: 2) {
                     PixelText(text: banner(phase), scale: 4, colors: bannerColors(phase))
                     Text(subtitle(phase))

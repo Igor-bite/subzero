@@ -141,13 +141,25 @@ struct SettingsView: View {
 /// Its backdrop runs up under the transparent title bar; the window can be dragged by it.
 private struct SettingsBanner: View {
     let engine: GuardEngine
+    @AppStorage(EasterEggs.goldenKey) private var golden = false
+    @State private var flipCue = 0
+    @State private var titleClicks = ClickStreak(target: 7)
+    @State private var blizzardAt: Date?
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 12) {
-            SpriteView(sprite: Frost.sprite(.stance), scale: 2, bob: true)
+            SpriteView(sprite: Frost.dressed(.stance, golden: golden), scale: 2, bob: true)
+                .modifier(FighterTricks(height: 22, cue: flipCue))
                 .padding(.bottom, 4)
             VStack(alignment: .leading, spacing: 4) {
                 PixelText(text: "SUBZERO", scale: 5, colors: [Arcade.frost, Arcade.ice, Arcade.iceDeep])
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if titleClicks.click() {
+                            blizzardAt = .now
+                            flipCue += 1
+                        }
+                    }
                 Text("Заморозка программ при чужом IP или утечке DNS")
                     .font(Arcade.font(11, weight: .bold))
                     .foregroundStyle(Arcade.frost.opacity(0.85))
@@ -167,8 +179,22 @@ private struct SettingsBanner: View {
         .padding(.horizontal, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ArenaBackdrop(tint: engine.phase.tint).ignoresSafeArea(edges: .top))
+        .overlay {
+            if let blizzardAt {
+                Blizzard(start: blizzardAt).ignoresSafeArea(edges: .top)
+            }
+        }
         .overlay(alignment: .bottom) { Rectangle().fill(Arcade.gold.opacity(0.8)).frame(height: 1) }
         .gesture(WindowDragGesture())
+        .task(id: blizzardAt) {
+            guard blizzardAt != nil else { return }
+            guard (try? await Task.sleep(for: .seconds(Blizzard.duration))) != nil else { return }
+            blizzardAt = nil
+        }
+        .modifier(KonamiCode {
+            golden.toggle()
+            flipCue += 1
+        })
     }
 }
 
