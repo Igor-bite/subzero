@@ -781,7 +781,7 @@ struct BehaviorTab: View {
     @Bindable var engine: GuardEngine
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
-    @AppStorage(DockPolicy.key) private var showInDock = true
+    @AppStorage(DockPolicy.key) private var keepDockIconWhenClosed = false
 
     private static let intervals: [TimeInterval] = [10, 15, 30, 60, 120]
     private static let graces: [TimeInterval] = [60, 120, 300, 600, 900, 1800, 3600]
@@ -834,7 +834,7 @@ struct BehaviorTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("Вид") {
+            Section {
                 Picker(selection: $engine.config.menuBarText) {
                     Text("Только значок").tag(MenuBarText.icon)
                     Text("Флаг и страна").tag(MenuBarText.country)
@@ -842,10 +842,17 @@ struct BehaviorTab: View {
                 } label: {
                     row("Рядом со значком в строке меню", "menubar.rectangle", .indigo)
                 }
-                Toggle(isOn: $showInDock) {
-                    row("Показывать в Dock", "dock.rectangle", .blue)
+                Picker(selection: $keepDockIconWhenClosed) {
+                    Text("Убирать из Dock и ⌘Tab").tag(false)
+                    Text("Оставлять в Dock и ⌘Tab").tag(true)
+                } label: {
+                    row("Значок, когда окно закрыто", "dock.rectangle", .blue)
                 }
-                .onChange(of: showInDock) { _, on in DockPolicy.apply(on) }
+            } header: {
+                Text("Вид")
+            } footer: {
+                Text("Пока окно Subzero открыто, значок есть в Dock и ⌘Tab всегда. Без значка Subzero остаётся в строке меню; бейдж с числом замороженных программ и меню по правому клику есть только у значка в Dock.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             Section("Прочее") {

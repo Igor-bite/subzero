@@ -58,12 +58,14 @@ struct MenuView: View {
 
     // The window is opened before `dismiss()`: dismissing first can tear this view down before `openWindow` runs.
     private func openSettings() {
+        DockPolicy.showIcon()
         openWindow(id: SettingsView.windowID)
         NSApp.activate()
         dismiss()
     }
 
     private func openPermissions() {
+        DockPolicy.showIcon()
         openWindow(id: PermissionsView.windowID)
         NSApp.activate()
         dismiss()

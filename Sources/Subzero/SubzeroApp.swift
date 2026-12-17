@@ -74,12 +74,14 @@ struct SubzeroCommands: Commands {
         CommandGroup(after: .appInfo) {
             Button("Проверить обновления…") { updates.checkFromMenu() }
             Button(PermissionTexts.checkCommand) {
+                DockPolicy.showIcon()
                 openWindow(id: PermissionsView.windowID)
                 NSApp.activate()
             }
         }
         CommandGroup(replacing: .appSettings) {
             Button("Настройки…") {
+                DockPolicy.showIcon()
                 openWindow(id: SettingsView.windowID)
                 NSApp.activate()
             }
@@ -108,6 +110,7 @@ final class WindowOpener {
     /// Opens (or brings forward) the settings window, on `page` if given.
     func openSettings(page: SettingsPage? = nil) {
         if let page { SettingsNavigation.shared.page = page }
+        DockPolicy.showIcon()
         NSApp.activate()
         if let action {
             action(id: SettingsView.windowID)
@@ -117,6 +120,7 @@ final class WindowOpener {
 
     /// Opens (or brings forward) the permissions window.
     func openPermissions() {
+        DockPolicy.showIcon()
         NSApp.activate()
         if let action {
             action(id: PermissionsView.windowID)
@@ -125,21 +129,36 @@ final class WindowOpener {
     }
 }
 
-/// Whether Subzero shows up in the Dock (default: yes).
+/// Subzero's icon in the Dock and ⌘Tab. While one of its windows is open the icon is always there
+/// (otherwise ⌘Tab can't reach the window); once the last one closes, it goes away unless
+/// «Оставлять в Dock и ⌘Tab» is chosen (default: it goes away).
 @MainActor
 enum DockPolicy {
-    static let key = "showInDock"
+    static let key = "keepDockIconWhenClosed"
 
-    static var enabled: Bool {
-        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    static var keepWhenClosed: Bool {
+        UserDefaults.standard.bool(forKey: key)
     }
 
-    static func apply(_ show: Bool) {
-        NSApp.setActivationPolicy(show ? .regular : .accessory)
-        if !show {
-            // Switching to accessory hides our windows; bring settings back.
-            DispatchQueue.main.async { WindowOpener.shared.openSettings() }
+    /// Call before activating for a window: switching after activation leaves the app without its menu bar.
+    static func showIcon() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
         }
+    }
+
+    /// Hides the icon if the setting says so and none of our windows is open.
+    static func hideIconIfIdle() {
+        guard !keepWhenClosed, NSApp.activationPolicy() != .accessory else { return }
+        if !NSApp.windows.contains(where: { $0.isVisible && isOurs($0) }) {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    /// The settings and permissions windows; not the menu bar panel, sheets or file dialogs.
+    static func isOurs(_ window: NSWindow) -> Bool {
+        guard let id = window.identifier?.rawValue else { return false }
+        return id.contains(SettingsView.windowID) || id.contains(PermissionsView.windowID)
     }
 }
 
@@ -164,9 +183,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 exit(0)
             }
         }
-        if !DockPolicy.enabled {
+        if !DockPolicy.keepWhenClosed {
             NSApp.setActivationPolicy(.accessory)
         }
+        // Dock icon follows our windows. Every way of opening one shows the icon first (see `DockPolicy.showIcon`);
+        // becoming key is the fallback for any path that doesn't.
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(windowDidBecomeKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
+        center.addObserver(self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    @objc private func windowDidBecomeKey(_ note: Notification) {
+        guard let window = note.object as? NSWindow, DockPolicy.isOurs(window) else { return }
+        DockPolicy.showIcon()
+    }
+
+    @objc private func windowWillClose(_ note: Notification) {
+        guard let window = note.object as? NSWindow, DockPolicy.isOurs(window) else { return }
+        // The closing window still counts as visible here; look once it's gone.
+        DispatchQueue.main.async { DockPolicy.hideIconIfIdle() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
