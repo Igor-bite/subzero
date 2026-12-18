@@ -127,6 +127,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>Icon</string>
     <key>CFBundleDevelopmentRegion</key><string>ru</string>
     <key>CFBundleLocalizations</key><array><string>ru</string></array>
+    <key>NSLocalNetworkUsageDescription</key><string>Нужно для мониторинга трафика: ${APP_NAME} проверяет, каким путём соединения уходят в интернет — через VPN или мимо. Для этого отправляются пробы, как в traceroute, и первым на них отвечает ваш роутер — это и есть обращение к локальной сети. Другие устройства в сети ${APP_NAME} не ищет и к ним не подключается.</string>
     <key>BuildTimestamp</key><string>${BUILD_TIMESTAMP}</string>
     <key>GitCommit</key><string>${GIT_COMMIT}</string>
     ${FILTER_INFO_KEYS}
