@@ -26,6 +26,13 @@ final class DomainRecorder {
         let name: String
     }
 
+    /// Where a reported leak went.
+    private struct LeakDestination: Hashable {
+        let rule: UUID
+        let address: String
+        let port: UInt16
+    }
+
     private struct Sighting {
         let since: Date
         var last: Date
@@ -60,6 +67,9 @@ final class DomainRecorder {
     /// When each counted connection was last seen: counted again after `DomainHistory.connectionWindow` out of sight.
     @ObservationIgnored private var counted: [Counted: Date] = [:]
     @ObservationIgnored private var sightings: [Connection: Sighting] = [:]
+    /// The name each reported leak was last recorded under. A leak is reported at once, often by address:
+    /// its row then appears under the name that came later.
+    @ObservationIgnored private var leakNames: [LeakDestination: String] = [:]
     /// Clears made before the read ended: they apply to what it brings.
     @ObservationIgnored private var clearedBeforeLoad: Set<UUID> = []
     @ObservationIgnored private var clearedAllBeforeLoad = false
@@ -105,6 +115,10 @@ final class DomainRecorder {
         // By address only once no reverse DNS name is coming: else the leak shows twice, by address and by name.
         if entry.source == nil, !entry.local, ptrPending { return }
 
+        if wentAround, !leakNames.isEmpty {
+            let leak = LeakDestination(rule: rule.id, address: flow.remote.description, port: flow.remotePort)
+            if leakNames[leak] != nil { leakNames[leak] = entry.name }
+        }
         let seen = counted.updateValue(now, forKey: Counted(connection: connection, name: entry.name))
         let newConnection = seen.map { !Self.within(DomainHistory.connectionWindow, from: $0, to: now) } ?? true
         // Asked first, so a sighting with nothing new does not count as a change of the observed history.
@@ -114,6 +128,22 @@ final class DomainRecorder {
         guard change != .none else { return }
         history.record(app: rule.id, name: rule.name, entry: entry, newConnection: newConnection, wentAround: wentAround, at: now)
         unsaved = max(unsaved, change)
+    }
+
+    /// Describes a leak about to be reported and remembers what its connections get recorded under from now on.
+    func follow(_ flow: Flow, ptr: String?, rule: UUID) -> LeakedConnection {
+        let address = flow.remote.description
+        let name = DomainHistory.entry(for: flow, ptr: ptr, local: false, wentAround: true)?.name ?? address
+        leakNames[LeakDestination(rule: rule, address: address, port: flow.remotePort)] = name
+        return LeakedConnection(rule: rule, name: name, address: address, port: flow.remotePort)
+    }
+
+    /// The row a reported leak has in the history: under the name it was reported with, else under the one
+    /// learned later, else under its address. Nil when there is none (cleared, or not recorded yet).
+    func domain(of leak: LeakedConnection) -> String? {
+        guard let domains = history.apps[leak.rule]?.domains else { return nil }
+        let later = leakNames[LeakDestination(rule: leak.rule, address: leak.address, port: leak.port)]
+        return [leak.name, later, leak.address].compactMap { $0 }.first { domains[$0] != nil }
     }
 
     /// Forgets one app's domains, or all of them when `app` is nil, and writes that right away.

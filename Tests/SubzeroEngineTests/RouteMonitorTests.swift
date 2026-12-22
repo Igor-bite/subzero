@@ -328,6 +328,11 @@ private final class Rig {
 
     var cursor: UUID { engine.config.apps[0].id }
 
+    /// What a reported leak of Cursor points at; without a name, at the address.
+    func leaked(_ name: String? = nil, to remote: IPAddress = leakRemote) -> LeakedConnection {
+        LeakedConnection(rule: cursor, name: name ?? remote.description, address: remote.description, port: 443)
+    }
+
     /// Start, check the IP, wait for the reference and the first scan with everything it started.
     func start() async {
         engine.start()
@@ -411,7 +416,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
 
     #expect(rig.status(9001, leakRemote)?.status == .leak(auto: true))
     #expect(rig.status(9001, leakRemote)?.interface == "en0")
-    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn, connection: rig.leaked())])
     #expect(rig.routeJournal.count == 1)
     if case .routeLeak(let target, _, let remote, _, let action) = rig.routeJournal.first {
         #expect(target == "Cursor")
@@ -436,7 +441,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     #expect(rig.engine.phase == .protected)
     #expect(rig.engine.controlledApps.first { $0.name == "Cursor" }?.state == .frozen)
     #expect(rig.engine.controlledApps.first { $0.name == "Telegram" }?.state == .running)
-    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .block)])
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .block, connection: rig.leaked())])
     rig.engine.shutdown()
 }
 
@@ -650,7 +655,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     await rig.start()
     await rig.tick()
 
-    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn, connection: rig.leaked())])
     #expect(rig.engine.routeFrozenRuleIDs.isEmpty)
     #expect(rig.processes.stopped.isEmpty)
     #expect(rig.processes.count(SIGKILL) == 0)
@@ -1083,12 +1088,64 @@ private func moveTo(_ key: NetworkKey, _ rig: Rig) async {
     #expect(rig.status(9001, remote)?.ptrName == "edge.example.net")
 
     rig.engine.label(PathKey(interface: utun10.key, fingerprint: directPath), as: .direct)
-    #expect(rig.routeEvents.last == .routeLeak(app: "Cursor", host: "edge.example.net (PTR)", remote: "140.82.112.21:443", action: .warn))
+    #expect(rig.routeEvents.last == .routeLeak(app: "Cursor", host: "edge.example.net (PTR)", remote: "140.82.112.21:443", action: .warn,
+        connection: rig.leaked("edge.example.net", to: remote)))
     if case .routeLeak(_, let host, _, _, _) = rig.routeJournal.last {
         #expect(host == "edge.example.net (PTR)")
     } else {
         Issue.record("no routeLeak in the journal")
     }
+    rig.engine.shutdown()
+}
+
+/// A leak is reported at once, by address; the history gets it under the name that comes later. The
+/// notification still finds its row, and none once the history is cleared.
+@MainActor
+@Test func reportedLeakIsFoundUnderItsLaterName() async throws {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]), names: [leakRemote: "mc.yandex.ru"])
+    await rig.start()
+    await rig.tick()
+
+    guard case .routeLeak(_, _, _, _, let connection) = try #require(rig.routeEvents.first) else {
+        Issue.record("no leak reported")
+        return
+    }
+    #expect(connection == rig.leaked())
+    #expect(rig.engine.domainHistory.apps[rig.cursor]?.domains.keys.sorted() == ["mc.yandex.ru"])
+    #expect(rig.engine.historyDomain(of: connection) == "mc.yandex.ru")
+    #expect(rig.engine.historyDomain(of: LeakedConnection(rule: UUID(), name: "mc.yandex.ru", address: "77.88.55.88", port: 443)) == nil)
+
+    rig.engine.clearDomainHistory(app: nil)
+    #expect(rig.engine.historyDomain(of: connection) == nil)
+    rig.engine.shutdown()
+}
+
+/// Nothing ever names the address: the row is the address itself.
+@MainActor
+@Test func reportedLeakIsFoundByAddress() async {
+    let rig = Rig(flows: [leakFlow()], prober: FakeProber([leakRemote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    #expect(rig.engine.historyDomain(of: rig.leaked()) == "77.88.55.88")
+    // Reported by a name the history does not have, as after a restart.
+    #expect(rig.engine.historyDomain(of: rig.leaked("gone.example.net")) == "77.88.55.88")
+    rig.engine.shutdown()
+}
+
+/// A new path is reported with its key in `knownPaths`.
+@MainActor
+@Test func unknownPathIsReportedWithItsKey() async {
+    let remote = IPAddress("140.82.112.21")!
+    let rig = Rig(flows: [flow(9001, to: remote)], prober: FakeProber([remote: .known(directPath)]))
+    await rig.start()
+    await rig.tick()
+    let key = PathKey(interface: utun10.key, fingerprint: directPath)
+    guard case .routeUnknownPath("Cursor", _, let reported) = rig.routeEvents.first else {
+        Issue.record("no new path reported")
+        return
+    }
+    #expect(reported == key)
+    #expect(rig.engine.knownPaths.contains { $0.id == reported })
     rig.engine.shutdown()
 }
 

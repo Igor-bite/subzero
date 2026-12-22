@@ -330,6 +330,21 @@ extension View {
     }
 }
 
+extension View {
+    /// Makes the row a place a notification can lead to: scrolled to by `place`, with a glow behind it while `lit` is that place.
+    /// - Parameter outset: how far the glow reaches beyond the row; 0 where the container clips it.
+    func spotlight(_ place: RoutePlace, lit: RoutePlace?, outset: CGFloat = 4) -> some View {
+        let isLit = place.lightsUp && place == lit
+        return background {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Palette.frozen.opacity(isLit ? 0.3 : 0))
+                .strokeBorder(Palette.frozen.opacity(isLit ? 0.8 : 0), lineWidth: 1)
+                .padding(-outset)
+        }
+        .id(place)
+    }
+}
+
 // MARK: - Process tree
 
 /// "14 процессов ›": count of caught processes, expands the list.

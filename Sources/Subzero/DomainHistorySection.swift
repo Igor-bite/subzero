@@ -63,8 +63,9 @@ enum DomainHistoryList {
 /// «Домены программ»: names each protected app connected to, kept until the user clears them.
 struct DomainHistorySection: View {
     let engine: GuardEngine
-    @State private var query = ""
-    @State private var expanded: Set<UUID> = []
+    @Binding var query: String
+    @Binding var expanded: Set<UUID>
+    let lit: RoutePlace?
     @State private var clearing: DomainHistoryList.Group?
     @State private var clearingAll = false
 
@@ -100,7 +101,11 @@ struct DomainHistorySection: View {
                                     DomainRow(row: row, now: context.date, allowed: allowed(row, in: group.id)) {
                                         ruleButton(for: row)
                                     }
-                                    .padding(.vertical, 7)
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 6)
+                                    // The disclosure group clips its content at the sides.
+                                    .spotlight(.domain(app: group.id, name: row.domain), lit: lit, outset: 0)
+                                    .padding(.vertical, 3)
                                 }
                             }
                         }
@@ -115,6 +120,7 @@ struct DomainHistorySection: View {
                             if group.wentAround { DomainsAroundMark(help: DomainsAroundMark.groupHelp) }
                         }
                         .togglesOnTap(isExpanded)
+                        .spotlight(.domainGroup(group.id), lit: lit)
                     }
                 }
                 HStack {
@@ -124,6 +130,7 @@ struct DomainHistorySection: View {
             }
         } header: {
             Label { Text(RouteTexts.domainsTitle) } icon: { IconTile(symbol: "globe", color: .blue) }
+                .id(RoutePlace.domains)
         } footer: {
             Text("История хранится, пока вы её не очистите. Соединение считается один раз, сколько бы его ни было видно, пока оно не пропадёт дольше чем на 10 минут. \(RouteTexts.localExplanationHint)")
                 .font(.caption).foregroundStyle(.secondary)

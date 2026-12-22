@@ -101,6 +101,8 @@ public final class GuardEngine {
     /// What reading the domain history file gave; nil while it is read (and in memory-only setups).
     /// Unless it is writable (`DomainHistoryLoad.writable`), this run keeps the history in memory only.
     public var domainHistoryStatus: DomainHistoryLoad.Status? { routes.domains.status }
+    /// The domain (or address) `domainHistory` keeps a reported leak under now; nil when it has no such row.
+    public func historyDomain(of connection: LeakedConnection) -> String? { routes.domains.domain(of: connection) }
 
     /// Called on the main actor for every `GuardEvent`.
     @ObservationIgnored
@@ -706,12 +708,12 @@ public final class GuardEngine {
         guard started else { return }
         for report in outcome.reports {
             switch report {
-            case .leak(let app, let host, let remote, let path, let action):
+            case .leak(let app, let host, let remote, let path, let action, let connection):
                 journal.record(.routeLeak(target: app, host: host, remote: remote, path: path, action: action))
-                emit(.routeLeak(app: app, host: host, remote: remote, action: action))
-            case .otherPath(let app, let path):
+                emit(.routeLeak(app: app, host: host, remote: remote, action: action, connection: connection))
+            case .otherPath(let app, let path, let key):
                 journal.record(.routeUnknown(target: app, path: path))
-                emit(.routeUnknownPath(app: app, path: path))
+                emit(.routeUnknownPath(app: app, path: path, key: key))
             case .proxyClient(let name):
                 journal.record(.proxyClient(name: name))
                 emit(.proxyClient(name: name))

@@ -95,7 +95,15 @@ struct SubzeroCommands: Commands {
 @MainActor
 final class WindowOpener {
     static let shared = WindowOpener()
-    var action: OpenWindowAction?
+    /// Set once the menu bar label is on screen.
+    var action: OpenWindowAction? {
+        didSet {
+            guard settingsRequested, action != nil else { return }
+            openSettings()
+        }
+    }
+    /// Asked for before `action` was there: a click on a notification launched the app.
+    private var settingsRequested = false
 
     private var settingsWindow: NSWindow? {
         NSApp.windows.first { $0.identifier?.rawValue.contains(SettingsView.windowID) == true }
@@ -112,10 +120,17 @@ final class WindowOpener {
         if let page { SettingsNavigation.shared.page = page }
         DockPolicy.showIcon()
         NSApp.activate()
+        settingsRequested = action == nil
         if let action {
             action(id: SettingsView.windowID)
         }
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Opens (or brings forward) the settings window on what a notification is about; as it was without a target.
+    func openSettings(target: NotificationTarget?) {
+        if let target { SettingsNavigation.shared.show(target) }
+        openSettings()
     }
 
     /// Opens (or brings forward) the permissions window.
@@ -186,6 +201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !DockPolicy.keepWhenClosed {
             NSApp.setActivationPolicy(.accessory)
         }
+        bridge.handleNotificationClicks()
         // Dock icon follows our windows. Every way of opening one shows the icon first (see `DockPolicy.showIcon`);
         // becoming key is the fallback for any path that doesn't.
         let center = NotificationCenter.default

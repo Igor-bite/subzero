@@ -7,7 +7,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Pages of the settings window, in sidebar order.
-enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Identifiable, Codable {
     case apps, allow, ipCheck, behavior, routes, journal, stats, photos, updates
 
     var id: Self { self }
@@ -64,10 +64,26 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     var page: SettingsPage {
         didSet { defaults.set(page.rawValue, forKey: Self.key) }
     }
+    /// Counts the requests to show something on a page: the page looks for its target on every change.
+    private(set) var targetCue = 0
+    @ObservationIgnored private var target: NotificationTarget?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         page = defaults.string(forKey: Self.key).flatMap(SettingsPage.init(rawValue:)) ?? .apps
+    }
+
+    /// Selects the target's page and leaves the target for it to scroll to and light up.
+    func show(_ target: NotificationTarget) {
+        page = target.page
+        self.target = target
+        targetCue += 1
+    }
+
+    /// The target left for the page, once: coming back to the page later does not light it up again.
+    func takeTarget() -> NotificationTarget? {
+        defer { target = nil }
+        return target
     }
 }
 
@@ -128,7 +144,7 @@ struct SettingsView: View {
         case .allow: AllowTab(engine: engine)
         case .ipCheck: IPCheckTab(engine: engine)
         case .behavior: BehaviorTab(engine: engine)
-        case .routes: RoutesTab(engine: engine)
+        case .routes: RoutesTab(engine: engine, navigation: navigation)
         case .journal: JournalTab(engine: engine)
         case .stats: StatsTab(engine: engine)
         case .photos: PhotosTab(model: photos)

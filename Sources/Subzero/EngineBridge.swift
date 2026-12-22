@@ -12,6 +12,11 @@ final class EngineBridge {
         self.engine = engine
     }
 
+    /// A click on a notification opens the settings on what it is about. Call before the app finishes launching.
+    func handleNotificationClicks() {
+        notifier.handleClicks { target in WindowOpener.shared.openSettings(target: target) }
+    }
+
     func start() {
         engine.onEvent = { [weak self] event in self?.handle(event) }
         // Shown on frozen Safari tabs.
@@ -30,7 +35,7 @@ final class EngineBridge {
 
     private func handle(_ event: GuardEvent) {
         let text = event.notification
-        notifier.post(title: text.title, body: text.body)
+        notifier.post(title: text.title, body: text.body, target: event.target)
     }
 
     /// Calls `apply` with the current value now and again after every change.

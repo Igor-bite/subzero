@@ -64,11 +64,11 @@ extension GuardEvent {
             )
         case .servicesDisagreeAllowed(let warning):
             return ("Сервисы видят разные IP", IPCheckTexts.allowedDisagreement(warning, lead: false))
-        case .routeLeak(let app, let host, let remote, let action):
+        case .routeLeak(let app, let host, let remote, let action, _):
             let what = host.map { "\($0) (\(remote))" } ?? remote
             let outcome = RouteTexts.outcome(action).map { " \($0)" } ?? ""
             return ("Мимо VPN: \(app)", "Соединение с \(what) идёт мимо VPN.\(outcome)")
-        case .routeUnknownPath(let app, let path):
+        case .routeUnknownPath(let app, let path, _):
             return ("Новый путь: \(app)", "\(path) — не как у проверки IP и не размечен. Разметьте его в «Мониторинге трафика».")
         case .proxyClient(let name):
             return (RouteTexts.proxyClientTitle(name), RouteTexts.proxyClient(name))

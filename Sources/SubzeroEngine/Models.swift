@@ -85,6 +85,24 @@ public enum KillCause: Equatable, Sendable {
     case routeLeak
 }
 
+/// The connection behind a `GuardEvent.routeLeak`: enough to find its row in the domain history later.
+public struct LeakedConnection: Codable, Hashable, Sendable {
+    /// `AppRule.id` of the app that made it.
+    public let rule: UUID
+    /// What the domain history calls it as far as was known then: the domain, or the address without one.
+    public let name: String
+    /// The address, as `IPAddress` prints it.
+    public let address: String
+    public let port: UInt16
+
+    public init(rule: UUID, name: String, address: String, port: UInt16) {
+        self.rule = rule
+        self.name = name
+        self.address = address
+        self.port = port
+    }
+}
+
 /// Things worth telling the user about. Delivered once per occurrence, on the main actor.
 public enum GuardEvent: Equatable, Sendable {
     /// Protected apps were frozen because of the network; sent once per block episode.
@@ -102,9 +120,10 @@ public enum GuardEvent: Equatable, Sendable {
     case servicesDisagreeAllowed(IPDisagreement)
     /// A connection of a protected app goes around the VPN. Once per app, path and network.
     /// `action` is what was done: "drop" without the filter is reported as "warn".
-    case routeLeak(app: String, host: String?, remote: String, action: RouteLeakAction)
+    case routeLeak(app: String, host: String?, remote: String, action: RouteLeakAction, connection: LeakedConnection)
     /// A protected app uses a path that is neither the reference nor labelled. Once per app, path and network.
-    case routeUnknownPath(app: String, path: String)
+    /// `key` is the path in `GuardEngine.knownPaths`.
+    case routeUnknownPath(app: String, path: String, key: PathKey)
     /// A VPN/proxy client with its own TUN decides paths inside itself. Once per network.
     case proxyClient(name: String)
 }

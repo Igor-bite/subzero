@@ -95,8 +95,9 @@ final class RouteMonitor {
     }
 
     enum Report: Equatable {
-        case leak(app: String, host: String?, remote: String, path: String, action: RouteLeakAction)
-        case otherPath(app: String, path: String)
+        case leak(
+            app: String, host: String?, remote: String, path: String, action: RouteLeakAction, connection: LeakedConnection)
+        case otherPath(app: String, path: String, key: PathKey)
         case proxyClient(String)
         case referenceSplit([String])
     }
@@ -936,14 +937,15 @@ final class RouteMonitor {
                 if let key, reported.insert(key).inserted {
                     outcome.reports.append(.leak(
                         app: rule.name, host: Self.hostText(flow, ptr: ptr), remote: Self.remoteText(flow),
-                        path: path.map(describe) ?? interfaceName ?? "?", action: Self.effectiveAction(reaction)
+                        path: path.map(describe) ?? interfaceName ?? "?", action: Self.effectiveAction(reaction),
+                        connection: domains.follow(flow, ptr: ptr, rule: rule.id)
                     ))
                 }
                 if reaction == .freeze { outcome.freeze.insert(rule.id) }
                 if reaction == .kill, killedFlows.updateValue(now, forKey: killKey) == nil { outcome.kill.insert(rule.id) }
             case .otherPath:
                 if let path, reported.insert(.path(rule.id, path, network: network)).inserted {
-                    outcome.reports.append(.otherPath(app: rule.name, path: describe(path)))
+                    outcome.reports.append(.otherPath(app: rule.name, path: describe(path), key: path))
                 }
             default:
                 break

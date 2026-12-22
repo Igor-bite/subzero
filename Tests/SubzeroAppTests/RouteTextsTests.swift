@@ -378,10 +378,12 @@ struct RouteTextsTests {
     }
 
     @Test func routeNotifications() {
-        let leak = GuardEvent.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .kill).notification
+        let leak = GuardEvent.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .kill,
+            connection: LeakedConnection(rule: UUID(), name: "77.88.55.88", address: "77.88.55.88", port: 443)).notification
         #expect(leak.title.contains("Cursor"))
         #expect(leak.body.contains("77.88.55.88:443"))
-        let unknown = GuardEvent.routeUnknownPath(app: "Telegram", path: "en0 · * → *").notification
+        let unknown = GuardEvent.routeUnknownPath(app: "Telegram", path: "en0 · * → *",
+            key: PathKey(interface: "if:en0", fingerprint: PathFingerprint(hops: [.silent, .silent]))).notification
         #expect(unknown.title.contains("Telegram"))
         #expect(GuardEvent.proxyClient(name: "Hiddify").notification.body
             == "Subzero не может проверить пути внутри VPN-клиента Hiddify. Проверка IP продолжает работать.")

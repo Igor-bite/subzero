@@ -326,6 +326,11 @@ private final class Rig {
 
     var cursor: UUID { engine.config.apps[0].id }
 
+    /// What a reported leak of Cursor points at; without a name, at the address.
+    func leaked(_ name: String? = nil, to remote: IPAddress = leakRemote) -> LeakedConnection {
+        LeakedConnection(rule: cursor, name: name ?? remote.description, address: remote.description, port: 443)
+    }
+
     /// Start, check the IP, wait for the reference and the first scan with everything it started.
     func start() async {
         engine.start()
@@ -516,7 +521,7 @@ private func until(_ condition: @MainActor () -> Bool) async {
     rig.decided(newFlow(9002, to: otherRemote), .leak(auto: true), .drop)
     rig.decided(named, .leak(auto: true), .drop)
 
-    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: "mc.yandex.ru", remote: "77.88.55.88:443", action: .drop)])
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: "mc.yandex.ru", remote: "77.88.55.88:443", action: .drop, connection: rig.leaked("mc.yandex.ru"))])
     let shown = rig.engine.appFlows[rig.cursor].map { Array($0.values.joined()) } ?? []
     #expect(shown.count == 4)
     #expect(shown.allSatisfy { $0.dropped && $0.recent })
@@ -563,7 +568,7 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
         // The same connection (pid, destination) reported twice is killed once.
         #expect(rig.killCount == 1)
     }
-    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: action)])
+    #expect(rig.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: action, connection: rig.leaked())])
     rig.engine.shutdown()
 }
 
@@ -648,14 +653,14 @@ func droppedLeakActsOnTheApp(action: RouteLeakAction) async {
     let waiting = Rig(flows: [leakFlow()], action: .drop, filter: FakeFilter(whenOn: .needsApproval))
     await waiting.start()
     #expect(waiting.engine.filterState == .needsApproval)
-    #expect(waiting.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(waiting.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn, connection: waiting.leaked())])
     waiting.engine.shutdown()
 
     // A connection the scan sees is alive: nobody dropped it, so even with the filter running it is a warning.
     let running = Rig(flows: [leakFlow()], action: .drop)
     await running.start()
     #expect(running.engine.filterState == .running)
-    #expect(running.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn)])
+    #expect(running.routeEvents == [.routeLeak(app: "Cursor", host: nil, remote: "77.88.55.88:443", action: .warn, connection: running.leaked())])
     #expect(running.engine.routeFrozenRuleIDs.isEmpty)
     #expect(running.processes.stopped.isEmpty)
     #expect(running.processes.pids(sent: SIGKILL).isEmpty)

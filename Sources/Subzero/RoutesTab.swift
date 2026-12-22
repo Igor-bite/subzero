@@ -6,8 +6,19 @@ import SwiftUI
 /// and the domains each protected app connected to.
 struct RoutesTab: View {
     @Bindable var engine: GuardEngine
+    var navigation: SettingsNavigation = .shared
+    @State private var domainQuery = ""
+    @State private var expandedDomains: Set<UUID> = []
+    /// The row a notification led to, while it glows.
+    @State private var lit: RoutePlace?
 
     var body: some View {
+        ScrollViewReader { scroll in
+            form.task(id: navigation.targetCue) { await showTarget(scroll) }
+        }
+    }
+
+    private var form: some View {
         Form {
             Section {
                 Toggle(isOn: $engine.config.routeMonitor) {
@@ -40,6 +51,7 @@ struct RoutesTab: View {
                     Label(RouteTexts.proxyClient(client), systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Palette.warning)
                         .fixedSize(horizontal: false, vertical: true)
+                        .spotlight(.proxyClient, lit: lit)
                 }
             } header: {
                 Text("Монитор")
@@ -48,7 +60,7 @@ struct RoutesTab: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            NetworkPathsSection(engine: engine)
+            NetworkPathsSection(engine: engine, lit: lit)
 
             Section {
                 RouteAllowRows(entries: $engine.config.routeAllowed)
@@ -67,9 +79,33 @@ struct RoutesTab: View {
                 Text(RouteTexts.processRulesFooter).font(.caption).foregroundStyle(.secondary)
             }
 
-            DomainHistorySection(engine: engine)
+            DomainHistorySection(engine: engine, query: $domainQuery, expanded: $expandedDomains, lit: lit)
         }
         .formStyle(.grouped)
+    }
+
+    /// Scrolls to what the clicked notification is about and lights it up for a moment.
+    private func showTarget(_ scroll: ScrollViewProxy) async {
+        guard let target = navigation.takeTarget() else { return }
+        lit = nil
+        // Right after launch the history is still being read, and a reported host may be waiting for its name.
+        var row = RoutePlace.row(for: target, in: engine)
+        for _ in 0..<10 where row == nil {
+            guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return }
+            row = RoutePlace.row(for: target, in: engine)
+        }
+        guard let place = row ?? RoutePlace.fallback(for: target, in: engine) else { return }
+        if case .domain(let app, _) = place {
+            domainQuery = ""
+            expandedDomains.insert(app)
+        }
+        // The page (or the group just opened) has to be laid out before it can be scrolled.
+        guard (try? await Task.sleep(for: .milliseconds(200))) != nil else { return }
+        withAnimation(.snappy(duration: 0.35)) { scroll.scrollTo(place, anchor: place.lightsUp ? .center : .top) }
+        guard (try? await Task.sleep(for: .milliseconds(250))) != nil else { return }
+        withAnimation(.easeOut(duration: 0.25)) { lit = place }
+        guard (try? await Task.sleep(for: .seconds(1.2))) != nil else { return }
+        withAnimation(.easeOut(duration: 0.9)) { lit = nil }
     }
 
     private func row(_ title: String, _ symbol: String, _ color: Color) -> some View {
@@ -141,6 +177,7 @@ private struct FilterStatusRow: View {
 /// Paths of the current network: the IP check's reference, labelled paths and the ones apps use now.
 private struct NetworkPathsSection: View {
     let engine: GuardEngine
+    let lit: RoutePlace?
 
     var body: some View {
         let paths = engine.knownPaths
@@ -153,7 +190,7 @@ private struct NetworkPathsSection: View {
             let names = engine.interfaceNames
             let gateway = engine.networkKey?.gateway
             ForEach(paths) { path in
-                PathRow(path: path, names: names, gateway: gateway, engine: engine)
+                PathRow(path: path, names: names, gateway: gateway, engine: engine, lit: lit)
                     .opacity(path.isActive ? 1 : 0.55)
             }
             if engine.config.routeMonitor {
@@ -169,6 +206,7 @@ private struct NetworkPathsSection: View {
             } icon: {
                 IconTile(symbol: "network", color: .teal)
             }
+            .id(RoutePlace.paths)
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(RouteTexts.pathsLegend)
@@ -186,6 +224,7 @@ private struct PathRow: View {
     let names: [String: String]
     let gateway: String?
     let engine: GuardEngine
+    let lit: RoutePlace?
     @State private var isExpanded = false
 
     var body: some View {
@@ -230,6 +269,7 @@ private struct PathRow: View {
                 }
             }
             .togglesOnTap($isExpanded)
+            .spotlight(.path(path.id), lit: lit)
         }
     }
 }
