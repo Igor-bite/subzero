@@ -768,6 +768,9 @@ private struct FooterBar: View {
                 .tint(Palette.warning)
             }
             Spacer()
+            if DemoMode.isOn {
+                IconButton(symbol: "theatermasks.fill", color: .purple, help: "Панель демо") { DemoMode.showPanel() }
+            }
             IconButton(symbol: "checkmark.shield", color: .gray, help: PermissionTexts.menuHelp, action: openPermissions)
             IconButton(symbol: "gearshape.fill", color: .gray, help: "Настройки", action: openSettings)
             IconButton(symbol: "power", color: Palette.danger, help: "Выйти (программы разморозятся)") {

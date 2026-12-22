@@ -14,7 +14,13 @@ enum SubzeroMain {
 
     @MainActor
     static func main() {
-        if CommandLine.arguments.dropFirst().contains(deactivateFilterFlag) {
+        if DemoMode.isOn {
+            // A release build has no demo inside: running it would be the real Subzero, with real signals.
+            #if !DEBUG
+            FileHandle.standardError.write(Data("Subzero: the demo needs a debug build (Scripts/run_demo.sh)\n".utf8))
+            exit(1)
+            #endif
+        } else if CommandLine.arguments.dropFirst().contains(deactivateFilterFlag) {
             deactivateFilterAndExit()
         }
         SubzeroApp.main()
@@ -80,6 +86,10 @@ struct SubzeroCommands: Commands {
             }
         }
         CommandGroup(replacing: .appSettings) {
+            if DemoMode.isOn {
+                Button("Панель демо") { DemoMode.showPanel() }
+                    .keyboardShortcut("d", modifiers: .command)
+            }
             Button("Настройки…") {
                 DockPolicy.showIcon()
                 openWindow(id: SettingsView.windowID)
@@ -170,16 +180,16 @@ enum DockPolicy {
         }
     }
 
-    /// The settings and permissions windows; not the menu bar panel, sheets or file dialogs.
+    /// The settings and permissions windows and the demo's panel; not the menu bar panel, sheets or file dialogs.
     static func isOurs(_ window: NSWindow) -> Bool {
         guard let id = window.identifier?.rawValue else { return false }
-        return id.contains(SettingsView.windowID) || id.contains(PermissionsView.windowID)
+        return id.contains(SettingsView.windowID) || id.contains(PermissionsView.windowID) || id == DemoMode.panelID
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let engine = GuardEngine()
+    let engine: GuardEngine
     /// The «Фото» tab's state lives as long as the app: closing the settings window must not orphan a running
     /// save (its summary lost) or forget the mirror folders already in use.
     let photos = PhotoCleanModel()
@@ -187,6 +197,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var updates: UpdateModel = makeUpdates()
     private lazy var bridge = EngineBridge(engine: engine)
     private var signalSources: [DispatchSourceSignal] = []
+
+    override init() {
+        #if DEBUG
+        engine = DemoMode.isOn ? DemoPanel.shared.stage.engine : GuardEngine()
+        #else
+        engine = GuardEngine()
+        #endif
+        super.init()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         // One instance only: a second one would fight over SIGSTOP/SIGCONT.
@@ -237,6 +256,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             source.resume()
             signalSources.append(source)
         }
+        if DemoMode.isOn {
+            // No updates here: their files belong to the real Subzero.
+            bridge.start()
+            engine.start()
+            DemoMode.showPanel()
+            return
+        }
         // Leftovers of an earlier update, and the pause the previous version handed over before restarting.
         UpdateFiles.removeStale()
         if let until = UpdateModel.takePauseHandoff(from: .standard, now: Date()) {
@@ -256,6 +282,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeUpdates() -> UpdateModel {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        #if DEBUG
+        if DemoMode.isOn { return DemoUpdates(version: version).model() }
+        #endif
         let requirement = "(\(CodeIdentity.runningRequirement() ?? "never")) and notarized"
         return UpdateModel(
             currentVersion: AppVersion(version),
@@ -312,6 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(ClosureMenuItem("Пауза на 1 час") { [engine] in engine.pause(for: 60 * 60) })
         }
         menu.addItem(.separator())
+        if DemoMode.isOn { menu.addItem(ClosureMenuItem("Панель демо") { DemoMode.showPanel() }) }
         menu.addItem(ClosureMenuItem("Проверить обновления…") { [updates] in updates.checkFromMenu() })
         menu.addItem(ClosureMenuItem("Настройки…") { WindowOpener.shared.openSettings() })
         menu.addItem(ClosureMenuItem(PermissionTexts.dockItem) { WindowOpener.shared.openPermissions() })
@@ -344,6 +374,7 @@ struct MenuBarLabel: View {
         let phase = engine.phase
         HStack(spacing: 4) {
             Image(nsImage: MenuBarArt.image(color: phase.nsColor))
+            if DemoMode.isOn { Text("ДЕМО") }
             if let text = engine.menuBarText {
                 Text(text).monospacedDigit()
             }

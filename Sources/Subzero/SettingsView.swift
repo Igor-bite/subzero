@@ -183,6 +183,10 @@ private struct SettingsBanner: View {
             }
             .padding(.bottom, 26)
             Spacer()
+            if DemoMode.isOn {
+                Badge(text: "ДЕМО", color: .purple, symbol: "theatermasks.fill")
+                    .padding(.bottom, 32)
+            }
             Text(engine.statusSummary.uppercased())
                 .font(Arcade.font(10, weight: .black))
                 .foregroundStyle(engine.phase.tint)
@@ -879,12 +883,13 @@ struct BehaviorTab: View {
                     row("Запускать при входе в систему", "power", .green)
                 }
                 .onChange(of: launchAtLogin) { _, on in setLaunchAtLogin(on) }
+                .disabled(DemoMode.isOn)
                 if let loginError {
                     Text(loginError).font(.caption).foregroundStyle(.red)
                 }
                 LabeledContent {
                     Button("Показать в Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([ConfigStore.defaultURL])
+                        NSWorkspace.shared.activateFileViewerSelecting([DemoMode.shownConfigURL])
                     }
                 } label: {
                     row("Файл настроек", "doc.text.fill", .gray)

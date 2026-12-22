@@ -30,8 +30,20 @@ FILTER_PROFILE=${FILTER_PROFILE:-}
 FILTER_BUNDLE_ID=${FILTER_BUNDLE_ID:-${BUNDLE_ID}.filter}
 # Default: the "(TEAMID)" at the end of APP_IDENTITY.
 TEAM_ID=${TEAM_ID:-}
+# 1: the demo (Scripts/run_demo.sh), the app over a made-up Mac: see Sources/Subzero/Demo.
+DEMO=${DEMO:-0}
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+# The demo must never pass for the real app or carry its extensions.
+DEMO_INFO_KEYS=""
+if [[ "$DEMO" == "1" ]]; then
+  [[ "$CONF" == "debug" ]] || die "DEMO=1 needs a debug build: the demo's code is not in a release one"
+  [[ "$APP_NAME" != "Subzero" && "$BUNDLE_ID" != "com.klyuzhevigor.subzero" ]] || die "DEMO=1 needs its own APP_NAME and BUNDLE_ID"
+  [[ -z "$APP_PROFILE" && -z "$FILTER_PROFILE" ]] || die "DEMO=1 has no network extension: unset APP_PROFILE and FILTER_PROFILE"
+  [[ "$SAFARI_EXTENSION" == "0" ]] || die "DEMO=1 has no Safari extension: set SAFARI_EXTENSION=0"
+  DEMO_INFO_KEYS="<key>SubzeroDemo</key><true/>"
+fi
 
 # --- Network Extension: embed or skip ------------------------------------------
 NETWORK_EXTENSION=0
@@ -131,6 +143,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>BuildTimestamp</key><string>${BUILD_TIMESTAMP}</string>
     <key>GitCommit</key><string>${GIT_COMMIT}</string>
     ${FILTER_INFO_KEYS}
+    ${DEMO_INFO_KEYS}
 </dict>
 </plist>
 PLIST

@@ -31,6 +31,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         completionHandler()
     }
 
+    // Nothing while Subzero is in front, as without this method. The demo's buttons are in its own window, so there it shows.
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler(DemoMode.isOn ? [.banner, .list, .sound] : [])
+    }
+
     func requestAuthorizationIfNeeded() {
         guard enabled, available else { return }
         // Async API: a completion closure here would be @MainActor yet called off the main queue.

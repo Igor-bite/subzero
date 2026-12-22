@@ -57,7 +57,8 @@ enum PermissionTexts {
     }
 
     /// A system extension loads only from an app in /Applications; the network extension needs it.
-    static func installation(bundlePath: String) -> PermissionState {
+    static func installation(bundlePath: String, isDemo: Bool = DemoMode.isOn) -> PermissionState {
+        if isDemo { return PermissionState(status: .ok, text: "для демо не нужно: сетевое расширение здесь ненастоящее") }
         if bundlePath.hasPrefix("/Applications/") {
             return PermissionState(status: .ok, text: "лежит в «Программах»")
         }

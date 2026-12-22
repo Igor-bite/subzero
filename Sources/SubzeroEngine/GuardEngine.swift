@@ -1337,6 +1337,9 @@ public final class GuardEngine {
         )
     }
 
+    /// The demo's «another network»: what the system's own notification does.
+    public func debugNetworkChange() { networkChanged() }
+
     /// Puts the domain history into a fixed shape for UI snapshots.
     public func debugApplyDomainHistory(_ history: DomainHistory) {
         routes.debugApply(domainHistory: history)
