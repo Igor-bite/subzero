@@ -317,11 +317,11 @@ public final class GuardEngine {
         !frozenRuleIDs.isEmpty || !frozenSiteNames.isEmpty
     }
 
-    /// Quitting now would release something Subzero holds: the IP is blocked or still being checked (apps frozen,
-    /// Safari sites cut off or on hold), or something stands frozen. `shutdown()` lets all of it go, so a restart
-    /// (an update) must wait until this is false.
+    /// Quitting now would release something Subzero really holds: a frozen app, or open Safari tabs of a site that is
+    /// frozen or cut off while the IP is checked. `shutdown()` lets all of it go, so a restart (an update) must wait
+    /// until this is false. A blocked IP alone does not count: with nothing running there is nothing to release.
     public var quitReleasesProtection: Bool {
-        shouldBlock || frozenAppCount > 0 || !frozenPIDs.isEmpty
+        frozenAppCount > 0 || !frozenPIDs.isEmpty || controlledSites.contains { $0.mode != .run && $0.tabCount > 0 }
     }
 
     /// How many apps and Safari sites stand frozen right now (any reason).

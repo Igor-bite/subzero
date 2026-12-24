@@ -111,6 +111,27 @@ private func report(claudeOpen: Int, claudeFrozen: Int, at: Date = Date()) -> Sa
     engine.shutdown()
 }
 
+/// While the IP is checked, tabs stay open but cut off: quitting would let them online.
+@MainActor
+@Test func quitReleasesProtectionOnlyWhileHeldSiteHasTabs() async {
+    let safari = FakeSafari()
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), safari: safari)
+    safari.setReport(report(claudeOpen: 1, claudeFrozen: 0))
+    engine.start()
+    #expect(engine.controlledSites.first?.mode == .hold)
+    #expect(engine.quitReleasesProtection)
+
+    await engine.checkNow()
+    #expect(engine.controlledSites.first?.mode == .freeze)
+    #expect(engine.quitReleasesProtection)
+
+    safari.setReport(report(claudeOpen: 0, claudeFrozen: 0))
+    await engine.checkNow()
+    #expect(engine.controlledSites.first?.mode == .freeze)
+    #expect(!engine.quitReleasesProtection)
+    engine.shutdown()
+}
+
 @MainActor
 @Test func shutdownReleasesEveryTab() {
     let safari = FakeSafari()

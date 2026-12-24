@@ -31,6 +31,10 @@ private final class FakeProcesses: ProcessControlling {
         return pids.count
     }
 
+    func setRecords(_ records: [ProcessRecord]) {
+        state.withLock { $0.records = records }
+    }
+
     func pids(sent signal: Int32) -> Set<Int32> {
         state.withLock { $0.signals.filter { $0.0 == signal }.reduce(into: Set()) { $0.formUnion($1.1) } }
     }
@@ -116,7 +120,7 @@ private func makeEngine(_ snap: NetworkSnapshot, processes: FakeProcesses, journ
     let processes = FakeProcesses(cursorProcesses)
     let engine = makeEngine(snapshot("185.10.10.10", country: "NL"), processes: processes)
     engine.start()
-    #expect(engine.quitReleasesProtection)   // fail-closed start: apps and Safari sites are held
+    #expect(engine.quitReleasesProtection)   // fail-closed start: the running app is held
     await engine.checkNow()
     #expect(engine.phase == .protected)
     #expect(!engine.quitReleasesProtection)
@@ -131,6 +135,28 @@ private func makeEngine(_ snap: NetworkSnapshot, processes: FakeProcesses, journ
     await engine.checkNow()
     #expect(engine.quitReleasesProtection)
     engine.pause(for: nil)
+    #expect(!engine.quitReleasesProtection)
+    engine.shutdown()
+}
+
+/// A blocked IP alone holds nothing: with no protected app running, a restart releases nothing.
+@MainActor
+@Test func quitReleasesNothingWhileProtectedAppsAreNotRunning() async {
+    let processes = FakeProcesses(cursorProcesses.filter { $0.name == "Safari" })
+    let engine = makeEngine(snapshot("95.165.10.20", country: "RU"), processes: processes)
+    engine.start()
+    #expect(engine.phase == .checking)
+    #expect(!engine.quitReleasesProtection)
+    await engine.checkNow()
+    #expect(engine.phase == .blocked(.notAllowed(IPAddress("95.165.10.20")!, country: "RU")))
+    #expect(!engine.quitReleasesProtection)
+
+    processes.setRecords(cursorProcesses)
+    await engine.checkNow()
+    #expect(engine.quitReleasesProtection)   // launched during the block: frozen
+
+    processes.setRecords([])
+    await engine.checkNow()
     #expect(!engine.quitReleasesProtection)
     engine.shutdown()
 }

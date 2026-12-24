@@ -8,7 +8,7 @@ public enum UpdateBlock: Equatable, Sendable {
     case notInstalled
     /// The folder holding the app cannot be written to.
     case notWritable(folder: String)
-    /// Something stands frozen or the IP is blocked: quitting to restart would release it.
+    /// A running app or open Safari tabs are held: quitting to restart would release them.
     case frozen
 }
 
